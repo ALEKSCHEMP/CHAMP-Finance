@@ -1,0 +1,73 @@
+import 'package:champ_finance/app.dart';
+import 'package:champ_finance/services/champ_state_provider.dart';
+import 'package:champ_finance/services/storage_service.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+void main() {
+  testWidgets('CHAMP Finance renders dashboard, 7 accounts, and toggles theme',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    final prefs = await SharedPreferences.getInstance();
+
+    tester.view.physicalSize = const Size(1280, 960);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          storageServiceProvider.overrideWithValue(StorageService(prefs)),
+        ],
+        child: const ChampFinanceApp(),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('CHAMP'), findsOneWidget);
+    expect(find.text('СЧЕТА И КОШЕЛЬКИ (7)'), findsOneWidget);
+    expect(find.text('Monobank Black'), findsAtLeastNWidgets(1));
+    expect(find.text('ПриватБанк Универсальная'), findsAtLeastNWidgets(1));
+    expect(find.text('ПриватБанк Конверт'), findsAtLeastNWidgets(1));
+    expect(find.text('WhiteBIT USDT'), findsAtLeastNWidgets(1));
+
+    // Verify OLED Dark starts active and toggles live to Crisp Light without restart
+    expect(find.byIcon(Icons.light_mode_outlined), findsOneWidget);
+    await tester.tap(find.byIcon(Icons.light_mode_outlined));
+    await tester.pumpAndSettle();
+    expect(find.byIcon(Icons.dark_mode_outlined), findsOneWidget);
+  });
+
+  testWidgets('CHAMP Finance renders mobile layout (390x844) without overflow',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    final prefs = await SharedPreferences.getInstance();
+
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          storageServiceProvider.overrideWithValue(StorageService(prefs)),
+        ],
+        child: const ChampFinanceApp(),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('CHAMP'), findsOneWidget);
+    expect(find.text('− Расход'), findsOneWidget);
+    expect(find.text('+ Доход'), findsOneWidget);
+    expect(find.text('⇄ Перевод'), findsOneWidget);
+  });
+}

@@ -1,0 +1,1026 @@
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../../../core/theme/champ_theme.dart';
+import '../../../core/theme/champ_widgets.dart';
+import '../../../core/utils/money_formatter.dart';
+import '../../../models/models.dart';
+import '../../../services/champ_state_provider.dart';
+
+Future<T?> _showChampModal<T>(BuildContext context, Widget child) {
+  return showDialog<T>(
+    context: context,
+    barrierColor: Colors.black.withValues(alpha: 0.72),
+    builder: (_) => Dialog(
+      insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 440),
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(22),
+          child: child,
+        ),
+      ),
+    ),
+  );
+}
+
+class _ModalHeader extends StatelessWidget {
+  const _ModalHeader({required this.title});
+
+  final String title;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.champColors;
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+      children: <Widget>[
+        Expanded(
+          child: Text(
+            title.toUpperCase(),
+            style: ChampTypography.mono(
+              fontSize: 13,
+              fontWeight: FontWeight.w700,
+              color: c.textPrimary,
+            ),
+          ),
+        ),
+        IconButton(
+          onPressed: () => Navigator.of(context).pop(),
+          icon: Icon(Icons.close_rounded, size: 18, color: c.textSecondary),
+          padding: EdgeInsets.zero,
+          constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+        ),
+      ],
+    );
+  }
+}
+
+class _FieldLabel extends StatelessWidget {
+  const _FieldLabel(this.text);
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.champColors;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: Text(
+        text,
+        style: ChampTypography.mono(fontSize: 11, color: c.textSecondary),
+      ),
+    );
+  }
+}
+
+/// 1. Modal for adding Expense or Income.
+Future<void> showAddTransactionModal(
+  BuildContext context, {
+  required TransactionType type,
+  required ValueChanged<String> onNotify,
+}) {
+  return _showChampModal<void>(
+    context,
+    _AddTransactionForm(type: type, onNotify: onNotify),
+  );
+}
+
+class _AddTransactionForm extends ConsumerStatefulWidget {
+  const _AddTransactionForm({
+    required this.type,
+    required this.onNotify,
+  });
+
+  final TransactionType type;
+  final ValueChanged<String> onNotify;
+
+  @override
+  ConsumerState<_AddTransactionForm> createState() =>
+      _AddTransactionFormState();
+}
+
+class _AddTransactionFormState extends ConsumerState<_AddTransactionForm> {
+  final _formKey = GlobalKey<FormState>();
+  final _amountCtrl = TextEditingController();
+  final _descCtrl = TextEditingController();
+  final _dateCtrl = TextEditingController(
+    text: MoneyFormatter.formatIsoDate(DateTime.now()),
+  );
+
+  late String _accountId;
+  late String _category;
+
+  List<String> get _categories => widget.type == TransactionType.expense
+      ? kExpenseCategories
+      : kIncomeCategories;
+
+  @override
+  void initState() {
+    super.initState();
+    final accounts = ref.read(champStateProvider).accounts;
+    _accountId = accounts.isNotEmpty ? accounts.first.id : 'mono_black';
+    _category = _categories.first;
+  }
+
+  @override
+  void dispose() {
+    _amountCtrl.dispose();
+    _descCtrl.dispose();
+    _dateCtrl.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    if (!_formKey.currentState!.validate()) return;
+    final amount =
+        double.tryParse(_amountCtrl.text.trim().replaceAll(',', '.')) ?? 0;
+    if (amount <= 0) return;
+
+    final feedback = ref.read(champStateProvider.notifier).addTransaction(
+          type: widget.type,
+          accountId: _accountId,
+          amount: amount,
+          category: _category,
+          description: _descCtrl.text.trim(),
+          date: _dateCtrl.text.trim(),
+        );
+    Navigator.of(context).pop();
+
+    final baseMsg = widget.type == TransactionType.expense
+        ? 'Расход добавлен'
+        : 'Доход зачислен';
+    final extra = feedback?.autoSaveMessage != null
+        ? ' • ${feedback!.autoSaveMessage}'
+        : '';
+    widget.onNotify('$baseMsg$extra');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.champColors;
+    final accounts = ref.watch(champStateProvider).accounts;
+
+    return Form(
+      key: _formKey,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          _ModalHeader(
+            title: widget.type == TransactionType.expense
+                ? 'Добавить расход'
+                : 'Добавить доход',
+          ),
+          const SizedBox(height: 16),
+          const _FieldLabel('Счет'),
+          DropdownButtonFormField<String>(
+            initialValue: _accountId,
+            dropdownColor: c.bgPrimary,
+            style: ChampTypography.mono(fontSize: 13, color: c.textPrimary),
+            items: accounts
+                .map(
+                  (a) => DropdownMenuItem<String>(
+                    value: a.id,
+                    child: Text(
+                      '${a.name} (${MoneyFormatter.format(a.balance, a.currency)})',
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                )
+                .toList(),
+            onChanged: (v) {
+              if (v != null) setState(() => _accountId = v);
+            },
+          ),
+          const SizedBox(height: 14),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    const _FieldLabel('Сумма'),
+                    TextFormField(
+                      controller: _amountCtrl,
+                      keyboardType:
+                          const TextInputType.numberWithOptions(decimal: true),
+                      style: ChampTypography.mono(
+                        fontSize: 14,
+                        color: c.textPrimary,
+                      ),
+                      decoration: const InputDecoration(hintText: '0.00'),
+                      validator: (v) {
+                        final n = double.tryParse(
+                          (v ?? '').trim().replaceAll(',', '.'),
+                        );
+                        if (n == null || n <= 0) return 'Укажите сумму';
+                        return null;
+                      },
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    const _FieldLabel('Категория'),
+                    DropdownButtonFormField<String>(
+                      initialValue: _category,
+                      isExpanded: true,
+                      dropdownColor: c.bgPrimary,
+                      style: TextStyle(fontSize: 13, color: c.textPrimary),
+                      items: _categories
+                          .map(
+                            (cat) => DropdownMenuItem<String>(
+                              value: cat,
+                              child: Text(cat, overflow: TextOverflow.ellipsis),
+                            ),
+                          )
+                          .toList(),
+                      onChanged: (v) {
+                        if (v != null) setState(() => _category = v);
+                      },
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          const _FieldLabel('Описание'),
+          TextFormField(
+            controller: _descCtrl,
+            style: TextStyle(fontSize: 14, color: c.textPrimary),
+            decoration: const InputDecoration(
+              hintText: 'Например: Кофе и круассан',
+            ),
+            validator: (v) =>
+                (v == null || v.trim().isEmpty) ? 'Введите описание' : null,
+          ),
+          const SizedBox(height: 14),
+          const _FieldLabel('Дата (YYYY-MM-DD)'),
+          TextFormField(
+            controller: _dateCtrl,
+            style: ChampTypography.mono(fontSize: 13, color: c.textPrimary),
+            validator: (v) =>
+                (v == null || v.trim().isEmpty) ? 'Укажите дату' : null,
+          ),
+          const SizedBox(height: 20),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.end,
+            children: <Widget>[
+              ChampOutlineButton(
+                onPressed: () => Navigator.of(context).pop(),
+                minHeight: 40,
+                child: Text(
+                  'Отмена',
+                  style: ChampTypography.mono(
+                    fontSize: 12,
+                    color: c.textPrimary,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              ChampPrimaryButton(
+                onPressed: _submit,
+                minHeight: 40,
+                child: Text(
+                  'Сохранить',
+                  style: ChampTypography.mono(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: c.accentText,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 2. Modal for Transfer / Currency Exchange with live cross-rate preview.
+Future<void> showTransferModal(
+  BuildContext context, {
+  required ValueChanged<String> onNotify,
+}) {
+  return _showChampModal<void>(context, _TransferForm(onNotify: onNotify));
+}
+
+class _TransferForm extends ConsumerStatefulWidget {
+  const _TransferForm({required this.onNotify});
+
+  final ValueChanged<String> onNotify;
+
+  @override
+  ConsumerState<_TransferForm> createState() => _TransferFormState();
+}
+
+class _TransferFormState extends ConsumerState<_TransferForm> {
+  final _amountCtrl = TextEditingController();
+  late String _fromId;
+  late String _toId;
+
+  @override
+  void initState() {
+    super.initState();
+    final accounts = ref.read(champStateProvider).accounts;
+    _fromId = accounts.isNotEmpty ? accounts.first.id : 'mono_black';
+    _toId = accounts.length > 1 ? accounts[1].id : _fromId;
+  }
+
+  @override
+  void dispose() {
+    _amountCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.champColors;
+    final state = ref.watch(champStateProvider);
+    final fromAcc = state.accountById(_fromId) ?? state.accounts.first;
+    final toAcc = state.accountById(_toId) ?? state.accounts.last;
+    final amount =
+        double.tryParse(_amountCtrl.text.trim().replaceAll(',', '.')) ?? 0.0;
+    final converted = state.rates.convert(
+      amount,
+      fromAcc.currency,
+      toAcc.currency,
+    );
+    final crossRate = state.rates.convert(
+      1,
+      fromAcc.currency,
+      toAcc.currency,
+    );
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        const _ModalHeader(title: 'Перевод / Обмен валют'),
+        const SizedBox(height: 16),
+        const _FieldLabel('Откуда (Списание)'),
+        DropdownButtonFormField<String>(
+          initialValue: _fromId,
+          isExpanded: true,
+          dropdownColor: c.bgPrimary,
+          style: ChampTypography.mono(fontSize: 12.5, color: c.textPrimary),
+          items: state.accounts
+              .map(
+                (a) => DropdownMenuItem<String>(
+                  value: a.id,
+                  child: Text(
+                    '${a.name} (${a.currency.code}) — ${MoneyFormatter.format(a.balance, a.currency)}',
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              )
+              .toList(),
+          onChanged: (v) {
+            if (v != null) setState(() => _fromId = v);
+          },
+        ),
+        const SizedBox(height: 14),
+        const _FieldLabel('Куда (Зачисление)'),
+        DropdownButtonFormField<String>(
+          initialValue: _toId,
+          isExpanded: true,
+          dropdownColor: c.bgPrimary,
+          style: ChampTypography.mono(fontSize: 12.5, color: c.textPrimary),
+          items: state.accounts
+              .map(
+                (a) => DropdownMenuItem<String>(
+                  value: a.id,
+                  child: Text(
+                    '${a.name} (${a.currency.code}) — ${MoneyFormatter.format(a.balance, a.currency)}',
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              )
+              .toList(),
+          onChanged: (v) {
+            if (v != null) setState(() => _toId = v);
+          },
+        ),
+        const SizedBox(height: 14),
+        const _FieldLabel('Сумма списания'),
+        TextField(
+          controller: _amountCtrl,
+          onChanged: (_) => setState(() {}),
+          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+          style: ChampTypography.mono(fontSize: 14, color: c.textPrimary),
+          decoration: const InputDecoration(hintText: '0.00'),
+        ),
+        const SizedBox(height: 14),
+        Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: c.bgSecondary,
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: c.border),
+          ),
+          child: Column(
+            children: <Widget>[
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: <Widget>[
+                  Text(
+                    'К зачислению:',
+                    style: ChampTypography.mono(
+                      fontSize: 11.5,
+                      color: c.textSecondary,
+                    ),
+                  ),
+                  Text(
+                    MoneyFormatter.format(converted, toAcc.currency),
+                    style: ChampTypography.mono(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      color: c.textPrimary,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 4),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: <Widget>[
+                  Text(
+                    'Кросс-курс:',
+                    style: ChampTypography.mono(
+                      fontSize: 11.5,
+                      color: c.textSecondary,
+                    ),
+                  ),
+                  Text(
+                    '1 ${fromAcc.currency.code} = ${crossRate.toStringAsFixed(4)} ${toAcc.currency.code}',
+                    style: ChampTypography.mono(
+                      fontSize: 11.5,
+                      color: c.textPrimary,
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 20),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.end,
+          children: <Widget>[
+            ChampOutlineButton(
+              onPressed: () => Navigator.of(context).pop(),
+              minHeight: 40,
+              child: Text(
+                'Отмена',
+                style: ChampTypography.mono(fontSize: 12, color: c.textPrimary),
+              ),
+            ),
+            const SizedBox(width: 8),
+            ChampPrimaryButton(
+              onPressed: () {
+                if (_fromId == _toId) {
+                  widget.onNotify('Выберите разные счета для перевода');
+                  return;
+                }
+                if (amount <= 0) {
+                  widget.onNotify('Введите сумму перевода');
+                  return;
+                }
+                ref.read(champStateProvider.notifier).addTransaction(
+                      type: TransactionType.transfer,
+                      accountId: _fromId,
+                      toAccountId: _toId,
+                      amount: amount,
+                      category: 'Перевод',
+                      description: '',
+                    );
+                Navigator.of(context).pop();
+                widget.onNotify('Перевод выполнен успешно');
+              },
+              minHeight: 40,
+              child: Text(
+                'Выполнить перевод',
+                style: ChampTypography.mono(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color: c.accentText,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+/// 3. Modal for Editing an Account's name, balance, credit limit, or savings goal.
+Future<void> showEditAccountModal(
+  BuildContext context, {
+  required Account account,
+  required ValueChanged<String> onNotify,
+}) {
+  return _showChampModal<void>(
+    context,
+    _EditAccountForm(account: account, onNotify: onNotify),
+  );
+}
+
+class _EditAccountForm extends ConsumerStatefulWidget {
+  const _EditAccountForm({required this.account, required this.onNotify});
+
+  final Account account;
+  final ValueChanged<String> onNotify;
+
+  @override
+  ConsumerState<_EditAccountForm> createState() => _EditAccountFormState();
+}
+
+class _EditAccountFormState extends ConsumerState<_EditAccountForm> {
+  late final TextEditingController _nameCtrl;
+  late final TextEditingController _balanceCtrl;
+  late final TextEditingController _limitCtrl;
+  late final TextEditingController _goalCtrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _nameCtrl = TextEditingController(text: widget.account.name);
+    _balanceCtrl = TextEditingController(
+      text: widget.account.balance.toStringAsFixed(2),
+    );
+    _limitCtrl = TextEditingController(
+      text: (widget.account.creditLimit ?? 50000).toStringAsFixed(0),
+    );
+    _goalCtrl = TextEditingController(
+      text: (widget.account.goal ?? 50000).toStringAsFixed(0),
+    );
+  }
+
+  @override
+  void dispose() {
+    _nameCtrl.dispose();
+    _balanceCtrl.dispose();
+    _limitCtrl.dispose();
+    _goalCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.champColors;
+    final acc = widget.account;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        const _ModalHeader(title: 'Редактирование счета'),
+        const SizedBox(height: 16),
+        const _FieldLabel('Название счета'),
+        TextField(
+          controller: _nameCtrl,
+          style: TextStyle(fontSize: 14, color: c.textPrimary),
+        ),
+        const SizedBox(height: 14),
+        _FieldLabel('Текущий баланс (${acc.currency.code})'),
+        TextField(
+          controller: _balanceCtrl,
+          keyboardType: const TextInputType.numberWithOptions(
+            decimal: true,
+            signed: true,
+          ),
+          style: ChampTypography.mono(fontSize: 14, color: c.textPrimary),
+        ),
+        if (acc.type == AccountType.credit) ...[
+          const SizedBox(height: 14),
+          const _FieldLabel('Кредитный лимит (UAH)'),
+          TextField(
+            controller: _limitCtrl,
+            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+            style: ChampTypography.mono(fontSize: 14, color: c.textPrimary),
+          ),
+        ],
+        if (acc.type == AccountType.envelope) ...[
+          const SizedBox(height: 14),
+          const _FieldLabel('Цель накопления (UAH)'),
+          TextField(
+            controller: _goalCtrl,
+            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+            style: ChampTypography.mono(fontSize: 14, color: c.textPrimary),
+          ),
+        ],
+        const SizedBox(height: 20),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.end,
+          children: <Widget>[
+            ChampOutlineButton(
+              onPressed: () => Navigator.of(context).pop(),
+              minHeight: 40,
+              child: Text(
+                'Отмена',
+                style: ChampTypography.mono(fontSize: 12, color: c.textPrimary),
+              ),
+            ),
+            const SizedBox(width: 8),
+            ChampPrimaryButton(
+              onPressed: () {
+                final balance = double.tryParse(
+                      _balanceCtrl.text.trim().replaceAll(',', '.'),
+                    ) ??
+                    acc.balance;
+                final limit = double.tryParse(
+                  _limitCtrl.text.trim().replaceAll(',', '.'),
+                );
+                final goal = double.tryParse(
+                  _goalCtrl.text.trim().replaceAll(',', '.'),
+                );
+                ref.read(champStateProvider.notifier).updateAccount(
+                      accountId: acc.id,
+                      name: _nameCtrl.text,
+                      balance: balance,
+                      creditLimit: limit,
+                      goal: goal,
+                    );
+                Navigator.of(context).pop();
+                widget.onNotify('Счет «${_nameCtrl.text.trim()}» обновлен');
+              },
+              minHeight: 40,
+              child: Text(
+                'Обновить',
+                style: ChampTypography.mono(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color: c.accentText,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+/// 4. Modal for configuring Currency Rates + Market Simulation + Live NBU/Monobank API fetch.
+Future<void> showRatesModal(
+  BuildContext context, {
+  required ValueChanged<String> onNotify,
+}) {
+  return _showChampModal<void>(context, _RatesForm(onNotify: onNotify));
+}
+
+class _RatesForm extends ConsumerStatefulWidget {
+  const _RatesForm({required this.onNotify});
+
+  final ValueChanged<String> onNotify;
+
+  @override
+  ConsumerState<_RatesForm> createState() => _RatesFormState();
+}
+
+class _RatesFormState extends ConsumerState<_RatesForm> {
+  late final TextEditingController _usdCtrl;
+  late final TextEditingController _eurCtrl;
+  late final TextEditingController _usdtCtrl;
+  bool _fetchingLive = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final rates = ref.read(champStateProvider).rates;
+    _usdCtrl = TextEditingController(text: rates.usd.toStringAsFixed(2));
+    _eurCtrl = TextEditingController(text: rates.eur.toStringAsFixed(2));
+    _usdtCtrl = TextEditingController(text: rates.usdt.toStringAsFixed(2));
+  }
+
+  @override
+  void dispose() {
+    _usdCtrl.dispose();
+    _eurCtrl.dispose();
+    _usdtCtrl.dispose();
+    super.dispose();
+  }
+
+  void _simulateJitter() {
+    final current = CurrencyRatesSnapshot(
+      usd: double.tryParse(_usdCtrl.text) ?? 41.50,
+      eur: double.tryParse(_eurCtrl.text) ?? 44.80,
+      usdt: double.tryParse(_usdtCtrl.text) ?? 41.65,
+    );
+    final next = ref.read(ratesServiceProvider).simulateMarketJitter(current);
+    setState(() {
+      _usdCtrl.text = next.usd.toStringAsFixed(2);
+      _eurCtrl.text = next.eur.toStringAsFixed(2);
+      _usdtCtrl.text = next.usdt.toStringAsFixed(2);
+    });
+  }
+
+  Future<void> _fetchLiveApi() async {
+    setState(() => _fetchingLive = true);
+    final service = ref.read(ratesServiceProvider);
+    final current = ref.read(champStateProvider).rates;
+    final fetched = await service.fetchLiveOrFallback(fallback: current);
+    if (!mounted) return;
+    setState(() {
+      _fetchingLive = false;
+      _usdCtrl.text = fetched.usd.toStringAsFixed(2);
+      _eurCtrl.text = fetched.eur.toStringAsFixed(2);
+      _usdtCtrl.text = fetched.usdt.toStringAsFixed(2);
+    });
+    widget.onNotify('Источник курсов: ${fetched.source}');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.champColors;
+    final currentSource = ref.watch(champStateProvider).rates.source;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        const _ModalHeader(title: 'Курсы валют (к UAH)'),
+        const SizedBox(height: 6),
+        Text(
+          'Источник: $currentSource',
+          style: ChampTypography.mono(fontSize: 10.5, color: c.textSecondary),
+        ),
+        const SizedBox(height: 16),
+        const _FieldLabel('USD / UAH (НБУ / Межбанк)'),
+        TextField(
+          controller: _usdCtrl,
+          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+          style: ChampTypography.mono(fontSize: 14, color: c.textPrimary),
+        ),
+        const SizedBox(height: 12),
+        const _FieldLabel('EUR / UAH'),
+        TextField(
+          controller: _eurCtrl,
+          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+          style: ChampTypography.mono(fontSize: 14, color: c.textPrimary),
+        ),
+        const SizedBox(height: 12),
+        const _FieldLabel('USDT / UAH (P2P / WhiteBIT)'),
+        TextField(
+          controller: _usdtCtrl,
+          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+          style: ChampTypography.mono(fontSize: 14, color: c.textPrimary),
+        ),
+        const SizedBox(height: 14),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: <Widget>[
+            ChampOutlineButton(
+              onPressed: _simulateJitter,
+              minHeight: 34,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              child: Text(
+                '↻ Симуляция рынка',
+                style: ChampTypography.mono(fontSize: 11, color: c.textPrimary),
+              ),
+            ),
+            ChampOutlineButton(
+              onPressed: _fetchingLive ? null : _fetchLiveApi,
+              minHeight: 34,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              child: Text(
+                _fetchingLive ? 'Загрузка API...' : '⚡ НБУ / Monobank API',
+                style: ChampTypography.mono(fontSize: 11, color: c.textPrimary),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 20),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.end,
+          children: <Widget>[
+            ChampOutlineButton(
+              onPressed: () => Navigator.of(context).pop(),
+              minHeight: 40,
+              child: Text(
+                'Отмена',
+                style: ChampTypography.mono(fontSize: 12, color: c.textPrimary),
+              ),
+            ),
+            const SizedBox(width: 8),
+            ChampPrimaryButton(
+              onPressed: () {
+                final usd = double.tryParse(
+                      _usdCtrl.text.trim().replaceAll(',', '.'),
+                    ) ??
+                    41.50;
+                final eur = double.tryParse(
+                      _eurCtrl.text.trim().replaceAll(',', '.'),
+                    ) ??
+                    44.80;
+                final usdt = double.tryParse(
+                      _usdtCtrl.text.trim().replaceAll(',', '.'),
+                    ) ??
+                    41.65;
+                ref.read(champStateProvider.notifier).updateRates(
+                      CurrencyRatesSnapshot(
+                        usd: usd,
+                        eur: eur,
+                        usdt: usdt,
+                        source: 'Ручная настройка',
+                        updatedAt: DateTime.now(),
+                      ),
+                    );
+                Navigator.of(context).pop();
+                widget.onNotify('Курсы валют обновлены');
+              },
+              minHeight: 40,
+              child: Text(
+                'Применить',
+                style: ChampTypography.mono(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color: c.accentText,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+/// 5. Modal for JSON Export / Import backup.
+Future<void> showJsonBackupModal(
+  BuildContext context, {
+  required ValueChanged<String> onNotify,
+}) {
+  return _showChampModal<void>(context, _JsonBackupForm(onNotify: onNotify));
+}
+
+class _JsonBackupForm extends ConsumerStatefulWidget {
+  const _JsonBackupForm({required this.onNotify});
+
+  final ValueChanged<String> onNotify;
+
+  @override
+  ConsumerState<_JsonBackupForm> createState() => _JsonBackupFormState();
+}
+
+class _JsonBackupFormState extends ConsumerState<_JsonBackupForm> {
+  late final TextEditingController _jsonCtrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _jsonCtrl = TextEditingController(
+      text: ref.read(champStateProvider.notifier).exportBackupJson(),
+    );
+  }
+
+  @override
+  void dispose() {
+    _jsonCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.champColors;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        const _ModalHeader(title: 'JSON Экспорт / Импорт'),
+        const SizedBox(height: 8),
+        Text(
+          'Скопируйте JSON для резервного копирования или вставьте сохраненный снимок для восстановления.',
+          style: TextStyle(fontSize: 12, color: c.textSecondary),
+        ),
+        const SizedBox(height: 12),
+        TextField(
+          controller: _jsonCtrl,
+          maxLines: 9,
+          style: ChampTypography.mono(fontSize: 11, color: c.textPrimary),
+        ),
+        const SizedBox(height: 16),
+        Wrap(
+          alignment: WrapAlignment.end,
+          spacing: 8,
+          runSpacing: 8,
+          children: <Widget>[
+            ChampOutlineButton(
+              onPressed: () async {
+                await Clipboard.setData(ClipboardData(text: _jsonCtrl.text));
+                widget.onNotify('JSON скопирован в буфер обмена');
+              },
+              minHeight: 40,
+              child: Text(
+                'Копировать JSON',
+                style: ChampTypography.mono(fontSize: 12, color: c.textPrimary),
+              ),
+            ),
+            ChampPrimaryButton(
+              onPressed: () {
+                try {
+                  ref
+                      .read(champStateProvider.notifier)
+                      .importBackupJson(_jsonCtrl.text);
+                  Navigator.of(context).pop();
+                  widget.onNotify('Данные успешно импортированы из JSON');
+                } catch (e) {
+                  widget.onNotify('Ошибка импорта JSON: $e');
+                }
+              },
+              minHeight: 40,
+              child: Text(
+                'Импортировать',
+                style: ChampTypography.mono(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color: c.accentText,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+/// 6. Modal for resetting data back to default 7 accounts & demo transactions.
+Future<void> showResetConfirmModal(
+  BuildContext context, {
+  required ValueChanged<String> onNotify,
+}) {
+  return _showChampModal<void>(
+    context,
+    Consumer(
+      builder: (context, ref, _) {
+        final c = context.champColors;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            const _ModalHeader(title: 'Сброс данных'),
+            const SizedBox(height: 10),
+            Text(
+              'Вы уверены, что хотите сбросить все счета, курсы и транзакции к исходным демонстрационным значениям CHAMP Finance?',
+              style: TextStyle(
+                fontSize: 12.5,
+                height: 1.45,
+                color: c.textSecondary,
+              ),
+            ),
+            const SizedBox(height: 20),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: <Widget>[
+                ChampOutlineButton(
+                  onPressed: () => Navigator.of(context).pop(),
+                  minHeight: 40,
+                  child: Text(
+                    'Отмена',
+                    style: ChampTypography.mono(
+                      fontSize: 12,
+                      color: c.textPrimary,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                ChampPrimaryButton(
+                  onPressed: () async {
+                    await ref
+                        .read(champStateProvider.notifier)
+                        .resetToDefaults();
+                    if (!context.mounted) return;
+                    Navigator.of(context).pop();
+                    onNotify('Данные сброшены к начальным значениям');
+                  },
+                  minHeight: 40,
+                  child: Text(
+                    'Сбросить',
+                    style: ChampTypography.mono(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      color: c.accentText,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        );
+      },
+    ),
+  );
+}
