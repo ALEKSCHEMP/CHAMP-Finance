@@ -5,18 +5,68 @@ import '../models/models.dart';
 import 'rates_service.dart';
 import 'storage_service.dart';
 
-/// Must be overridden in `ProviderScope` in `main.dart` (or in tests).
+/// Провайдер локального хранилища; переопределяется в `main.dart` и тестах.
 final storageServiceProvider = Provider<StorageService>((ref) {
   throw UnimplementedError(
-    'storageServiceProvider must be overridden with a StorageService instance',
+    'storageServiceProvider должен быть переопределен экземпляром StorageService',
   );
 });
 
+/// Провайдер сервиса курсов валют с подключенным офлайн-кэшем StorageService.
 final ratesServiceProvider = Provider<RatesService>((ref) {
-  final service = RatesService();
+  final storage = ref.read(storageServiceProvider);
+  final service = RatesService(storageService: storage);
   ref.onDispose(service.dispose);
   return service;
 });
+
+/// Состояние синхронизации курсов для индикатора загрузки и защиты от спама кликами.
+class RatesSyncState {
+  const RatesSyncState({
+    this.isRefreshing = false,
+    this.lastManualTriggerAt,
+  });
+
+  final bool isRefreshing;
+  final DateTime? lastManualTriggerAt;
+
+  /// Минимальный интервал между ручными нажатиями кнопки обновления.
+  static const Duration manualCooldown = Duration(seconds: 10);
+
+  Duration remainingCooldown(DateTime now) {
+    final last = lastManualTriggerAt;
+    if (last == null) return Duration.zero;
+    final elapsed = now.difference(last);
+    if (elapsed >= manualCooldown) return Duration.zero;
+    return manualCooldown - elapsed;
+  }
+
+  RatesSyncState copyWith({
+    bool? isRefreshing,
+    DateTime? lastManualTriggerAt,
+  }) {
+    return RatesSyncState(
+      isRefreshing: isRefreshing ?? this.isRefreshing,
+      lastManualTriggerAt: lastManualTriggerAt ?? this.lastManualTriggerAt,
+    );
+  }
+}
+
+class RatesSyncNotifier extends Notifier<RatesSyncState> {
+  @override
+  RatesSyncState build() => const RatesSyncState();
+
+  void setRefreshing(bool value) {
+    state = state.copyWith(isRefreshing: value);
+  }
+
+  void markManualTrigger(DateTime timestamp) {
+    state = state.copyWith(lastManualTriggerAt: timestamp);
+  }
+}
+
+final ratesSyncStateProvider =
+    NotifierProvider<RatesSyncNotifier, RatesSyncState>(RatesSyncNotifier.new);
 
 final champStateProvider =
     NotifierProvider<ChampStateNotifier, ChampAppState>(ChampStateNotifier.new);
@@ -29,6 +79,20 @@ class TransactionActionFeedback {
 
   final String primaryMessage;
   final String? autoSaveMessage;
+}
+
+class RatesRefreshOutcome {
+  const RatesRefreshOutcome({
+    required this.updated,
+    required this.usedOfflineCache,
+    required this.blockedByCooldown,
+    required this.message,
+  });
+
+  final bool updated;
+  final bool usedOfflineCache;
+  final bool blockedByCooldown;
+  final String message;
 }
 
 class ChampStateNotifier extends Notifier<ChampAppState> {
@@ -63,23 +127,61 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
   }
 
   void updateRates(CurrencyRatesSnapshot rates) {
-    _commit(state.copyWith(rates: rates));
+    final normalized = rates.copyWith(isOfflineCache: false);
+    ref.read(storageServiceProvider).saveCachedRates(normalized);
+    _commit(state.copyWith(rates: normalized));
   }
 
   void simulateMarketRates() {
     final service = ref.read(ratesServiceProvider);
     final updated = service.simulateMarketJitter(state.rates);
+    ref.read(storageServiceProvider).saveCachedRates(updated);
     _commit(state.copyWith(rates: updated));
   }
 
-  Future<bool> refreshLiveRates() async {
-    final service = ref.read(ratesServiceProvider);
-    final fetched = await service.fetchLiveOrFallback(fallback: state.rates);
-    final changed = fetched.source != state.rates.source ||
-        fetched.usd != state.rates.usd ||
-        fetched.eur != state.rates.eur;
-    _commit(state.copyWith(rates: fetched));
-    return changed;
+  /// Выполняет обновление живых курсов (НБУ + Monobank + WhiteBIT) с защитой от спама кликами.
+  Future<RatesRefreshOutcome> refreshLiveRates({bool manual = false}) async {
+    final syncState = ref.read(ratesSyncStateProvider);
+    final syncNotifier = ref.read(ratesSyncStateProvider.notifier);
+
+    if (syncState.isRefreshing) {
+      return const RatesRefreshOutcome(
+        updated: false,
+        usedOfflineCache: false,
+        blockedByCooldown: true,
+        message: 'Обновление курсов уже выполняется...',
+      );
+    }
+
+    final now = DateTime.now();
+    if (manual) {
+      final remaining = syncState.remainingCooldown(now);
+      if (remaining > Duration.zero) {
+        final sec = remaining.inSeconds.clamp(1, 60);
+        return RatesRefreshOutcome(
+          updated: false,
+          usedOfflineCache: state.rates.isOfflineCache,
+          blockedByCooldown: true,
+          message: 'Повторите обновление через $sec сек.',
+        );
+      }
+      syncNotifier.markManualTrigger(now);
+    }
+
+    syncNotifier.setRefreshing(true);
+    try {
+      final service = ref.read(ratesServiceProvider);
+      final result = await service.fetchLiveRates(fallback: state.rates);
+      _commit(state.copyWith(rates: result.snapshot));
+      return RatesRefreshOutcome(
+        updated: result.didUpdateFromNetwork,
+        usedOfflineCache: result.usedOfflineCache,
+        blockedByCooldown: false,
+        message: result.statusMessage,
+      );
+    } finally {
+      syncNotifier.setRefreshing(false);
+    }
   }
 
   void updateSavingsRule(SavingsRule rule) {
@@ -107,7 +209,7 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
     _commit(state.copyWith(accounts: updatedAccounts));
   }
 
-  /// Adds an expense, income, or transfer and triggers CHAMP auto-savings rules.
+  /// Добавляет расход, доход или перевод и применяет правила автонакоплений CHAMP.
   TransactionActionFeedback? addTransaction({
     required TransactionType type,
     required String accountId,
@@ -146,7 +248,7 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
         ),
       );
 
-      // Auto-savings rule 1: Round-up on UAH card & credit card expenses.
+      // Правило автонакопления 1: округление карточных трат в UAH.
       final isEligibleCard = account.currency == ChampCurrency.uah &&
           account.id != 'privat_envelope' &&
           (account.type == AccountType.card ||
@@ -201,7 +303,7 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
         ),
       );
 
-      // Auto-savings rule 2: Percentage of income routed to PrivatBank Envelope.
+      // Правило автонакопления 2: отчисление % от доходов в «ПриватБанк Конверт».
       if (savingsRule.incomeSaveEnabled && account.id != 'privat_envelope') {
         final saveOriginal = savingsRule.calculateIncomeSaveAmount(amount);
         final saveUah = double.parse(
@@ -296,7 +398,7 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
     );
   }
 
-  /// Deletes transaction and rolls back account balance(s) accurately.
+  /// Удаляет транзакцию и точно откатывает баланс затронутых счетов.
   void deleteTransaction(String txId) {
     final idx = state.transactions.indexWhere((t) => t.id == txId);
     if (idx == -1) return;
@@ -345,7 +447,7 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
     _commit(imported);
   }
 
-  /// Computes a dynamic AI Financial Advisor insight from current portfolio state.
+  /// Формирует динамический инсайт финансового AI-советника по текущему портфелю.
   String buildAiAdvisorInsight() {
     final privat = state.accountById('privat_credit');
     if (privat != null && privat.usedCredit > 0) {
@@ -358,8 +460,16 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
     final usdtAcc = state.accountById('whitebit_usdt');
     final eurAcc = state.accountById('cash_eur');
     final hardCurrencyUah =
-        state.rates.convert(usdtAcc?.balance ?? 0, ChampCurrency.usdt, ChampCurrency.uah) +
-            state.rates.convert(eurAcc?.balance ?? 0, ChampCurrency.eur, ChampCurrency.uah);
+        state.rates.convert(
+              usdtAcc?.balance ?? 0,
+              ChampCurrency.usdt,
+              ChampCurrency.uah,
+            ) +
+            state.rates.convert(
+              eurAcc?.balance ?? 0,
+              ChampCurrency.eur,
+              ChampCurrency.uah,
+            );
     if (hardCurrencyUah > 50000) {
       return 'Валютная подушка (USDT + EUR) эквивалентна '
           '${MoneyFormatter.format(hardCurrencyUah, ChampCurrency.uah)}. '

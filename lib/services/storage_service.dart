@@ -6,16 +6,19 @@ import '../core/utils/money_formatter.dart';
 import '../models/models.dart';
 import 'rates_service.dart';
 
-/// Local-first persistence layer using SharedPreferences + full JSON export/import.
-/// Pre-populates the 7 core Ukrainian accounts when no saved state exists.
+/// Локальное хранилище CHAMP Finance на базе SharedPreferences с JSON Export/Import
+/// и выделенным офлайн-кэшем курсов валют и отметки троттлинга Monobank API.
 class StorageService {
   StorageService(this._prefs);
 
   static const String storageKey = 'champ_finance_ua_v1';
+  static const String ratesCacheKey = 'champ_finance_rates_cache_v1';
+  static const String monobankLastFetchKey =
+      'champ_finance_monobank_last_fetch_v1';
 
   final SharedPreferences _prefs;
 
-  /// Creates the default CHAMP Finance state with all 7 UA accounts and initial history.
+  /// Создает базовое состояние CHAMP Finance с 7 предзаполненными счетами UA-портфеля.
   static ChampAppState createDefaultState({DateTime? now}) {
     final current = now ?? DateTime.now();
     final today = MoneyFormatter.formatIsoDate(current);
@@ -168,23 +171,50 @@ class StorageService {
     );
   }
 
+  /// Загружает состояние приложения, подставляя последний успешный кэш курсов,
+  /// чтобы расчет Net Worth работал мгновенно даже без интернета.
   ChampAppState loadState() {
+    final cachedRates = loadCachedRates();
     final raw = _prefs.getString(storageKey);
-    if (raw == null || raw.isEmpty) {
-      return createDefaultState();
-    }
-    try {
-      final decoded = jsonDecode(raw);
-      if (decoded is Map<String, dynamic>) {
-        final loaded = ChampAppState.fromJson(decoded);
-        if (loaded.accounts.isNotEmpty) {
-          return loaded;
+
+    if (raw != null && raw.isNotEmpty) {
+      try {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map<String, dynamic>) {
+          final loaded = ChampAppState.fromJson(decoded);
+          if (loaded.accounts.isNotEmpty) {
+            if (cachedRates != null &&
+                _isNewerOrMissing(cachedRates, loaded.rates)) {
+              return loaded.copyWith(
+                rates: cachedRates.copyWith(isOfflineCache: true),
+              );
+            }
+            return loaded;
+          }
         }
+      } catch (_) {
+        // При повреждении сохраненного JSON безопасно откатываемся на базовое состояние.
       }
-    } catch (_) {
-      // Fall back cleanly if stored payload is corrupted.
     }
-    return createDefaultState();
+
+    final defaults = createDefaultState();
+    if (cachedRates != null) {
+      return defaults.copyWith(
+        rates: cachedRates.copyWith(isOfflineCache: true),
+      );
+    }
+    return defaults;
+  }
+
+  bool _isNewerOrMissing(
+    CurrencyRatesSnapshot cached,
+    CurrencyRatesSnapshot current,
+  ) {
+    final cachedTime = cached.updatedAt;
+    final currentTime = current.updatedAt;
+    if (cachedTime == null) return false;
+    if (currentTime == null) return true;
+    return cachedTime.isAfter(currentTime);
   }
 
   Future<bool> saveState(ChampAppState state) {
@@ -192,26 +222,67 @@ class StorageService {
     return _prefs.setString(storageKey, raw);
   }
 
-  Future<bool> clearState() {
+  /// Загружает последний успешно сохраненный снимок курсов валют из офлайн-кэша.
+  CurrencyRatesSnapshot? loadCachedRates() {
+    final raw = _prefs.getString(ratesCacheKey);
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic>) {
+        return CurrencyRatesSnapshot.fromJson(decoded);
+      }
+    } catch (_) {
+      return null;
+    }
+    return null;
+  }
+
+  /// Сохраняет последний успешный снимок курсов валют в SharedPreferences.
+  Future<bool> saveCachedRates(CurrencyRatesSnapshot rates) {
+    final raw = jsonEncode(rates.toJson());
+    return _prefs.setString(ratesCacheKey, raw);
+  }
+
+  /// Возвращает время последнего обращения к Monobank API для контроля 5-минутного троттлинга.
+  DateTime? loadLastMonobankFetchAt() {
+    final raw = _prefs.getString(monobankLastFetchKey);
+    if (raw == null || raw.isEmpty) return null;
+    return DateTime.tryParse(raw);
+  }
+
+  /// Фиксирует время обращения к Monobank API в SharedPreferences.
+  Future<bool> saveLastMonobankFetchAt(DateTime timestamp) {
+    return _prefs.setString(
+      monobankLastFetchKey,
+      timestamp.toUtc().toIso8601String(),
+    );
+  }
+
+  Future<bool> clearState() async {
+    await _prefs.remove(ratesCacheKey);
+    await _prefs.remove(monobankLastFetchKey);
     return _prefs.remove(storageKey);
   }
 
-  /// Exports current state as pretty-printed JSON for backup/transfer.
+  /// Экспортирует текущее состояние в форматированный JSON для резервной копии.
   String exportJson(ChampAppState state) {
     const encoder = JsonEncoder.withIndent('  ');
     return encoder.convert(state.toJson());
   }
 
-  /// Validates and parses an imported JSON backup string.
-  /// Throws [FormatException] if invalid or missing accounts.
+  /// Проверяет и загружает состояние из JSON-резервной копии.
   ChampAppState importJson(String rawJson) {
     final decoded = jsonDecode(rawJson);
     if (decoded is! Map<String, dynamic>) {
-      throw const FormatException('Ожидается JSON-объект состояния CHAMP Finance');
+      throw const FormatException(
+        'Ожидается JSON-объект состояния CHAMP Finance',
+      );
     }
     final parsed = ChampAppState.fromJson(decoded);
     if (parsed.accounts.isEmpty) {
-      throw const FormatException('В резервной копии не найдено ни одного счета');
+      throw const FormatException(
+        'В резервной копии не найдено ни одного счета',
+      );
     }
     return parsed;
   }

@@ -1,3 +1,6 @@
+import 'dart:convert';
+import 'dart:io';
+
 import 'package:champ_finance/features/smart_input/smart_input_parser.dart';
 import 'package:champ_finance/models/models.dart';
 import 'package:champ_finance/services/champ_state_provider.dart';
@@ -5,6 +8,8 @@ import 'package:champ_finance/services/rates_service.dart';
 import 'package:champ_finance/services/storage_service.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
@@ -12,8 +17,8 @@ void main() {
     SharedPreferences.setMockInitialValues(<String, Object>{});
   });
 
-  group('StorageService & Default 7 UA Accounts', () {
-    test('loads 7 pre-populated accounts and computes Net Worth accurately',
+  group('StorageService и 7 предзаполненных UA-счетов', () {
+    test('загружает 7 счетов и точно рассчитывает Net Worth с учетом кредитного лимита',
         () async {
       final prefs = await SharedPreferences.getInstance();
       final storage = StorageService(prefs);
@@ -41,12 +46,15 @@ void main() {
       final envelope = state.accountById('privat_envelope')!;
       expect(envelope.goalProgressPercent, 53);
 
-      // Total debt in UAH is 8500 UAH from PrivatBank Universal.
+      // Кредитный долг ПриватБанка составляет 8 500 ₴.
       expect(state.totalDebtInBase, closeTo(8500.0, 0.01));
-      expect(state.netWorthInBase, closeTo(state.totalAssetsInBase - 8500.0, 0.01));
+      expect(
+        state.netWorthInBase,
+        closeTo(state.totalAssetsInBase - 8500.0, 0.01),
+      );
     });
 
-    test('exports and imports JSON state without losing accounts or rules',
+    test('экспортирует и импортирует JSON-состояние без потери данных',
         () async {
       final prefs = await SharedPreferences.getInstance();
       final storage = StorageService(prefs);
@@ -58,12 +66,15 @@ void main() {
       expect(restored.accounts.length, original.accounts.length);
       expect(restored.transactions.length, original.transactions.length);
       expect(restored.rates.usd, original.rates.usd);
-      expect(restored.savingsRule.roundUpStep, original.savingsRule.roundUpStep);
+      expect(
+        restored.savingsRule.roundUpStep,
+        original.savingsRule.roundUpStep,
+      );
     });
   });
 
   group('CHAMP AI SmartInputParser', () {
-    test('parses expense with Monobank Black card', () {
+    test('распознает расход по Monobank Black', () {
       final parsed = SmartInputParser.parse('Кофе 125 грн с моно черной');
       expect(parsed, isNotNull);
       expect(parsed!.type, TransactionType.expense);
@@ -72,8 +83,9 @@ void main() {
       expect(parsed.category, 'Кафе и рестораны');
     });
 
-    test('parses grocery expense with Monobank White card', () {
-      final parsed = SmartInputParser.parse('Продукты Сильпо 845 грн моно белая');
+    test('распознает продукты по Monobank White', () {
+      final parsed =
+          SmartInputParser.parse('Продукты Сильпо 845 грн моно белая');
       expect(parsed, isNotNull);
       expect(parsed!.type, TransactionType.expense);
       expect(parsed.amount, 845.0);
@@ -81,7 +93,7 @@ void main() {
       expect(parsed.category, 'Продукты');
     });
 
-    test('parses crypto income to WhiteBIT USDT', () {
+    test('распознает криптодоход на WhiteBIT USDT', () {
       final parsed = SmartInputParser.parse('Зарплата 1200 USDT на WhiteBIT');
       expect(parsed, isNotNull);
       expect(parsed!.type, TransactionType.income);
@@ -90,7 +102,7 @@ void main() {
       expect(parsed.detectedCurrency, ChampCurrency.usdt);
     });
 
-    test('parses taxi expense on PrivatBank', () {
+    test('распознает такси по карте ПриватБанка', () {
       final parsed = SmartInputParser.parse('Такси 210 грн приват');
       expect(parsed, isNotNull);
       expect(parsed!.type, TransactionType.expense);
@@ -99,7 +111,7 @@ void main() {
       expect(parsed.category, 'Транспорт и такси');
     });
 
-    test('parses transfer into PrivatBank Envelope', () {
+    test('распознает перевод в ПриватБанк Конверт', () {
       final parsed = SmartInputParser.parse('Перевод 1000 грн в конверт');
       expect(parsed, isNotNull);
       expect(parsed!.type, TransactionType.transfer);
@@ -108,14 +120,212 @@ void main() {
       expect(parsed.amount, 1000.0);
     });
 
-    test('returns null when no numeric amount is found', () {
+    test('возвращает null, если в строке нет числовой суммы', () {
       expect(SmartInputParser.parse('Кофе с моно черной'), isNull);
     });
   });
 
-  group('ChampStateNotifier auto-savings & rollback', () {
-    test('applies round-up to PrivatBank Envelope on UAH card expense',
+  group('RatesService: парсинг НБУ/Monobank/WhiteBIT, троттлинг и офлайн-кэш',
+      () {
+    test('корректно парсит JSON-ответы НБУ, Monobank и WhiteBIT', () {
+      final nbuJson = jsonEncode(<Map<String, dynamic>>[
+        <String, dynamic>{'r030': 840, 'cc': 'USD', 'rate': 41.7321},
+        <String, dynamic>{'r030': 978, 'cc': 'EUR', 'rate': 45.1289},
+        <String, dynamic>{'r030': 985, 'cc': 'PLN', 'rate': 10.45},
+      ]);
+      final nbu = RatesService.parseNbuResponse(nbuJson);
+      expect(nbu.usd, 41.73);
+      expect(nbu.eur, 45.13);
+
+      final monoJson = jsonEncode(<Map<String, dynamic>>[
+        <String, dynamic>{
+          'currencyCodeA': 840,
+          'currencyCodeB': 980,
+          'rateBuy': 41.60,
+          'rateSell': 42.05,
+        },
+        <String, dynamic>{
+          'currencyCodeA': 978,
+          'currencyCodeB': 980,
+          'rateBuy': 44.95,
+          'rateSell': 45.65,
+        },
+        // Кросс-пара EUR/USD не должна перезаписывать пары к UAH (980).
+        <String, dynamic>{
+          'currencyCodeA': 978,
+          'currencyCodeB': 840,
+          'rateBuy': 1.07,
+          'rateSell': 1.09,
+        },
+      ]);
+      final mono = RatesService.parseMonobankResponse(monoJson);
+      expect(mono.usdBuy, 41.60);
+      expect(mono.usdSell, 42.05);
+      expect(mono.eurBuy, 44.95);
+      expect(mono.eurSell, 45.65);
+
+      final whiteBitJson = jsonEncode(<String, dynamic>{
+        'USDT_UAH': <String, dynamic>{'last_price': '42.184'},
+      });
+      final usdt = RatesService.parseWhiteBitUsdtResponse(whiteBitJson);
+      expect(usdt, 42.18);
+    });
+
+    test(
+        'загружает живые курсы, сохраняет их в кэш StorageService и соблюдает 5-минутный троттлинг Monobank',
         () async {
+      final prefs = await SharedPreferences.getInstance();
+      final storage = StorageService(prefs);
+
+      var currentTime = DateTime.utc(2026, 12, 19, 19, 40);
+      var monoHits = 0;
+
+      final mockClient = MockClient((http.Request request) async {
+        final host = request.url.host;
+        if (host == 'bank.gov.ua') {
+          return http.Response(
+            jsonEncode(<Map<String, dynamic>>[
+              <String, dynamic>{'cc': 'USD', 'rate': 41.70},
+              <String, dynamic>{'cc': 'EUR', 'rate': 45.10},
+            ]),
+            200,
+          );
+        }
+        if (host == 'api.monobank.ua') {
+          monoHits++;
+          return http.Response(
+            jsonEncode(<Map<String, dynamic>>[
+              <String, dynamic>{
+                'currencyCodeA': 840,
+                'currencyCodeB': 980,
+                'rateBuy': 41.65,
+                'rateSell': 42.10,
+              },
+              <String, dynamic>{
+                'currencyCodeA': 978,
+                'currencyCodeB': 980,
+                'rateBuy': 45.00,
+                'rateSell': 45.75,
+              },
+            ]),
+            200,
+          );
+        }
+        if (host == 'whitebit.com') {
+          return http.Response(
+            jsonEncode(<String, dynamic>{
+              'USDT_UAH': <String, dynamic>{'last_price': '42.25'},
+            }),
+            200,
+          );
+        }
+        return http.Response('Not Found', 404);
+      });
+
+      final service = RatesService(
+        httpClient: mockClient,
+        storageService: storage,
+        nowProvider: () => currentTime,
+      );
+      addTearDown(service.dispose);
+
+      // 1-й запрос: все 3 источника отвечают, кэш сохраняется.
+      final first = await service.fetchLiveRates();
+      expect(first.didUpdateFromNetwork, isTrue);
+      expect(first.usedOfflineCache, isFalse);
+      expect(first.monobankThrottled, isFalse);
+      expect(monoHits, 1);
+      expect(first.snapshot.usd, 42.10);
+      expect(first.snapshot.eur, 45.75);
+      expect(first.snapshot.usdt, 42.25);
+      expect(first.snapshot.usdBuy, 41.65);
+      expect(first.snapshot.nbuUsd, 41.70);
+      expect(first.snapshot.source, 'Monobank / НБУ');
+
+      // Проверяем, что кэш сохранен в SharedPreferences и подхватывается при старте.
+      final cached = storage.loadCachedRates();
+      expect(cached, isNotNull);
+      expect(cached!.usd, 42.10);
+      final restoredState = storage.loadState();
+      expect(restoredState.rates.usd, 42.10);
+      expect(restoredState.rates.isOfflineCache, isTrue);
+
+      // 2-й запрос через 2 минуты: Monobank должен быть заблокирован троттлингом.
+      currentTime = currentTime.add(const Duration(minutes: 2));
+      expect(service.canQueryMonobank(), isFalse);
+      final second = await service.fetchLiveRates();
+      expect(monoHits, 1);
+      expect(second.monobankThrottled, isTrue);
+      expect(second.snapshot.usd, 42.10);
+
+      // 3-й запрос через 6 минут от первого: Monobank снова доступен.
+      currentTime = currentTime.add(const Duration(minutes: 4));
+      expect(service.canQueryMonobank(), isTrue);
+      final third = await service.fetchLiveRates();
+      expect(monoHits, 2);
+      expect(third.monobankThrottled, isFalse);
+    });
+
+    test('откатывается на офлайн-кэш при обрыве сети или HTTP 429', () async {
+      final prefs = await SharedPreferences.getInstance();
+      final storage = StorageService(prefs);
+
+      final savedSnapshot = CurrencyRatesSnapshot(
+        usd: 42.30,
+        eur: 45.90,
+        usdt: 42.40,
+        usdBuy: 41.80,
+        usdSell: 42.30,
+        nbuUsd: 41.95,
+        source: 'Monobank / НБУ',
+        isOfflineCache: false,
+        updatedAt: DateTime.utc(2026, 12, 19, 18, 15),
+      );
+      await storage.saveCachedRates(savedSnapshot);
+
+      // Сценарий 1: полный обрыв сети (SocketException) на всех хостах.
+      final offlineClient = MockClient((_) async {
+        throw const SocketException('Нет доступа к сети');
+      });
+      final offlineService = RatesService(
+        httpClient: offlineClient,
+        storageService: storage,
+        nowProvider: () => DateTime.utc(2026, 12, 19, 20, 00),
+      );
+      addTearDown(offlineService.dispose);
+
+      final offlineResult = await offlineService.fetchLiveRates();
+      expect(offlineResult.didUpdateFromNetwork, isFalse);
+      expect(offlineResult.usedOfflineCache, isTrue);
+      expect(offlineResult.snapshot.isOfflineCache, isTrue);
+      expect(offlineResult.snapshot.usd, 42.30);
+      expect(offlineResult.snapshot.eur, 45.90);
+      expect(offlineResult.snapshot.usdt, 42.40);
+
+      // Сценарий 2: Monobank вернул 429, НБУ и WhiteBIT тоже недоступны -> кэш сохраняется.
+      final rateLimitClient = MockClient((http.Request request) async {
+        if (request.url.host == 'api.monobank.ua') {
+          return http.Response('{"errorDescription":"Too many requests"}', 429);
+        }
+        return http.Response('Service Unavailable', 503);
+      });
+      final limitService = RatesService(
+        httpClient: rateLimitClient,
+        storageService: storage,
+        nowProvider: () => DateTime.utc(2026, 12, 19, 20, 10),
+      );
+      addTearDown(limitService.dispose);
+
+      final limitResult = await limitService.fetchLiveRates();
+      expect(limitResult.usedOfflineCache, isTrue);
+      expect(limitResult.monobankRateLimited, isTrue);
+      expect(limitResult.snapshot.usd, 42.30);
+      expect(limitResult.snapshot.isOfflineCache, isTrue);
+    });
+  });
+
+  group('ChampStateNotifier: автонакопления, откат и анти-спам обновления', () {
+    test('применяет округление трат в ПриватБанк Конверт', () async {
       final prefs = await SharedPreferences.getInstance();
       final container = ProviderContainer(
         overrides: [
@@ -131,7 +341,7 @@ void main() {
           .accountById('privat_envelope')!
           .balance;
 
-      // Default round-up step is 50 UAH: 125 -> remainder 25 -> +25 UAH to Envelope
+      // Шаг округления по умолчанию — 50 ₴: 125 ₴ -> сдача 25 ₴ уходит в Конверт.
       final feedback = container.read(champStateProvider.notifier).addTransaction(
             type: TransactionType.expense,
             accountId: 'mono_black',
@@ -152,7 +362,7 @@ void main() {
       expect(afterEnv, closeTo(beforeEnv + 25.0, 0.01));
     });
 
-    test('applies income % savings and supports transaction delete rollback',
+    test('применяет отчисление % с дохода и откатывает балансы при удалении',
         () async {
       final prefs = await SharedPreferences.getInstance();
       final container = ProviderContainer(
@@ -169,7 +379,7 @@ void main() {
           .accountById('privat_envelope')!
           .balance;
 
-      // Default income save is 10%: 1000 UAH income -> +900 net on White, +100 on Envelope
+      // По умолчанию 10% от дохода 1000 ₴ -> +900 ₴ на White, +100 ₴ в Конверт.
       container.read(champStateProvider.notifier).addTransaction(
             type: TransactionType.income,
             accountId: 'mono_white',
@@ -187,10 +397,14 @@ void main() {
       expect(midWhite, closeTo(beforeWhite + 900.0, 0.01));
       expect(midEnv, closeTo(beforeEnv + 100.0, 0.01));
 
-      // Roll back the top two transactions (auto-save transfer + income)
+      // Откат двух последних транзакций (автоперевод + доход).
       final txList = container.read(champStateProvider).transactions;
-      container.read(champStateProvider.notifier).deleteTransaction(txList[0].id);
-      container.read(champStateProvider.notifier).deleteTransaction(txList[1].id);
+      container
+          .read(champStateProvider.notifier)
+          .deleteTransaction(txList[0].id);
+      container
+          .read(champStateProvider.notifier)
+          .deleteTransaction(txList[1].id);
 
       final endWhite =
           container.read(champStateProvider).accountById('mono_white')!.balance;
@@ -202,7 +416,47 @@ void main() {
       expect(endEnv, closeTo(beforeEnv, 0.01));
     });
 
-    test('converts currency accurately using RatesService', () {
+    test('защищает ручное обновление курсов от спама кликами (cooldown)',
+        () async {
+      final prefs = await SharedPreferences.getInstance();
+      final storage = StorageService(prefs);
+      final mockClient = MockClient((http.Request req) async {
+        if (req.url.host == 'bank.gov.ua') {
+          return http.Response(
+            jsonEncode(<Map<String, dynamic>>[
+              <String, dynamic>{'cc': 'USD', 'rate': 41.80},
+              <String, dynamic>{'cc': 'EUR', 'rate': 45.20},
+            ]),
+            200,
+          );
+        }
+        return http.Response('[]', 200);
+      });
+
+      final container = ProviderContainer(
+        overrides: [
+          storageServiceProvider.overrideWithValue(storage),
+          ratesServiceProvider.overrideWithValue(
+            RatesService(httpClient: mockClient, storageService: storage),
+          ),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      final first = await container
+          .read(champStateProvider.notifier)
+          .refreshLiveRates(manual: true);
+      expect(first.blockedByCooldown, isFalse);
+      expect(first.updated, isTrue);
+
+      // Повторное немедленное нажатие должно быть заблокировано защитой от спама.
+      final second = await container
+          .read(champStateProvider.notifier)
+          .refreshLiveRates(manual: true);
+      expect(second.blockedByCooldown, isTrue);
+    });
+
+    test('точно конвертирует валюты через RatesService', () {
       final service = RatesService();
       addTearDown(service.dispose);
 

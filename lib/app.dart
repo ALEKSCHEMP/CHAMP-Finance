@@ -1,16 +1,39 @@
-import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'core/theme/champ_theme.dart';
 import 'features/dashboard/dashboard_screen.dart';
 import 'services/champ_state_provider.dart';
 
-/// Root CHAMP Finance application widget supporting live OLED Dark / Crisp Light theme switching.
-class ChampFinanceApp extends ConsumerWidget {
-  const ChampFinanceApp({super.key});
+/// Корневой виджет CHAMP Finance с мгновенным переключением тем
+/// (OLED Dark / Crisp Light) и фоновой синхронизацией курсов валют при старте.
+class ChampFinanceApp extends ConsumerStatefulWidget {
+  const ChampFinanceApp({
+    super.key,
+    this.autoSyncRatesOnStart = true,
+  });
+
+  /// Автоматически запрашивать живые курсы НБУ/Monobank после первого кадра.
+  final bool autoSyncRatesOnStart;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<ChampFinanceApp> createState() => _ChampFinanceAppState();
+}
+
+class _ChampFinanceAppState extends ConsumerState<ChampFinanceApp> {
+  @override
+  void initState() {
+    super.initState();
+    if (widget.autoSyncRatesOnStart) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        ref.read(champStateProvider.notifier).refreshLiveRates(manual: false);
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final isDark = ref.watch(champStateProvider.select((s) => s.isDark));
 
     return MaterialApp(

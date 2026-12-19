@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/theme/champ_theme.dart';
 import '../../models/models.dart';
+import '../../services/champ_state_provider.dart';
 import '../savings_analytics/analytics_panel.dart';
 import '../savings_analytics/savings_panel.dart';
 import '../smart_input/smart_input_card.dart';
@@ -31,6 +32,14 @@ class DashboardScreen extends ConsumerWidget {
       );
   }
 
+  Future<void> _handleRefreshRates(BuildContext context, WidgetRef ref) async {
+    final outcome = await ref
+        .read(champStateProvider.notifier)
+        .refreshLiveRates(manual: true);
+    if (!context.mounted) return;
+    _notify(context, outcome.message);
+  }
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final c = context.champColors;
@@ -45,6 +54,7 @@ class DashboardScreen extends ConsumerWidget {
                 context,
                 onNotify: (m) => _notify(context, m),
               ),
+              onRefreshRates: () => _handleRefreshRates(context, ref),
               onOpenBackup: () => showJsonBackupModal(
                 context,
                 onNotify: (m) => _notify(context, m),
@@ -81,6 +91,8 @@ class DashboardScreen extends ConsumerWidget {
                               context,
                               onNotify: (m) => _notify(context, m),
                             ),
+                            onRefreshRates: () =>
+                                _handleRefreshRates(context, ref),
                           );
 
                           final smartInputCard = SmartInputCard(

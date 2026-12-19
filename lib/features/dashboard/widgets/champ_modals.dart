@@ -727,23 +727,24 @@ class _RatesFormState extends ConsumerState<_RatesForm> {
 
   Future<void> _fetchLiveApi() async {
     setState(() => _fetchingLive = true);
-    final service = ref.read(ratesServiceProvider);
-    final current = ref.read(champStateProvider).rates;
-    final fetched = await service.fetchLiveOrFallback(fallback: current);
+    final outcome = await ref
+        .read(champStateProvider.notifier)
+        .refreshLiveRates(manual: true);
     if (!mounted) return;
+    final latest = ref.read(champStateProvider).rates;
     setState(() {
       _fetchingLive = false;
-      _usdCtrl.text = fetched.usd.toStringAsFixed(2);
-      _eurCtrl.text = fetched.eur.toStringAsFixed(2);
-      _usdtCtrl.text = fetched.usdt.toStringAsFixed(2);
+      _usdCtrl.text = latest.usd.toStringAsFixed(2);
+      _eurCtrl.text = latest.eur.toStringAsFixed(2);
+      _usdtCtrl.text = latest.usdt.toStringAsFixed(2);
     });
-    widget.onNotify('Источник курсов: ${fetched.source}');
+    widget.onNotify(outcome.message);
   }
 
   @override
   Widget build(BuildContext context) {
     final c = context.champColors;
-    final currentSource = ref.watch(champStateProvider).rates.source;
+    final rates = ref.watch(champStateProvider).rates;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -752,11 +753,53 @@ class _RatesFormState extends ConsumerState<_RatesForm> {
         const _ModalHeader(title: 'Курсы валют (к UAH)'),
         const SizedBox(height: 6),
         Text(
-          'Источник: $currentSource',
+          'Статус: ${rates.statusBadgeText}',
           style: ChampTypography.mono(fontSize: 10.5, color: c.textSecondary),
         ),
-        const SizedBox(height: 16),
-        const _FieldLabel('USD / UAH (НБУ / Межбанк)'),
+        if (rates.usdBuy != null ||
+            rates.eurBuy != null ||
+            rates.nbuUsd != null) ...[
+          const SizedBox(height: 10),
+          Container(
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: c.bgSecondary,
+              borderRadius: BorderRadius.circular(7),
+              border: Border.all(color: c.border),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                if (rates.usdBuy != null && rates.usdSell != null)
+                  Text(
+                    'Monobank USD: ${rates.usdBuy!.toStringAsFixed(2)} / ${rates.usdSell!.toStringAsFixed(2)} ₴',
+                    style: ChampTypography.mono(
+                      fontSize: 10.5,
+                      color: c.textPrimary,
+                    ),
+                  ),
+                if (rates.eurBuy != null && rates.eurSell != null)
+                  Text(
+                    'Monobank EUR: ${rates.eurBuy!.toStringAsFixed(2)} / ${rates.eurSell!.toStringAsFixed(2)} ₴',
+                    style: ChampTypography.mono(
+                      fontSize: 10.5,
+                      color: c.textPrimary,
+                    ),
+                  ),
+                if (rates.nbuUsd != null || rates.nbuEur != null)
+                  Text(
+                    'НБУ офиц.: USD ${rates.nbuUsd?.toStringAsFixed(2) ?? '—'} • EUR ${rates.nbuEur?.toStringAsFixed(2) ?? '—'} ₴',
+                    style: ChampTypography.mono(
+                      fontSize: 10.5,
+                      color: c.textSecondary,
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ],
+        const SizedBox(height: 14),
+        const _FieldLabel('USD / UAH (Monobank / НБУ)'),
         TextField(
           controller: _usdCtrl,
           keyboardType: const TextInputType.numberWithOptions(decimal: true),
@@ -770,7 +813,7 @@ class _RatesFormState extends ConsumerState<_RatesForm> {
           style: ChampTypography.mono(fontSize: 14, color: c.textPrimary),
         ),
         const SizedBox(height: 12),
-        const _FieldLabel('USDT / UAH (P2P / WhiteBIT)'),
+        const _FieldLabel('USDT / UAH (WhiteBIT / Рынок)'),
         TextField(
           controller: _usdtCtrl,
           keyboardType: const TextInputType.numberWithOptions(decimal: true),
@@ -829,11 +872,12 @@ class _RatesFormState extends ConsumerState<_RatesForm> {
                     ) ??
                     41.65;
                 ref.read(champStateProvider.notifier).updateRates(
-                      CurrencyRatesSnapshot(
+                      rates.copyWith(
                         usd: usd,
                         eur: eur,
                         usdt: usdt,
                         source: 'Ручная настройка',
+                        isOfflineCache: false,
                         updatedAt: DateTime.now(),
                       ),
                     );

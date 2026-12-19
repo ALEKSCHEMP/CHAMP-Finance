@@ -1,21 +1,23 @@
-import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../core/theme/champ_theme.dart';
 import '../../../core/theme/champ_widgets.dart';
 import '../../../services/champ_state_provider.dart';
 
-/// Monochrome sticky top bar with CHAMP branding, currency rates pill,
-/// OLED Dark / Crisp Light toggle, JSON backup button, and reset action.
+/// Монохромная верхняя панель навигации с логотипом CHAMP, виджетом курсов валют,
+/// индикатором источника/времени обновления, кнопкой ручной синхронизации и переключателем темы.
 class ChampHeader extends ConsumerWidget {
   const ChampHeader({
     super.key,
     required this.onOpenRates,
+    required this.onRefreshRates,
     required this.onOpenBackup,
     required this.onOpenReset,
   });
 
   final VoidCallback onOpenRates;
+  final VoidCallback onRefreshRates;
   final VoidCallback onOpenBackup;
   final VoidCallback onOpenReset;
 
@@ -23,6 +25,7 @@ class ChampHeader extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final c = context.champColors;
     final state = ref.watch(champStateProvider);
+    final syncState = ref.watch(ratesSyncStateProvider);
     final notifier = ref.read(champStateProvider.notifier);
 
     return Container(
@@ -38,14 +41,14 @@ class ChampHeader extends ConsumerWidget {
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
             child: LayoutBuilder(
               builder: (context, constraints) {
-                final isCompact = constraints.maxWidth < 720;
+                final isCompact = constraints.maxWidth < 760;
                 return Wrap(
                   alignment: WrapAlignment.spaceBetween,
                   crossAxisAlignment: WrapCrossAlignment.center,
                   spacing: 12,
                   runSpacing: 10,
                   children: <Widget>[
-                    // Logo + Title
+                    // Логотип и подпись CHAMP
                     Row(
                       mainAxisSize: MainAxisSize.min,
                       children: <Widget>[
@@ -100,7 +103,7 @@ class ChampHeader extends ConsumerWidget {
                       ],
                     ),
 
-                    // Rates pill + Theme toggle + Backup + Reset
+                    // Виджет курсов + статус источника + кнопка обновления + действия
                     SingleChildScrollView(
                       scrollDirection: Axis.horizontal,
                       child: Row(
@@ -111,7 +114,7 @@ class ChampHeader extends ConsumerWidget {
                             borderRadius: 7,
                             padding: const EdgeInsets.symmetric(
                               horizontal: 11,
-                              vertical: 8,
+                              vertical: 7,
                             ),
                             child: Row(
                               mainAxisSize: MainAxisSize.min,
@@ -130,6 +133,13 @@ class ChampHeader extends ConsumerWidget {
                                   code: 'USDT',
                                   value: state.rates.usdt.toStringAsFixed(2),
                                 ),
+                                if (!isCompact) ...[
+                                  _RateDivider(color: c.border),
+                                  _RatesSourcePill(
+                                    label: state.rates.statusBadgeText,
+                                    isOffline: state.rates.isOfflineCache,
+                                  ),
+                                ],
                                 const SizedBox(width: 8),
                                 Icon(
                                   Icons.tune_rounded,
@@ -137,6 +147,28 @@ class ChampHeader extends ConsumerWidget {
                                   color: c.textSecondary,
                                 ),
                               ],
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Tooltip(
+                            message: syncState.isRefreshing
+                                ? 'Обновление курсов...'
+                                : 'Обновить курсы НБУ / Monobank',
+                            child: ChampOutlineButton(
+                              onPressed:
+                                  syncState.isRefreshing ? null : onRefreshRates,
+                              minHeight: 38,
+                              padding: const EdgeInsets.all(9),
+                              child: syncState.isRefreshing
+                                  ? SizedBox(
+                                      width: 15,
+                                      height: 15,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 1.8,
+                                        color: c.textPrimary,
+                                      ),
+                                    )
+                                  : const Icon(Icons.sync_rounded, size: 17),
                             ),
                           ),
                           const SizedBox(width: 8),
@@ -192,6 +224,39 @@ class ChampHeader extends ConsumerWidget {
           ),
         ),
       ),
+    );
+  }
+}
+
+class _RatesSourcePill extends StatelessWidget {
+  const _RatesSourcePill({
+    required this.label,
+    required this.isOffline,
+  });
+
+  final String label;
+  final bool isOffline;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.champColors;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        Icon(
+          isOffline ? Icons.cloud_off_outlined : Icons.bolt_rounded,
+          size: 12,
+          color: isOffline ? c.textSecondary : c.textPrimary,
+        ),
+        const SizedBox(width: 4),
+        Text(
+          label,
+          style: ChampTypography.mono(
+            fontSize: 10.5,
+            color: c.textSecondary,
+          ),
+        ),
+      ],
     );
   }
 }

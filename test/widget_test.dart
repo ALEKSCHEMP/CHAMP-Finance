@@ -1,13 +1,14 @@
 import 'package:champ_finance/app.dart';
 import 'package:champ_finance/services/champ_state_provider.dart';
 import 'package:champ_finance/services/storage_service.dart';
-import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
-  testWidgets('CHAMP Finance renders dashboard, 7 accounts, and toggles theme',
+  testWidgets(
+      'CHAMP Finance рендерит дашборд, 7 счетов, индикатор курсов и переключает тему',
       (WidgetTester tester) async {
     SharedPreferences.setMockInitialValues(<String, Object>{});
     final prefs = await SharedPreferences.getInstance();
@@ -24,7 +25,7 @@ void main() {
         overrides: [
           storageServiceProvider.overrideWithValue(StorageService(prefs)),
         ],
-        child: const ChampFinanceApp(),
+        child: const ChampFinanceApp(autoSyncRatesOnStart: false),
       ),
     );
     await tester.pumpAndSettle();
@@ -36,14 +37,19 @@ void main() {
     expect(find.text('ПриватБанк Конверт'), findsAtLeastNWidgets(1));
     expect(find.text('WhiteBIT USDT'), findsAtLeastNWidgets(1));
 
-    // Verify OLED Dark starts active and toggles live to Crisp Light without restart
+    // Индикатор источника курсов и кнопка ручного обновления присутствуют в UI.
+    expect(find.textContaining('Курсы:'), findsOneWidget);
+    expect(find.byIcon(Icons.sync_rounded), findsAtLeastNWidgets(1));
+
+    // Проверка переключения OLED Dark -> Crisp Light без перезапуска.
     expect(find.byIcon(Icons.light_mode_outlined), findsOneWidget);
     await tester.tap(find.byIcon(Icons.light_mode_outlined));
     await tester.pumpAndSettle();
     expect(find.byIcon(Icons.dark_mode_outlined), findsOneWidget);
   });
 
-  testWidgets('CHAMP Finance renders mobile layout (390x844) without overflow',
+  testWidgets(
+      'CHAMP Finance рендерит мобильный лейаут (390x844) без переполнений',
       (WidgetTester tester) async {
     SharedPreferences.setMockInitialValues(<String, Object>{});
     final prefs = await SharedPreferences.getInstance();
@@ -60,7 +66,7 @@ void main() {
         overrides: [
           storageServiceProvider.overrideWithValue(StorageService(prefs)),
         ],
-        child: const ChampFinanceApp(),
+        child: const ChampFinanceApp(autoSyncRatesOnStart: false),
       ),
     );
     await tester.pumpAndSettle();
@@ -69,5 +75,6 @@ void main() {
     expect(find.text('− Расход'), findsOneWidget);
     expect(find.text('+ Доход'), findsOneWidget);
     expect(find.text('⇄ Перевод'), findsOneWidget);
+    expect(find.textContaining('Курсы:'), findsOneWidget);
   });
 }
