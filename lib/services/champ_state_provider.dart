@@ -2,6 +2,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/utils/money_formatter.dart';
 import '../models/models.dart';
+import 'gemini_ai_service.dart';
 import 'rates_service.dart';
 import 'storage_service.dart';
 
@@ -16,6 +17,39 @@ final storageServiceProvider = Provider<StorageService>((ref) {
 final ratesServiceProvider = Provider<RatesService>((ref) {
   final storage = ref.read(storageServiceProvider);
   final service = RatesService(storageService: storage);
+  ref.onDispose(service.dispose);
+  return service;
+});
+
+/// Реактивное состояние пользовательского API-ключа Gemini.
+class GeminiApiKeyNotifier extends Notifier<String> {
+  @override
+  String build() {
+    return ref.read(storageServiceProvider).loadGeminiApiKey();
+  }
+
+  Future<void> setApiKey(String value) async {
+    final trimmed = value.trim();
+    await ref.read(storageServiceProvider).saveGeminiApiKey(trimmed);
+    state = trimmed;
+  }
+
+  Future<void> clearApiKey() async {
+    await ref.read(storageServiceProvider).saveGeminiApiKey('');
+    state = '';
+  }
+}
+
+final geminiApiKeyProvider =
+    NotifierProvider<GeminiApiKeyNotifier, String>(GeminiApiKeyNotifier.new);
+
+/// Провайдер сервиса Gemini AI (текстовый парсинг + Vision OCR с локальным fallback).
+final geminiAiServiceProvider = Provider<GeminiAiService>((ref) {
+  final storage = ref.read(storageServiceProvider);
+  final service = GeminiAiService(
+    storageService: storage,
+    apiKeyProvider: () => ref.read(geminiApiKeyProvider),
+  );
   ref.onDispose(service.dispose);
   return service;
 });

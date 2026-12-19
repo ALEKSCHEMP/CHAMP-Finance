@@ -12,12 +12,14 @@ class ChampHeader extends ConsumerWidget {
     super.key,
     required this.onOpenRates,
     required this.onRefreshRates,
+    required this.onOpenAiSettings,
     required this.onOpenBackup,
     required this.onOpenReset,
   });
 
   final VoidCallback onOpenRates;
   final VoidCallback onRefreshRates;
+  final VoidCallback onOpenAiSettings;
   final VoidCallback onOpenBackup;
   final VoidCallback onOpenReset;
 
@@ -26,6 +28,7 @@ class ChampHeader extends ConsumerWidget {
     final c = context.champColors;
     final state = ref.watch(champStateProvider);
     final syncState = ref.watch(ratesSyncStateProvider);
+    final hasGeminiKey = ref.watch(geminiApiKeyProvider).isNotEmpty;
     final notifier = ref.read(champStateProvider.notifier);
 
     return Container(
@@ -169,6 +172,40 @@ class ChampHeader extends ConsumerWidget {
                                       ),
                                     )
                                   : const Icon(Icons.sync_rounded, size: 17),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Tooltip(
+                            message: hasGeminiKey
+                                ? 'Настройки Gemini AI (ключ активен)'
+                                : 'Настройки Gemini AI',
+                            child: ChampOutlineButton(
+                              onPressed: onOpenAiSettings,
+                              minHeight: 38,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 9,
+                                vertical: 9,
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: <Widget>[
+                                  const Icon(
+                                    Icons.auto_awesome_outlined,
+                                    size: 16,
+                                  ),
+                                  if (hasGeminiKey) ...[
+                                    const SizedBox(width: 4),
+                                    Container(
+                                      width: 5,
+                                      height: 5,
+                                      decoration: BoxDecoration(
+                                        color: c.textPrimary,
+                                        shape: BoxShape.circle,
+                                      ),
+                                    ),
+                                  ],
+                                ],
+                              ),
                             ),
                           ),
                           const SizedBox(width: 8),

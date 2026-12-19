@@ -55,6 +55,10 @@ class DashboardScreen extends ConsumerWidget {
                 onNotify: (m) => _notify(context, m),
               ),
               onRefreshRates: () => _handleRefreshRates(context, ref),
+              onOpenAiSettings: () => showAiSettingsModal(
+                context,
+                onNotify: (m) => _notify(context, m),
+              ),
               onOpenBackup: () => showJsonBackupModal(
                 context,
                 onNotify: (m) => _notify(context, m),
@@ -97,6 +101,10 @@ class DashboardScreen extends ConsumerWidget {
 
                           final smartInputCard = SmartInputCard(
                             onNotify: (m) => _notify(context, m),
+                            onOpenAiSettings: () => showAiSettingsModal(
+                              context,
+                              onNotify: (m) => _notify(context, m),
+                            ),
                           );
 
                           final savingsPanel = SavingsPanel(

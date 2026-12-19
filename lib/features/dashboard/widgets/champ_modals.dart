@@ -1001,7 +1001,7 @@ class _JsonBackupFormState extends ConsumerState<_JsonBackupForm> {
   }
 }
 
-/// 6. Modal for resetting data back to default 7 accounts & demo transactions.
+/// 6. Модальное окно сброса данных к исходным 7 счетам и демо-транзакциям.
 Future<void> showResetConfirmModal(
   BuildContext context, {
   required ValueChanged<String> onNotify,
@@ -1067,4 +1067,211 @@ Future<void> showResetConfirmModal(
       },
     ),
   );
+}
+
+/// 7. Модальное окно настроек CHAMP AI (ввод API-ключа Google AI Studio и проверка подключения).
+Future<void> showAiSettingsModal(
+  BuildContext context, {
+  required ValueChanged<String> onNotify,
+}) {
+  return _showChampModal<void>(context, _AiSettingsForm(onNotify: onNotify));
+}
+
+class _AiSettingsForm extends ConsumerStatefulWidget {
+  const _AiSettingsForm({required this.onNotify});
+
+  final ValueChanged<String> onNotify;
+
+  @override
+  ConsumerState<_AiSettingsForm> createState() => _AiSettingsFormState();
+}
+
+class _AiSettingsFormState extends ConsumerState<_AiSettingsForm> {
+  late final TextEditingController _keyCtrl;
+  bool _obscureKey = true;
+  bool _isTesting = false;
+  String? _checkStatusMessage;
+
+  @override
+  void initState() {
+    super.initState();
+    _keyCtrl = TextEditingController(
+      text: ref.read(geminiApiKeyProvider),
+    );
+  }
+
+  @override
+  void dispose() {
+    _keyCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _testConnection() async {
+    setState(() {
+      _isTesting = true;
+      _checkStatusMessage = 'Проверка подключения к Gemini 2.5 Flash...';
+    });
+
+    final result = await ref
+        .read(geminiAiServiceProvider)
+        .testConnection(_keyCtrl.text);
+
+    if (!mounted) return;
+    setState(() {
+      _isTesting = false;
+      _checkStatusMessage = result.message;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.champColors;
+    final hasSavedKey = ref.watch(geminiApiKeyProvider).isNotEmpty;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        const _ModalHeader(title: 'Настройки Gemini AI'),
+        const SizedBox(height: 8),
+        Row(
+          children: <Widget>[
+            ChampBadge(
+              label: hasSavedKey ? 'GEMINI 2.5 FLASH' : 'ЛОКАЛЬНЫЙ РЕЖИМ',
+              inverted: hasSavedKey,
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        Text(
+          'Укажите API-ключ из Google AI Studio для распознавания сложных мульти-фраз и фото чеков через Gemini Vision. Без ключа автоматически работает локальный парсер.',
+          style: TextStyle(
+            fontSize: 12,
+            height: 1.45,
+            color: c.textSecondary,
+          ),
+        ),
+        const SizedBox(height: 14),
+        const _FieldLabel('Gemini API Key (Google AI Studio)'),
+        TextField(
+          controller: _keyCtrl,
+          obscureText: _obscureKey,
+          autocorrect: false,
+          enableSuggestions: false,
+          style: ChampTypography.mono(fontSize: 13, color: c.textPrimary),
+          decoration: InputDecoration(
+            hintText: 'AIza...',
+            suffixIcon: IconButton(
+              tooltip: _obscureKey ? 'Показать ключ' : 'Скрыть ключ',
+              onPressed: () => setState(() => _obscureKey = !_obscureKey),
+              icon: Icon(
+                _obscureKey
+                    ? Icons.visibility_outlined
+                    : Icons.visibility_off_outlined,
+                size: 18,
+                color: c.textSecondary,
+              ),
+            ),
+          ),
+        ),
+        if (_checkStatusMessage != null) ...[
+          const SizedBox(height: 10),
+          Container(
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: c.bgSecondary,
+              borderRadius: BorderRadius.circular(7),
+              border: Border.all(color: c.border),
+            ),
+            child: Text(
+              _checkStatusMessage!,
+              style: ChampTypography.mono(
+                fontSize: 11,
+                color: c.textPrimary,
+              ),
+            ),
+          ),
+        ],
+        const SizedBox(height: 14),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: <Widget>[
+            ChampOutlineButton(
+              onPressed: _isTesting ? null : _testConnection,
+              minHeight: 36,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+              child: Text(
+                _isTesting ? 'Проверка...' : '⚡ Проверить подключение',
+                style: ChampTypography.mono(fontSize: 11, color: c.textPrimary),
+              ),
+            ),
+            if (hasSavedKey)
+              ChampOutlineButton(
+                onPressed: _isTesting
+                    ? null
+                    : () async {
+                        _keyCtrl.clear();
+                        await ref
+                            .read(geminiApiKeyProvider.notifier)
+                            .clearApiKey();
+                        if (!context.mounted) return;
+                        Navigator.of(context).pop();
+                        widget.onNotify(
+                          'Ключ Gemini удален, активен локальный парсер',
+                        );
+                      },
+                minHeight: 36,
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                child: Text(
+                  'Удалить ключ',
+                  style: ChampTypography.mono(
+                    fontSize: 11,
+                    color: c.textSecondary,
+                  ),
+                ),
+              ),
+          ],
+        ),
+        const SizedBox(height: 20),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.end,
+          children: <Widget>[
+            ChampOutlineButton(
+              onPressed: () => Navigator.of(context).pop(),
+              minHeight: 40,
+              child: Text(
+                'Отмена',
+                style: ChampTypography.mono(fontSize: 12, color: c.textPrimary),
+              ),
+            ),
+            const SizedBox(width: 8),
+            ChampPrimaryButton(
+              onPressed: () async {
+                final key = _keyCtrl.text.trim();
+                await ref.read(geminiApiKeyProvider.notifier).setApiKey(key);
+                if (!context.mounted) return;
+                Navigator.of(context).pop();
+                widget.onNotify(
+                  key.isNotEmpty
+                      ? 'API-ключ Gemini сохранен (модель 2.5 Flash)'
+                      : 'Ключ очищен, активен локальный парсер',
+                );
+              },
+              minHeight: 40,
+              child: Text(
+                'Сохранить',
+                style: ChampTypography.mono(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color: c.accentText,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
 }

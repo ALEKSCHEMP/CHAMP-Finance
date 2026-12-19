@@ -1,9 +1,11 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:champ_finance/features/smart_input/smart_input_parser.dart';
 import 'package:champ_finance/models/models.dart';
 import 'package:champ_finance/services/champ_state_provider.dart';
+import 'package:champ_finance/services/gemini_ai_service.dart';
 import 'package:champ_finance/services/rates_service.dart';
 import 'package:champ_finance/services/storage_service.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -466,6 +468,226 @@ void main() {
         to: ChampCurrency.uah,
       );
       expect(usdToUah, closeTo(4150.0, 0.01));
+    });
+  });
+
+  group('GeminiAiService: мульти-транзакции, Vision OCR и бесшовный fallback',
+      () {
+    test('разбирает мульти-транзакцию из Structured JSON ответа Gemini',
+        () async {
+      final prefs = await SharedPreferences.getInstance();
+      final storage = StorageService(prefs);
+      await storage.saveGeminiApiKey('AIza-test-key-123');
+      final accounts = StorageService.createDefaultState().accounts;
+
+      String? sentHeaderKey;
+      final mockClient = MockClient((http.Request request) async {
+        sentHeaderKey = request.headers['x-goog-api-key'];
+        expect(
+          request.url.toString(),
+          contains('models/gemini-2.5-flash:generateContent'),
+        );
+
+        final structuredPayload = jsonEncode(<String, dynamic>{
+          'transactions': <Map<String, dynamic>>[
+            <String, dynamic>{
+              'amount': 125.5,
+              'currency': 'UAH',
+              'type': 'expense',
+              'category': 'Кафе и рестораны',
+              'accountId': 'mono_black',
+              'accountName': 'Monobank Black',
+              'description': 'Кофе в кофейне',
+              'date': '2026-12-19',
+            },
+            <String, dynamic>{
+              'amount': 210,
+              'currency': 'UAH',
+              'type': 'expense',
+              'category': 'Транспорт и такси',
+              'accountName': 'ПриватБанк Универсальная',
+              'description': 'Такси Uklon',
+            },
+            <String, dynamic>{
+              'amount': 450,
+              'currency': 'USDT',
+              'type': 'income',
+              'category': 'Зарплата / Фриланс',
+              'accountName': 'WhiteBIT USDT',
+              'description': 'Оплата этапа разработки',
+            },
+          ],
+        });
+
+        final geminiEnvelope = jsonEncode(<String, dynamic>{
+          'candidates': <Map<String, dynamic>>[
+            <String, dynamic>{
+              'content': <String, dynamic>{
+                'parts': <Map<String, dynamic>>[
+                  <String, dynamic>{'text': structuredPayload},
+                ],
+              },
+            },
+          ],
+        });
+        return http.Response.bytes(
+          utf8.encode(geminiEnvelope),
+          200,
+          headers: const <String, String>{
+            'content-type': 'application/json; charset=utf-8',
+          },
+        );
+      });
+
+      final service = GeminiAiService(
+        httpClient: mockClient,
+        storageService: storage,
+      );
+      addTearDown(service.dispose);
+
+      final result = await service.parseNaturalLanguageTransactions(
+        'Кофе 125.5 грн с моно черной, такси 210 грн приват и пришло 450 USDT на WhiteBIT',
+        accounts,
+      );
+
+      expect(sentHeaderKey, 'AIza-test-key-123');
+      expect(result.usedGemini, isTrue);
+      expect(result.transactions.length, 3);
+
+      expect(result.transactions[0].amount, 125.5);
+      expect(result.transactions[0].accountId, 'mono_black');
+      expect(result.transactions[0].category, 'Кафе и рестораны');
+      expect(result.transactions[0].date, '2026-12-19');
+
+      expect(result.transactions[1].amount, 210.0);
+      expect(result.transactions[1].accountId, 'privat_credit');
+      expect(result.transactions[1].category, 'Транспорт и такси');
+
+      expect(result.transactions[2].type, TransactionType.income);
+      expect(result.transactions[2].currency, ChampCurrency.usdt);
+      expect(result.transactions[2].accountId, 'whitebit_usdt');
+    });
+
+    test('распознает фискальный чек по изображению через Gemini Vision',
+        () async {
+      final prefs = await SharedPreferences.getInstance();
+      final storage = StorageService(prefs);
+      await storage.saveGeminiApiKey('AIza-vision-key');
+      final accounts = StorageService.createDefaultState().accounts;
+
+      Map<String, dynamic>? capturedBody;
+      final mockClient = MockClient((http.Request request) async {
+        capturedBody = jsonDecode(request.body) as Map<String, dynamic>;
+        final receiptJson = jsonEncode(<String, dynamic>{
+          'amount': 389.40,
+          'currency': 'UAH',
+          'merchant': 'Сільпо',
+          'description': 'Продукты и кофе',
+          'category': 'Продукты',
+          'date': '2026-12-19',
+          'accountId': 'mono_black',
+        });
+        return http.Response.bytes(
+          utf8.encode(
+            jsonEncode(<String, dynamic>{
+              'candidates': <Map<String, dynamic>>[
+                <String, dynamic>{
+                  'content': <String, dynamic>{
+                    'parts': <Map<String, dynamic>>[
+                      <String, dynamic>{'text': receiptJson},
+                    ],
+                  },
+                },
+              ],
+            }),
+          ),
+          200,
+          headers: const <String, String>{
+            'content-type': 'application/json; charset=utf-8',
+          },
+        );
+      });
+
+      final service = GeminiAiService(
+        httpClient: mockClient,
+        storageService: storage,
+      );
+      addTearDown(service.dispose);
+
+      final fakeImage = Uint8List.fromList(<int>[0xFF, 0xD8, 0xFF, 0xE0, 1, 2]);
+      final result = await service.parseReceiptImage(
+        fakeImage,
+        'image/jpeg',
+        accounts,
+      );
+
+      expect(result.usedGemini, isTrue);
+      expect(result.transactions.length, 1);
+      expect(result.transactions.first.amount, 389.40);
+      expect(result.transactions.first.category, 'Продукты');
+      expect(result.transactions.first.description, contains('Сільпо'));
+      expect(result.transactions.first.date, '2026-12-19');
+
+      // Проверяем, что байты изображения переданы в inline_data в формате base64.
+      final parts = ((capturedBody!['contents'] as List<dynamic>).first
+          as Map<String, dynamic>)['parts'] as List<dynamic>;
+      final inlineData =
+          (parts[1] as Map<String, dynamic>)['inline_data'] as Map<String, dynamic>;
+      expect(inlineData['mime_type'], 'image/jpeg');
+      expect(inlineData['data'], base64Encode(fakeImage));
+    });
+
+    test(
+        'бесшовно переключается на локальный SmartInputParser при пустом ключе и при ошибке сети',
+        () async {
+      final prefs = await SharedPreferences.getInstance();
+      final storage = StorageService(prefs);
+      final accounts = StorageService.createDefaultState().accounts;
+
+      var networkCalls = 0;
+      final failingClient = MockClient((_) async {
+        networkCalls++;
+        throw const SocketException('Нет интернета');
+      });
+
+      final service = GeminiAiService(
+        httpClient: failingClient,
+        storageService: storage,
+      );
+      addTearDown(service.dispose);
+
+      // 1. Ключ пуст -> HTTP-запрос вообще не уходит, срабатывает локальный парсер.
+      expect(storage.hasGeminiApiKey(), isFalse);
+      final noKeyResult = await service.parseNaturalLanguageTransactions(
+        'Кофе 125 грн с моно черной; Такси 210 грн приват',
+        accounts,
+      );
+      expect(networkCalls, 0);
+      expect(noKeyResult.usedGemini, isFalse);
+      expect(noKeyResult.transactions.length, 2);
+      expect(noKeyResult.transactions[0].amount, 125.0);
+      expect(noKeyResult.transactions[0].accountId, 'mono_black');
+      expect(noKeyResult.transactions[1].amount, 210.0);
+      expect(noKeyResult.transactions[1].accountId, 'privat_credit');
+
+      // 2. Ключ задан, но сеть недоступна -> бесшовный fallback без исключений.
+      await storage.saveGeminiApiKey('AIza-offline-key');
+      expect(storage.hasGeminiApiKey(), isTrue);
+      final offlineResult = await service.parseNaturalLanguageTransactions(
+        'Продукты Сильпо 845 грн моно белая',
+        accounts,
+      );
+      expect(networkCalls, 1);
+      expect(offlineResult.usedGemini, isFalse);
+      expect(offlineResult.transactions.length, 1);
+      expect(offlineResult.transactions.first.amount, 845.0);
+      expect(offlineResult.transactions.first.accountId, 'mono_white');
+      expect(offlineResult.transactions.first.category, 'Продукты');
+
+      // 3. Проверка подключения возвращает понятную ошибку сети без падения.
+      final check = await service.testConnection('AIza-offline-key');
+      expect(check.ok, isFalse);
+      expect(check.message, contains('Не удалось подключиться'));
     });
   });
 }

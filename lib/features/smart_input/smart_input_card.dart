@@ -1,21 +1,23 @@
-import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../core/theme/champ_theme.dart';
 import '../../core/theme/champ_widgets.dart';
-import '../../models/models.dart';
 import '../../services/champ_state_provider.dart';
+import '../../services/gemini_ai_service.dart';
 import 'receipt_scanner_dialog.dart';
-import 'smart_input_parser.dart';
 
-/// CHAMP AI Smart Input & Receipt Scanner card with preset examples and AI advisor insight.
+/// Карточка CHAMP AI Smart Input с поддержкой Gemini 2.5 Flash (мульти-транзакции),
+/// бесшовным локальным fallback, настройкой API-ключа и сканером чеков Vision OCR.
 class SmartInputCard extends ConsumerStatefulWidget {
   const SmartInputCard({
     super.key,
     required this.onNotify,
+    required this.onOpenAiSettings,
   });
 
   final ValueChanged<String> onNotify;
+  final VoidCallback onOpenAiSettings;
 
   @override
   ConsumerState<SmartInputCard> createState() => _SmartInputCardState();
@@ -23,6 +25,7 @@ class SmartInputCard extends ConsumerStatefulWidget {
 
 class _SmartInputCardState extends ConsumerState<SmartInputCard> {
   final TextEditingController _controller = TextEditingController();
+  bool _isParsing = false;
 
   static const List<({String label, String prompt})> _presets =
       <({String label, String prompt})>[
@@ -39,8 +42,8 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard> {
       prompt: 'Зарплата 1200 USDT на WhiteBIT',
     ),
     (
-      label: '«Такси 210 грн приват»',
-      prompt: 'Такси 210 грн приват',
+      label: '«Кофе 125 грн моно; Такси 210 грн приват»',
+      prompt: 'Кофе 125 грн с моно черной; Такси 210 грн приват',
     ),
   ];
 
@@ -50,61 +53,101 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard> {
     super.dispose();
   }
 
-  void _submitText(String raw) {
-    final text = raw.trim();
-    if (text.isEmpty) return;
+  void _applyParsedTransactions(
+    List<GeminiParsedTransaction> items, {
+    required String engineLabel,
+  }) {
+    final notifier = ref.read(champStateProvider.notifier);
+    final messages = <String>[];
+    final autoSaves = <String>[];
 
-    final parsed = SmartInputParser.parse(text);
-    if (parsed == null) {
-      widget.onNotify('AI: Не удалось распознать сумму. Укажите число.');
-      return;
+    for (final tx in items) {
+      final feedback = notifier.addTransaction(
+        type: tx.type,
+        accountId: tx.accountId,
+        toAccountId: tx.toAccountId,
+        amount: tx.amount,
+        category: tx.category,
+        description: tx.description,
+        date: tx.date,
+      );
+      if (feedback != null) {
+        messages.add(feedback.primaryMessage);
+        if (feedback.autoSaveMessage != null) {
+          autoSaves.add(feedback.autoSaveMessage!);
+        }
+      }
     }
 
-    final notifier = ref.read(champStateProvider.notifier);
-    final feedback = notifier.addTransaction(
-      type: parsed.type,
-      accountId: parsed.accountId,
-      toAccountId: parsed.toAccountId,
-      amount: parsed.amount,
-      category: parsed.category,
-      description: parsed.description,
-    );
+    if (messages.isEmpty) return;
 
-    _controller.clear();
+    if (messages.length == 1) {
+      final extra = autoSaves.isNotEmpty ? ' • ${autoSaves.first}' : '';
+      widget.onNotify(
+        '$engineLabel: ${messages.first} (${items.first.category})$extra',
+      );
+    } else {
+      final autoSuffix = autoSaves.isNotEmpty
+          ? ' • Автонакоплений: ${autoSaves.length}'
+          : '';
+      widget.onNotify(
+        '$engineLabel: добавлено операций (${messages.length})$autoSuffix',
+      );
+    }
+  }
 
-    if (feedback != null) {
-      final msg = feedback.autoSaveMessage != null
-          ? 'AI: ${feedback.primaryMessage} • ${feedback.autoSaveMessage}'
-          : 'AI: ${feedback.primaryMessage} (${parsed.category})';
-      widget.onNotify(msg);
+  Future<void> _submitText(String raw) async {
+    final text = raw.trim();
+    if (text.isEmpty || _isParsing) return;
+
+    setState(() => _isParsing = true);
+    try {
+      final accounts = ref.read(champStateProvider).accounts;
+      final gemini = ref.read(geminiAiServiceProvider);
+      final result = await gemini.parseNaturalLanguageTransactions(
+        text,
+        accounts,
+      );
+
+      if (!mounted) return;
+
+      if (result.isEmpty) {
+        widget.onNotify('AI: Не удалось распознать сумму. Укажите число.');
+        return;
+      }
+
+      _controller.clear();
+      _applyParsedTransactions(
+        result.transactions,
+        engineLabel: result.usedGemini ? 'Gemini AI' : 'Локальный AI',
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _isParsing = false);
+      }
     }
   }
 
   Future<void> _handleScanReceipt() async {
-    final completed = await ReceiptScannerDialog.show(context);
-    if (!completed || !mounted) return;
+    final scanResult = await ReceiptScannerDialog.show(
+      context,
+      onOpenAiSettings: widget.onOpenAiSettings,
+    );
+    if (scanResult == null || !mounted || scanResult.transactions.isEmpty) {
+      return;
+    }
 
-    final feedback = ref.read(champStateProvider.notifier).addTransaction(
-          type: TransactionType.expense,
-          accountId: 'mono_black',
-          amount: 276.50,
-          category: 'Продукты',
-          description: 'Скан чека: Сільпо (Кофе, сыр, хлеб)',
-        );
-
-    final suffix = feedback?.autoSaveMessage != null
-        ? ' • ${feedback!.autoSaveMessage}'
-        : '';
-    widget.onNotify(
-      'Чек Сільпо (276,50 ₴) добавлен на Monobank Black$suffix',
+    _applyParsedTransactions(
+      scanResult.transactions,
+      engineLabel: scanResult.usedGeminiVision ? 'Gemini Vision' : 'Скан чека',
     );
   }
 
   @override
   Widget build(BuildContext context) {
     final c = context.champColors;
-    // Watch state so advisor insight stays reactive.
     ref.watch(champStateProvider);
+    final hasGeminiKey = ref.watch(geminiApiKeyProvider).isNotEmpty;
     final advisorText =
         ref.read(champStateProvider.notifier).buildAiAdvisorInsight();
 
@@ -117,7 +160,7 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard> {
           Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
-              // Header row + Scan receipt button
+              // Заголовок + бейдж режима Gemini / настройки + кнопка сканера чека
               Row(
                 crossAxisAlignment: CrossAxisAlignment.center,
                 children: <Widget>[
@@ -133,7 +176,7 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard> {
                   Expanded(
                     child: Text(
                       'CHAMP AI — УМНЫЙ ВВОД',
-                      maxLines: 2,
+                      maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: ChampTypography.mono(
                         fontSize: 11,
@@ -143,9 +186,34 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard> {
                       ),
                     ),
                   ),
+                  const SizedBox(width: 6),
+                  Tooltip(
+                    message: hasGeminiKey
+                        ? 'Gemini 2.5 Flash активен (настройки)'
+                        : 'Настроить ключ Gemini AI',
+                    child: InkWell(
+                      onTap: widget.onOpenAiSettings,
+                      borderRadius: BorderRadius.circular(5),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          ChampBadge(
+                            label: hasGeminiKey ? 'GEMINI' : 'LOCAL',
+                            inverted: hasGeminiKey,
+                          ),
+                          const SizedBox(width: 4),
+                          Icon(
+                            Icons.settings_outlined,
+                            size: 15,
+                            color: c.textSecondary,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
                   const SizedBox(width: 8),
                   ChampOutlineButton(
-                    onPressed: _handleScanReceipt,
+                    onPressed: _isParsing ? null : _handleScanReceipt,
                     minHeight: 34,
                     padding: const EdgeInsets.symmetric(
                       horizontal: 10,
@@ -170,27 +238,38 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard> {
               ),
               const SizedBox(height: 14),
 
-              // Input bar + Submit button
+              // Поле ввода и кнопка запуска распознавания
               LayoutBuilder(
                 builder: (context, constraints) {
                   final isCompact = constraints.maxWidth < 430;
                   final inputField = TextField(
                     controller: _controller,
+                    enabled: !_isParsing,
                     textInputAction: TextInputAction.send,
                     onSubmitted: _submitText,
                     style: TextStyle(fontSize: 14, color: c.textPrimary),
                     decoration: const InputDecoration(
                       hintText:
-                          'Например: Кофе 125 грн с моно черной или Зарплата 1500 USDT на WhiteBIT...',
+                          'Например: Кофе 125 грн моно черная и такси 210 грн приват...',
                     ),
                   );
                   final submitButton = ChampPrimaryButton(
-                    onPressed: () => _submitText(_controller.text),
+                    onPressed:
+                        _isParsing ? null : () => _submitText(_controller.text),
                     padding: const EdgeInsets.symmetric(
                       horizontal: 20,
                       vertical: 12,
                     ),
-                    child: const Text('Распознать'),
+                    child: _isParsing
+                        ? SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: c.accentText,
+                            ),
+                          )
+                        : const Text('Распознать'),
                   );
 
                   if (isCompact) {
@@ -214,7 +293,7 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard> {
               ),
               const SizedBox(height: 12),
 
-              // Preset chips
+              // Быстрые пресеты для проверки AI-парсинга
               Wrap(
                 spacing: 6,
                 runSpacing: 6,
@@ -229,10 +308,12 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard> {
                   ),
                   for (final preset in _presets)
                     ChampOutlineButton(
-                      onPressed: () {
-                        _controller.text = preset.prompt;
-                        _submitText(preset.prompt);
-                      },
+                      onPressed: _isParsing
+                          ? null
+                          : () {
+                              _controller.text = preset.prompt;
+                              _submitText(preset.prompt);
+                            },
                       minHeight: 30,
                       padding: const EdgeInsets.symmetric(
                         horizontal: 8,
@@ -251,7 +332,7 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard> {
             ],
           ),
 
-          // AI Financial Advisor dynamic insight
+          // Динамический инсайт AI Финансового Советника
           Container(
             margin: const EdgeInsets.only(top: 16),
             padding: const EdgeInsets.only(top: 12),

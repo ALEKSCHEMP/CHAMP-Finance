@@ -15,6 +15,8 @@ class StorageService {
   static const String ratesCacheKey = 'champ_finance_rates_cache_v1';
   static const String monobankLastFetchKey =
       'champ_finance_monobank_last_fetch_v1';
+  static const String geminiApiKeyStorageKey =
+      'champ_finance_gemini_api_key_v1';
 
   final SharedPreferences _prefs;
 
@@ -257,6 +259,23 @@ class StorageService {
       timestamp.toUtc().toIso8601String(),
     );
   }
+
+  /// Возвращает сохраненный пользовательский API-ключ Gemini или пустую строку.
+  String loadGeminiApiKey() {
+    return (_prefs.getString(geminiApiKeyStorageKey) ?? '').trim();
+  }
+
+  /// Сохраняет пользовательский API-ключ Gemini (при пустой строке удаляет ключ).
+  Future<bool> saveGeminiApiKey(String apiKey) {
+    final trimmed = apiKey.trim();
+    if (trimmed.isEmpty) {
+      return _prefs.remove(geminiApiKeyStorageKey);
+    }
+    return _prefs.setString(geminiApiKeyStorageKey, trimmed);
+  }
+
+  /// Проверяет, задан ли пользовательский API-ключ Gemini.
+  bool hasGeminiApiKey() => loadGeminiApiKey().isNotEmpty;
 
   Future<bool> clearState() async {
     await _prefs.remove(ratesCacheKey);

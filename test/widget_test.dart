@@ -37,9 +37,11 @@ void main() {
     expect(find.text('ПриватБанк Конверт'), findsAtLeastNWidgets(1));
     expect(find.text('WhiteBIT USDT'), findsAtLeastNWidgets(1));
 
-    // Индикатор источника курсов и кнопка ручного обновления присутствуют в UI.
+    // Индикатор источника курсов, кнопка ручного обновления и настройки Gemini AI в UI.
     expect(find.textContaining('Курсы:'), findsOneWidget);
     expect(find.byIcon(Icons.sync_rounded), findsAtLeastNWidgets(1));
+    expect(find.byIcon(Icons.auto_awesome_outlined), findsOneWidget);
+    expect(find.text('LOCAL'), findsOneWidget);
 
     // Проверка переключения OLED Dark -> Crisp Light без перезапуска.
     expect(find.byIcon(Icons.light_mode_outlined), findsOneWidget);
