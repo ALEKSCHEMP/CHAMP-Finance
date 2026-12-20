@@ -925,6 +925,80 @@ Future<void> showJsonBackupModal(
 }) =>
     showDataManagementModal(context, onNotify: onNotify);
 
+/// Публичное диалоговое окно подтверждения очистки к чистому листу («Начать с чистого листа»).
+/// Возвращает `true`, если пользователь подтвердил и обнуление выполнено.
+Future<bool> showCleanSlateConfirmModal(
+  BuildContext context, {
+  required ValueChanged<String> onNotify,
+}) async {
+  final confirmed = await _showChampModal<bool>(
+    context,
+    Consumer(
+      builder: (confirmContext, ref, _) {
+        final c = confirmContext.champColors;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            const _ModalHeader(title: 'Начать с чистого листа'),
+            const SizedBox(height: 10),
+            Text(
+              'Все 7 счетов останутся в портфеле, но их балансы и кредитный долг станут 0, история транзакций и счётчик автонакоплений будут очищены. Это действие сохранится локально.',
+              style: TextStyle(
+                fontSize: 12.5,
+                height: 1.45,
+                color: c.textSecondary,
+              ),
+            ),
+            const SizedBox(height: 20),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: <Widget>[
+                ChampOutlineButton(
+                  onPressed: () => Navigator.of(confirmContext).pop(false),
+                  minHeight: 40,
+                  child: Text(
+                    'Отмена',
+                    style: ChampTypography.mono(
+                      fontSize: 12,
+                      color: c.textPrimary,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                ChampPrimaryButton(
+                  onPressed: () async {
+                    await ref
+                        .read(champStateProvider.notifier)
+                        .resetToCleanSlate();
+                    if (!confirmContext.mounted) return;
+                    Navigator.of(confirmContext).pop(true);
+                  },
+                  minHeight: 40,
+                  child: Text(
+                    'Обнулить всё',
+                    style: ChampTypography.mono(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      color: c.accentText,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        );
+      },
+    ),
+  );
+
+  if (confirmed == true) {
+    onNotify('Счета и история обнулены. Можно начинать с чистого листа');
+    return true;
+  }
+  return false;
+}
+
 class _JsonBackupForm extends ConsumerStatefulWidget {
   const _JsonBackupForm({required this.onNotify});
 
@@ -952,66 +1026,13 @@ class _JsonBackupFormState extends ConsumerState<_JsonBackupForm> {
   }
 
   Future<void> _confirmCleanSlate() async {
-    final confirmed = await _showChampModal<bool>(
+    final done = await showCleanSlateConfirmModal(
       context,
-      Builder(
-        builder: (confirmContext) {
-          final c = confirmContext.champColors;
-          return Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              const _ModalHeader(title: 'Начать с чистого листа'),
-              const SizedBox(height: 10),
-              Text(
-                'Все 7 счетов останутся в портфеле, но их балансы и кредитный долг станут 0, история транзакций и счётчик автонакоплений будут очищены. Это действие сохранится локально.',
-                style: TextStyle(
-                  fontSize: 12.5,
-                  height: 1.45,
-                  color: c.textSecondary,
-                ),
-              ),
-              const SizedBox(height: 20),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.end,
-                children: <Widget>[
-                  ChampOutlineButton(
-                    onPressed: () => Navigator.of(confirmContext).pop(false),
-                    minHeight: 40,
-                    child: Text(
-                      'Отмена',
-                      style: ChampTypography.mono(
-                        fontSize: 12,
-                        color: c.textPrimary,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  ChampPrimaryButton(
-                    onPressed: () => Navigator.of(confirmContext).pop(true),
-                    minHeight: 40,
-                    child: Text(
-                      'Обнулить всё',
-                      style: ChampTypography.mono(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w700,
-                        color: c.accentText,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ],
-          );
-        },
-      ),
+      onNotify: widget.onNotify,
     );
-
-    if (confirmed != true || !mounted) return;
-    await ref.read(champStateProvider.notifier).resetToCleanSlate();
-    if (!mounted) return;
-    Navigator.of(context).pop();
-    widget.onNotify('Счета и история обнулены. Можно начинать с чистого листа');
+    if (done && mounted) {
+      Navigator.of(context).pop();
+    }
   }
 
   @override

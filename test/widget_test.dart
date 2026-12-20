@@ -52,12 +52,12 @@ void main() {
   });
 
   testWidgets(
-      'CHAMP Finance рендерит мобильный лейаут (390x844) без переполнений',
+      'CHAMP Finance рендерит мобильный лейаут (375x812) без переполнений и не обрезает иконку {}',
       (WidgetTester tester) async {
     SharedPreferences.setMockInitialValues(<String, Object>{});
     final prefs = await SharedPreferences.getInstance();
 
-    tester.view.physicalSize = const Size(390, 844);
+    tester.view.physicalSize = const Size(375, 812);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(() {
       tester.view.resetPhysicalSize();
@@ -79,6 +79,16 @@ void main() {
     expect(find.text('+ Доход'), findsOneWidget);
     expect(find.text('⇄ Перевод'), findsOneWidget);
     expect(find.textContaining('Курсы:'), findsOneWidget);
+
+    // Иконка `{}` должна полностью помещаться внутри ширины 375px без обрезания справа.
+    final dataBtnFinder = find.byIcon(Icons.data_object_rounded);
+    expect(dataBtnFinder, findsOneWidget);
+    final dataBtnRect = tester.getRect(dataBtnFinder);
+    expect(dataBtnRect.right, lessThanOrEqualTo(375.0));
+    expect(dataBtnRect.left, greaterThanOrEqualTo(0.0));
+
+    // Кнопка «Начать с чистого листа» присутствует в нижнем футере.
+    expect(find.text('Начать с чистого листа'), findsOneWidget);
   });
 
   test('SwitchThemeData строго монохромен в OLED Dark и Crisp Light', () {

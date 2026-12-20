@@ -1,12 +1,17 @@
-import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/theme/champ_theme.dart';
 import '../../../core/theme/champ_widgets.dart';
+import '../../../models/models.dart';
 import '../../../services/champ_state_provider.dart';
 
 /// Монохромная верхняя панель навигации с логотипом CHAMP, виджетом курсов валют,
 /// индикатором источника/времени обновления, кнопкой ручной синхронизации и переключателем темы.
+///
+/// На узких экранах iPhone (< 760px) использует двухстрочную компоновку:
+/// 1-я строка: логотип + все 5 иконок действий (включая `{}`), без обрезания справа.
+/// 2-я строка: полноширинный бейдж курсов USD / EUR / USDT.
 class ChampHeader extends ConsumerWidget {
   const ChampHeader({
     super.key,
@@ -41,218 +46,60 @@ class ChampHeader extends ConsumerWidget {
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 1280),
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
             child: LayoutBuilder(
               builder: (context, constraints) {
                 final isCompact = constraints.maxWidth < 760;
+
+                final actionButtons = _buildActionButtons(
+                  c: c,
+                  isCompact: isCompact,
+                  isDark: state.isDark,
+                  isRefreshing: syncState.isRefreshing,
+                  hasGeminiKey: hasGeminiKey,
+                  onToggleTheme: notifier.toggleTheme,
+                );
+
+                final ratesBadge = _buildRatesBadge(
+                  c: c,
+                  state: state,
+                  isCompact: isCompact,
+                );
+
+                if (isCompact) {
+                  // Компактная двухстрочная мобильная шапка для iPhone:
+                  // все 5 иконок (включая `{}`) полностью помещаются в 1-й строке без обрезания.
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
+                      Row(
+                        children: <Widget>[
+                          _buildBrand(c: c, isCompact: true),
+                          const Spacer(),
+                          ...actionButtons,
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      ratesBadge,
+                    ],
+                  );
+                }
+
+                // Просторная однострочная шапка для планшетов и macOS/Web.
                 return Wrap(
                   alignment: WrapAlignment.spaceBetween,
                   crossAxisAlignment: WrapCrossAlignment.center,
                   spacing: 12,
                   runSpacing: 10,
                   children: <Widget>[
-                    // Логотип и подпись CHAMP
+                    _buildBrand(c: c, isCompact: false),
                     Row(
                       mainAxisSize: MainAxisSize.min,
                       children: <Widget>[
-                        Container(
-                          width: 36,
-                          height: 36,
-                          decoration: BoxDecoration(
-                            color: c.accentBg,
-                            borderRadius: BorderRadius.circular(7),
-                            border: Border.all(color: c.borderStrong),
-                          ),
-                          alignment: Alignment.center,
-                          child: Text(
-                            'C',
-                            style: ChampTypography.mono(
-                              fontSize: 18,
-                              fontWeight: FontWeight.w800,
-                              color: c.accentText,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 10),
-                        Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: <Widget>[
-                            Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: <Widget>[
-                                Text(
-                                  'CHAMP',
-                                  style: TextStyle(
-                                    fontSize: 17,
-                                    fontWeight: FontWeight.w800,
-                                    letterSpacing: -0.4,
-                                    color: c.textPrimary,
-                                  ),
-                                ),
-                                const SizedBox(width: 8),
-                                const ChampBadge(label: 'FINANCE UA'),
-                              ],
-                            ),
-                            if (!isCompact)
-                              Text(
-                                'Минималистичный контроль капитала',
-                                style: TextStyle(
-                                  fontSize: 11,
-                                  color: c.textSecondary,
-                                ),
-                              ),
-                          ],
-                        ),
+                        ratesBadge,
+                        const SizedBox(width: 8),
+                        ...actionButtons,
                       ],
-                    ),
-
-                    // Виджет курсов + статус источника + кнопка обновления + действия
-                    SingleChildScrollView(
-                      scrollDirection: Axis.horizontal,
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: <Widget>[
-                          ChampCard(
-                            onTap: onOpenRates,
-                            borderRadius: 7,
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 11,
-                              vertical: 7,
-                            ),
-                            child: Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: <Widget>[
-                                _RatePair(
-                                  code: 'USD',
-                                  value: state.rates.usd.toStringAsFixed(2),
-                                ),
-                                _RateDivider(color: c.border),
-                                _RatePair(
-                                  code: 'EUR',
-                                  value: state.rates.eur.toStringAsFixed(2),
-                                ),
-                                _RateDivider(color: c.border),
-                                _RatePair(
-                                  code: 'USDT',
-                                  value: state.rates.usdt.toStringAsFixed(2),
-                                ),
-                                if (!isCompact) ...[
-                                  _RateDivider(color: c.border),
-                                  _RatesSourcePill(
-                                    label: state.rates.statusBadgeText,
-                                    isOffline: state.rates.isOfflineCache,
-                                  ),
-                                ],
-                                const SizedBox(width: 8),
-                                Icon(
-                                  Icons.tune_rounded,
-                                  size: 14,
-                                  color: c.textSecondary,
-                                ),
-                              ],
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Tooltip(
-                            message: syncState.isRefreshing
-                                ? 'Обновление курсов...'
-                                : 'Обновить курсы НБУ / Monobank',
-                            child: ChampOutlineButton(
-                              onPressed:
-                                  syncState.isRefreshing ? null : onRefreshRates,
-                              minHeight: 38,
-                              padding: const EdgeInsets.all(9),
-                              child: syncState.isRefreshing
-                                  ? SizedBox(
-                                      width: 15,
-                                      height: 15,
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 1.8,
-                                        color: c.textPrimary,
-                                      ),
-                                    )
-                                  : const Icon(Icons.sync_rounded, size: 17),
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Tooltip(
-                            message: hasGeminiKey
-                                ? 'Настройки Gemini AI (ключ активен)'
-                                : 'Настройки Gemini AI',
-                            child: ChampOutlineButton(
-                              onPressed: onOpenAiSettings,
-                              minHeight: 38,
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 9,
-                                vertical: 9,
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: <Widget>[
-                                  const Icon(
-                                    Icons.auto_awesome_outlined,
-                                    size: 16,
-                                  ),
-                                  if (hasGeminiKey) ...[
-                                    const SizedBox(width: 4),
-                                    Container(
-                                      width: 5,
-                                      height: 5,
-                                      decoration: BoxDecoration(
-                                        color: c.textPrimary,
-                                        shape: BoxShape.circle,
-                                      ),
-                                    ),
-                                  ],
-                                ],
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Tooltip(
-                            message: state.isDark
-                                ? 'Crisp Light тема'
-                                : 'OLED Dark тема',
-                            child: ChampOutlineButton(
-                              onPressed: notifier.toggleTheme,
-                              minHeight: 38,
-                              padding: const EdgeInsets.all(9),
-                              child: Icon(
-                                state.isDark
-                                    ? Icons.light_mode_outlined
-                                    : Icons.dark_mode_outlined,
-                                size: 17,
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Tooltip(
-                            message: 'JSON Экспорт / Импорт',
-                            child: ChampOutlineButton(
-                              onPressed: onOpenBackup,
-                              minHeight: 38,
-                              padding: const EdgeInsets.all(9),
-                              child: const Icon(
-                                Icons.data_object_rounded,
-                                size: 17,
-                              ),
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Tooltip(
-                            message: 'Сбросить к демо-данным',
-                            child: ChampOutlineButton(
-                              onPressed: onOpenReset,
-                              minHeight: 38,
-                              padding: const EdgeInsets.all(9),
-                              child: const Icon(
-                                Icons.refresh_rounded,
-                                size: 17,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
                     ),
                   ],
                 );
@@ -262,6 +109,224 @@ class ChampHeader extends ConsumerWidget {
         ),
       ),
     );
+  }
+
+  Widget _buildBrand({
+    required ChampColors c,
+    required bool isCompact,
+  }) {
+    final logoSize = isCompact ? 32.0 : 36.0;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        Container(
+          width: logoSize,
+          height: logoSize,
+          decoration: BoxDecoration(
+            color: c.accentBg,
+            borderRadius: BorderRadius.circular(7),
+            border: Border.all(color: c.borderStrong),
+          ),
+          alignment: Alignment.center,
+          child: Text(
+            'C',
+            style: ChampTypography.mono(
+              fontSize: isCompact ? 16 : 18,
+              fontWeight: FontWeight.w800,
+              color: c.accentText,
+            ),
+          ),
+        ),
+        const SizedBox(width: 8),
+        Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Text(
+                  'CHAMP',
+                  style: TextStyle(
+                    fontSize: isCompact ? 15.5 : 17,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: -0.4,
+                    color: c.textPrimary,
+                  ),
+                ),
+                if (!isCompact) ...[
+                  const SizedBox(width: 8),
+                  const ChampBadge(label: 'FINANCE UA'),
+                ],
+              ],
+            ),
+            if (!isCompact)
+              Text(
+                'Минималистичный контроль капитала',
+                style: TextStyle(
+                  fontSize: 11,
+                  color: c.textSecondary,
+                ),
+              ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _buildRatesBadge({
+    required ChampColors c,
+    required ChampAppState state,
+    required bool isCompact,
+  }) {
+    final content = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        _RatePair(
+          code: 'USD',
+          value: state.rates.usd.toStringAsFixed(2),
+          compact: isCompact,
+        ),
+        _RateDivider(color: c.border, compact: isCompact),
+        _RatePair(
+          code: 'EUR',
+          value: state.rates.eur.toStringAsFixed(2),
+          compact: isCompact,
+        ),
+        _RateDivider(color: c.border, compact: isCompact),
+        _RatePair(
+          code: 'USDT',
+          value: state.rates.usdt.toStringAsFixed(2),
+          compact: isCompact,
+        ),
+        if (!isCompact) ...[
+          _RateDivider(color: c.border, compact: false),
+          _RatesSourcePill(
+            label: state.rates.statusBadgeText,
+            isOffline: state.rates.isOfflineCache,
+          ),
+        ],
+        SizedBox(width: isCompact ? 6 : 8),
+        Icon(
+          Icons.tune_rounded,
+          size: 14,
+          color: c.textSecondary,
+        ),
+      ],
+    );
+
+    return ChampCard(
+      onTap: onOpenRates,
+      borderRadius: 7,
+      padding: EdgeInsets.symmetric(
+        horizontal: isCompact ? 10 : 11,
+        vertical: 7,
+      ),
+      child: isCompact
+          ? FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.center,
+              child: content,
+            )
+          : content,
+    );
+  }
+
+  List<Widget> _buildActionButtons({
+    required ChampColors c,
+    required bool isCompact,
+    required bool isDark,
+    required bool isRefreshing,
+    required bool hasGeminiKey,
+    required VoidCallback onToggleTheme,
+  }) {
+    final gap = isCompact ? 5.0 : 8.0;
+    final btnHeight = isCompact ? 34.0 : 38.0;
+    final btnPad = EdgeInsets.all(isCompact ? 7 : 9);
+    final iconSize = isCompact ? 15.5 : 17.0;
+
+    return <Widget>[
+      Tooltip(
+        message: isRefreshing
+            ? 'Обновление курсов...'
+            : 'Обновить курсы НБУ / Monobank',
+        child: ChampOutlineButton(
+          onPressed: isRefreshing ? null : onRefreshRates,
+          minHeight: btnHeight,
+          padding: btnPad,
+          child: isRefreshing
+              ? SizedBox(
+                  width: iconSize - 2,
+                  height: iconSize - 2,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 1.8,
+                    color: c.textPrimary,
+                  ),
+                )
+              : Icon(Icons.sync_rounded, size: iconSize),
+        ),
+      ),
+      SizedBox(width: gap),
+      Tooltip(
+        message: hasGeminiKey
+            ? 'Настройки Gemini AI (ключ активен)'
+            : 'Настройки Gemini AI',
+        child: ChampOutlineButton(
+          onPressed: onOpenAiSettings,
+          minHeight: btnHeight,
+          padding: btnPad,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Icon(Icons.auto_awesome_outlined, size: iconSize - 0.5),
+              if (hasGeminiKey) ...[
+                const SizedBox(width: 3),
+                Container(
+                  width: 4.5,
+                  height: 4.5,
+                  decoration: BoxDecoration(
+                    color: c.textPrimary,
+                    shape: BoxShape.circle,
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+      SizedBox(width: gap),
+      Tooltip(
+        message: isDark ? 'Crisp Light тема' : 'OLED Dark тема',
+        child: ChampOutlineButton(
+          onPressed: onToggleTheme,
+          minHeight: btnHeight,
+          padding: btnPad,
+          child: Icon(
+            isDark ? Icons.light_mode_outlined : Icons.dark_mode_outlined,
+            size: iconSize,
+          ),
+        ),
+      ),
+      SizedBox(width: gap),
+      Tooltip(
+        message: 'JSON Экспорт / Импорт и очистка данных',
+        child: ChampOutlineButton(
+          onPressed: onOpenBackup,
+          minHeight: btnHeight,
+          padding: btnPad,
+          child: Icon(Icons.data_object_rounded, size: iconSize),
+        ),
+      ),
+      SizedBox(width: gap),
+      Tooltip(
+        message: 'Сбросить к демо-данным',
+        child: ChampOutlineButton(
+          onPressed: onOpenReset,
+          minHeight: btnHeight,
+          padding: btnPad,
+          child: Icon(Icons.refresh_rounded, size: iconSize),
+        ),
+      ),
+    ];
   }
 }
 
@@ -299,10 +364,15 @@ class _RatesSourcePill extends StatelessWidget {
 }
 
 class _RatePair extends StatelessWidget {
-  const _RatePair({required this.code, required this.value});
+  const _RatePair({
+    required this.code,
+    required this.value,
+    this.compact = false,
+  });
 
   final String code;
   final String value;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
@@ -312,13 +382,16 @@ class _RatePair extends StatelessWidget {
       children: <Widget>[
         Text(
           code,
-          style: ChampTypography.mono(fontSize: 11, color: c.textSecondary),
+          style: ChampTypography.mono(
+            fontSize: compact ? 10.5 : 11,
+            color: c.textSecondary,
+          ),
         ),
-        const SizedBox(width: 5),
+        SizedBox(width: compact ? 4 : 5),
         Text(
           value,
           style: ChampTypography.mono(
-            fontSize: 11.5,
+            fontSize: compact ? 11 : 11.5,
             fontWeight: FontWeight.w700,
             color: c.textPrimary,
           ),
@@ -329,14 +402,18 @@ class _RatePair extends StatelessWidget {
 }
 
 class _RateDivider extends StatelessWidget {
-  const _RateDivider({required this.color});
+  const _RateDivider({
+    required this.color,
+    this.compact = false,
+  });
 
   final Color color;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 8),
+      padding: EdgeInsets.symmetric(horizontal: compact ? 6 : 8),
       child: Text(
         '|',
         style: ChampTypography.mono(fontSize: 11, color: color),

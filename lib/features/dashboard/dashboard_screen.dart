@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/theme/champ_theme.dart';
+import '../../core/theme/champ_widgets.dart';
 import '../../models/models.dart';
 import '../../services/champ_state_provider.dart';
 import '../savings_analytics/analytics_panel.dart';
@@ -169,7 +170,7 @@ class DashboardScreen extends ConsumerWidget {
                               ),
                               const SizedBox(height: 28),
 
-                              // Footer
+                              // Футер с индикатором локального хранилища и кнопкой очистки к чистому листу
                               Container(
                                 padding: const EdgeInsets.only(top: 16),
                                 decoration: BoxDecoration(
@@ -179,21 +180,60 @@ class DashboardScreen extends ConsumerWidget {
                                 ),
                                 child: Wrap(
                                   alignment: WrapAlignment.spaceBetween,
+                                  crossAxisAlignment: WrapCrossAlignment.center,
                                   spacing: 12,
-                                  runSpacing: 6,
+                                  runSpacing: 10,
                                   children: <Widget>[
-                                    Text(
-                                      'CHAMP FINANCE // MONOCHROME EDITION',
-                                      style: ChampTypography.mono(
-                                        fontSize: 11,
-                                        color: c.textSecondary,
-                                      ),
+                                    Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: <Widget>[
+                                        Text(
+                                          'CHAMP FINANCE // MONOCHROME EDITION',
+                                          style: ChampTypography.mono(
+                                            fontSize: 11,
+                                            color: c.textSecondary,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 4),
+                                        Text(
+                                          'Локальное хранилище активно • JSON Backup готов',
+                                          style: ChampTypography.mono(
+                                            fontSize: 11,
+                                            color: c.textSecondary,
+                                          ),
+                                        ),
+                                      ],
                                     ),
-                                    Text(
-                                      'Локальное хранилище активно • JSON Backup готов',
-                                      style: ChampTypography.mono(
-                                        fontSize: 11,
-                                        color: c.textSecondary,
+                                    ChampOutlineButton(
+                                      onPressed: () =>
+                                          showCleanSlateConfirmModal(
+                                        context,
+                                        onNotify: (m) => _notify(context, m),
+                                      ),
+                                      minHeight: 36,
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 12,
+                                        vertical: 7,
+                                      ),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: <Widget>[
+                                          const Icon(
+                                            Icons.delete_sweep_outlined,
+                                            size: 14,
+                                          ),
+                                          const SizedBox(width: 6),
+                                          Text(
+                                            'Начать с чистого листа',
+                                            style: ChampTypography.mono(
+                                              fontSize: 11,
+                                              fontWeight: FontWeight.w600,
+                                              color: c.textPrimary,
+                                            ),
+                                          ),
+                                        ],
                                       ),
                                     ),
                                   ],
