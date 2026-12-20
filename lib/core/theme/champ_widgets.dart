@@ -1,4 +1,4 @@
-import 'package:material_ui/material_ui.dart';
+import 'package:flutter/material.dart';
 
 import 'champ_theme.dart';
 
@@ -84,9 +84,7 @@ class ChampPrimaryButton extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = context.champColors;
     return Material(
-      color: onPressed == null
-          ? c.accentBg.withValues(alpha: 0.4)
-          : c.accentBg,
+      color: onPressed == null ? c.accentBg.withOpacity(0.4) : c.accentBg,
       borderRadius: BorderRadius.circular(8),
       child: InkWell(
         onTap: onPressed,

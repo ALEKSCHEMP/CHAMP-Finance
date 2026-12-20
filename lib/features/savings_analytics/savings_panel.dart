@@ -1,4 +1,4 @@
-import 'package:material_ui/material_ui.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/theme/champ_theme.dart';
@@ -291,7 +291,7 @@ class _RuleToggleTile extends StatelessWidget {
             ),
           ),
           const SizedBox(width: 8),
-          Switch.adaptive(
+          Switch(
             value: value,
             onChanged: onChanged,
           ),

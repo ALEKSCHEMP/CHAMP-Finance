@@ -1,6 +1,6 @@
 import 'dart:math' as math;
 
-import 'package:material_ui/material_ui.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/theme/champ_theme.dart';
@@ -171,7 +171,7 @@ class _CategoryBarRow extends StatelessWidget {
               curve: Curves.easeOutCubic,
               widthFactor: (percent / 100).clamp(0.0, 1.0),
               child: Container(
-                color: c.textPrimary.withValues(alpha: opacity),
+                color: c.textPrimary.withOpacity(opacity),
               ),
             ),
           ),
@@ -420,8 +420,8 @@ class _AssetAllocationDonut extends StatelessWidget {
                     width: 12,
                     height: 12,
                     decoration: BoxDecoration(
-                      color: c.textPrimary.withValues(
-                        alpha: _opacities[i % _opacities.length],
+                      color: c.textPrimary.withOpacity(
+                        _opacities[i % _opacities.length],
                       ),
                       borderRadius: BorderRadius.circular(2),
                     ),
@@ -509,7 +509,7 @@ class _MonochromeDonutPainter extends CustomPainter {
     for (final segment in segments) {
       final sweepAngle = segment.fraction * 2 * math.pi;
       final paint = Paint()
-        ..color = strokeColor.withValues(alpha: segment.opacity)
+        ..color = strokeColor.withOpacity(segment.opacity)
         ..style = PaintingStyle.stroke
         ..strokeWidth = strokeWidth;
       canvas.drawArc(rect, startAngle, sweepAngle, false, paint);

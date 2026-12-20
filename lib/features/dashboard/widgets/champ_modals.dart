@@ -1,4 +1,4 @@
-import 'package:material_ui/material_ui.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -11,17 +11,26 @@ import '../../../services/champ_state_provider.dart';
 Future<T?> _showChampModal<T>(BuildContext context, Widget child) {
   return showDialog<T>(
     context: context,
-    barrierColor: Colors.black.withValues(alpha: 0.72),
-    builder: (_) => Dialog(
-      insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 440),
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.all(22),
-          child: child,
+    barrierColor: Colors.black.withOpacity(0.72),
+    builder: (dialogContext) {
+      final c = dialogContext.champColors;
+      return Dialog(
+        backgroundColor: c.bgPrimary,
+        surfaceTintColor: Colors.transparent,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(10),
+          side: BorderSide(color: c.border),
         ),
-      ),
-    ),
+        insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 440),
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(22),
+            child: child,
+          ),
+        ),
+      );
+    },
   );
 }
 
@@ -176,7 +185,7 @@ class _AddTransactionFormState extends ConsumerState<_AddTransactionForm> {
           const SizedBox(height: 16),
           const _FieldLabel('Счет'),
           DropdownButtonFormField<String>(
-            initialValue: _accountId,
+            value: _accountId,
             dropdownColor: c.bgPrimary,
             style: ChampTypography.mono(fontSize: 13, color: c.textPrimary),
             items: accounts
@@ -230,7 +239,7 @@ class _AddTransactionFormState extends ConsumerState<_AddTransactionForm> {
                   children: <Widget>[
                     const _FieldLabel('Категория'),
                     DropdownButtonFormField<String>(
-                      initialValue: _category,
+                      value: _category,
                       isExpanded: true,
                       dropdownColor: c.bgPrimary,
                       style: TextStyle(fontSize: 13, color: c.textPrimary),
@@ -369,7 +378,7 @@ class _TransferFormState extends ConsumerState<_TransferForm> {
         const SizedBox(height: 16),
         const _FieldLabel('Откуда (Списание)'),
         DropdownButtonFormField<String>(
-          initialValue: _fromId,
+          value: _fromId,
           isExpanded: true,
           dropdownColor: c.bgPrimary,
           style: ChampTypography.mono(fontSize: 12.5, color: c.textPrimary),
@@ -391,7 +400,7 @@ class _TransferFormState extends ConsumerState<_TransferForm> {
         const SizedBox(height: 14),
         const _FieldLabel('Куда (Зачисление)'),
         DropdownButtonFormField<String>(
-          initialValue: _toId,
+          value: _toId,
           isExpanded: true,
           dropdownColor: c.bgPrimary,
           style: ChampTypography.mono(fontSize: 12.5, color: c.textPrimary),

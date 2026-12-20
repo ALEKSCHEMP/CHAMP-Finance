@@ -1,9 +1,10 @@
 import 'package:champ_finance/app.dart';
+import 'package:champ_finance/core/theme/champ_theme.dart';
 import 'package:champ_finance/services/champ_state_provider.dart';
 import 'package:champ_finance/services/storage_service.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:material_ui/material_ui.dart';
+import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
@@ -78,5 +79,43 @@ void main() {
     expect(find.text('+ Доход'), findsOneWidget);
     expect(find.text('⇄ Перевод'), findsOneWidget);
     expect(find.textContaining('Курсы:'), findsOneWidget);
+  });
+
+  test('SwitchThemeData строго монохромен в OLED Dark и Crisp Light', () {
+    final darkSwitch = ChampTheme.oledDark.switchTheme;
+    expect(
+      darkSwitch.trackColor!.resolve(<WidgetState>{WidgetState.selected}),
+      const Color(0xFFFFFFFF),
+    );
+    expect(
+      darkSwitch.thumbColor!.resolve(<WidgetState>{WidgetState.selected}),
+      const Color(0xFF000000),
+    );
+    expect(
+      darkSwitch.trackColor!.resolve(<WidgetState>{}),
+      const Color(0xFF222222),
+    );
+    expect(
+      darkSwitch.thumbColor!.resolve(<WidgetState>{}),
+      const Color(0xFF888888),
+    );
+
+    final lightSwitch = ChampTheme.crispLight.switchTheme;
+    expect(
+      lightSwitch.trackColor!.resolve(<WidgetState>{WidgetState.selected}),
+      const Color(0xFF000000),
+    );
+    expect(
+      lightSwitch.thumbColor!.resolve(<WidgetState>{WidgetState.selected}),
+      const Color(0xFFFFFFFF),
+    );
+    expect(
+      lightSwitch.trackColor!.resolve(<WidgetState>{}),
+      const Color(0xFFE5E5E5),
+    );
+    expect(
+      lightSwitch.thumbColor!.resolve(<WidgetState>{}),
+      const Color(0xFF666666),
+    );
   });
 }

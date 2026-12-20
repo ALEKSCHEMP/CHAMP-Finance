@@ -1,7 +1,8 @@
-import 'package:material_ui/material_ui.dart';
+import 'package:flutter/material.dart';
 
-/// Monochrome color tokens strictly adhering to CHAMP Finance B&W design policy.
-/// Zero colored accents: visual hierarchy uses pure black, white, grays, borders, and opacity.
+/// Монохромные цветовые токены CHAMP Finance (Zero-Color Policy).
+/// Иерархия строится исключительно на чистом черном, белом, оттенках серого,
+/// границах 1px и прозрачности без цветных акцентов.
 @immutable
 class ChampColors extends ThemeExtension<ChampColors> {
   const ChampColors({
@@ -129,16 +130,65 @@ class ChampTheme {
   static ThemeData get oledDark => _buildTheme(
         brightness: Brightness.dark,
         colors: ChampColors.oledDark,
+        switchTheme: _oledDarkSwitchTheme,
       );
 
   static ThemeData get crispLight => _buildTheme(
         brightness: Brightness.light,
         colors: ChampColors.crispLight,
+        switchTheme: _crispLightSwitchTheme,
       );
+
+  /// Строго монохромный Switch для OLED Dark:
+  /// активный трек #FFFFFF / бегунок #000000, неактивный трек #222222 / бегунок #888888.
+  static final SwitchThemeData _oledDarkSwitchTheme = SwitchThemeData(
+    thumbColor: WidgetStateProperty.resolveWith<Color>((states) {
+      if (states.contains(WidgetState.selected)) {
+        return const Color(0xFF000000);
+      }
+      return const Color(0xFF888888);
+    }),
+    trackColor: WidgetStateProperty.resolveWith<Color>((states) {
+      if (states.contains(WidgetState.selected)) {
+        return const Color(0xFFFFFFFF);
+      }
+      return const Color(0xFF222222);
+    }),
+    trackOutlineColor: WidgetStateProperty.resolveWith<Color>((states) {
+      if (states.contains(WidgetState.selected)) {
+        return const Color(0xFFFFFFFF);
+      }
+      return const Color(0xFF333333);
+    }),
+  );
+
+  /// Строго монохромный Switch для Crisp Light:
+  /// активный трек #000000 / бегунок #FFFFFF, неактивный трек #E5E5E5 / бегунок #666666.
+  static final SwitchThemeData _crispLightSwitchTheme = SwitchThemeData(
+    thumbColor: WidgetStateProperty.resolveWith<Color>((states) {
+      if (states.contains(WidgetState.selected)) {
+        return const Color(0xFFFFFFFF);
+      }
+      return const Color(0xFF666666);
+    }),
+    trackColor: WidgetStateProperty.resolveWith<Color>((states) {
+      if (states.contains(WidgetState.selected)) {
+        return const Color(0xFF000000);
+      }
+      return const Color(0xFFE5E5E5);
+    }),
+    trackOutlineColor: WidgetStateProperty.resolveWith<Color>((states) {
+      if (states.contains(WidgetState.selected)) {
+        return const Color(0xFF000000);
+      }
+      return const Color(0xFFD4D4D4);
+    }),
+  );
 
   static ThemeData _buildTheme({
     required Brightness brightness,
     required ChampColors colors,
+    required SwitchThemeData switchTheme,
   }) {
     final colorScheme = ColorScheme(
       brightness: brightness,
@@ -168,8 +218,8 @@ class ChampTheme {
       cardColor: colors.bgPrimary,
       dividerColor: colors.border,
       splashFactory: NoSplash.splashFactory,
-      highlightColor: colors.textPrimary.withValues(alpha: 0.06),
-      hoverColor: colors.textPrimary.withValues(alpha: 0.04),
+      highlightColor: colors.textPrimary.withOpacity(0.06),
+      hoverColor: colors.textPrimary.withOpacity(0.04),
       extensions: <ThemeExtension<dynamic>>[colors],
       textTheme: TextTheme(
         displaySmall: TextStyle(
@@ -201,14 +251,6 @@ class ChampTheme {
         elevation: 0,
         scrolledUnderElevation: 0,
         surfaceTintColor: Colors.transparent,
-      ),
-      dialogTheme: DialogThemeData(
-        backgroundColor: colors.bgPrimary,
-        surfaceTintColor: Colors.transparent,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(10),
-          side: BorderSide(color: colors.border),
-        ),
       ),
       bottomSheetTheme: BottomSheetThemeData(
         backgroundColor: colors.bgPrimary,
@@ -256,18 +298,7 @@ class ChampTheme {
           side: BorderSide(color: colors.borderStrong),
         ),
       ),
-      switchTheme: SwitchThemeData(
-        thumbColor: WidgetStateProperty.resolveWith((states) {
-          return colors.bgPrimary;
-        }),
-        trackColor: WidgetStateProperty.resolveWith((states) {
-          if (states.contains(WidgetState.selected)) {
-            return colors.textPrimary;
-          }
-          return colors.border;
-        }),
-        trackOutlineColor: WidgetStateProperty.all(Colors.transparent),
-      ),
+      switchTheme: switchTheme,
     );
   }
 }

@@ -1,4 +1,4 @@
-import 'package:material_ui/material_ui.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/theme/champ_theme.dart';
@@ -107,7 +107,7 @@ class _AccountsSectionState extends ConsumerState<AccountsSection> {
                 child: ListView.separated(
                   scrollDirection: Axis.horizontal,
                   itemCount: accounts.length,
-                  separatorBuilder: (_, _) => const SizedBox(width: 12),
+                  separatorBuilder: (_, __) => const SizedBox(width: 12),
                   itemBuilder: (context, index) {
                     return SizedBox(
                       width: 248,

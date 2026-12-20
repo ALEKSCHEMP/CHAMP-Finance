@@ -3,7 +3,7 @@ import 'dart:typed_data';
 
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:material_ui/material_ui.dart';
+import 'package:flutter/material.dart';
 
 import '../../core/theme/champ_theme.dart';
 import '../../core/theme/champ_widgets.dart';
@@ -41,7 +41,7 @@ class ReceiptScannerDialog extends ConsumerStatefulWidget {
   }) {
     return showDialog<ReceiptScanResult>(
       context: context,
-      barrierColor: Colors.black.withValues(alpha: 0.8),
+      barrierColor: Colors.black.withOpacity(0.8),
       builder: (_) => ReceiptScannerDialog(
         onOpenAiSettings: onOpenAiSettings,
       ),
@@ -192,6 +192,12 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
     final hasKey = ref.watch(geminiApiKeyProvider).isNotEmpty;
 
     return Dialog(
+      backgroundColor: c.bgPrimary,
+      surfaceTintColor: Colors.transparent,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(10),
+        side: BorderSide(color: c.border),
+      ),
       insetPadding: const EdgeInsets.all(20),
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 400),
@@ -262,7 +268,7 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
                         child: Image.memory(
                           _selectedBytes!,
                           fit: BoxFit.cover,
-                          errorBuilder: (_, _, _) => Center(
+                          errorBuilder: (_, __, ___) => Center(
                             child: Text(
                               _selectedFileName ?? 'Изображение чека',
                               style: ChampTypography.mono(
@@ -356,8 +362,7 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
                                 color: c.textPrimary,
                                 boxShadow: <BoxShadow>[
                                   BoxShadow(
-                                    color:
-                                        c.textPrimary.withValues(alpha: 0.7),
+                                    color: c.textPrimary.withOpacity(0.7),
                                     blurRadius: 8,
                                   ),
                                 ],

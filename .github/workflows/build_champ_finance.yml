@@ -1,0 +1,119 @@
+name: Build CHAMP Finance (iOS, macOS, Android)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  # Job 1: Неподписанная релизная сборка iOS -> CHAMP-Finance-iOS-unsigned.ipa
+  build-ios:
+    name: Build iOS (unsigned IPA)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter (stable)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Static analysis and tests
+        run: |
+          flutter analyze
+          flutter test
+
+      - name: Build unsigned iOS release bundle
+        run: flutter build ios --release --no-codesign
+
+      - name: Package Runner.app into CHAMP-Finance-iOS-unsigned.ipa
+        run: |
+          mkdir -p dist/Payload
+          cp -R build/ios/iphoneos/Runner.app dist/Payload/Runner.app
+          cd dist
+          zip -r -y ../CHAMP-Finance-iOS-unsigned.ipa Payload
+
+      - name: Upload iOS IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CHAMP-Finance-iOS-unsigned-ipa
+          path: CHAMP-Finance-iOS-unsigned.ipa
+          if-no-files-found: error
+
+  # Job 2: Нативная релизная сборка macOS -> CHAMP-Finance-macOS.zip
+  build-macos:
+    name: Build macOS (.app ZIP)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter (stable)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build macOS release app
+        run: flutter build macos --release
+
+      - name: Archive CHAMP-Finance.app into ZIP
+        run: |
+          mkdir -p dist
+          APP_PATH=$(find build/macos/Build/Products/Release -maxdepth 1 -name "*.app" | head -n 1)
+          echo "Найден macOS-бандл: $APP_PATH"
+          cp -R "$APP_PATH" dist/CHAMP-Finance.app
+          cd dist
+          zip -r -y ../CHAMP-Finance-macOS.zip CHAMP-Finance.app
+
+      - name: Upload macOS ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CHAMP-Finance-macOS-app
+          path: CHAMP-Finance-macOS.zip
+          if-no-files-found: error
+
+  # Job 3: Релизная сборка Android APK
+  build-android:
+    name: Build Android (Release APK)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Flutter (stable)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build Android release APK
+        run: flutter build apk --release
+
+      - name: Prepare APK artifact
+        run: cp build/app/outputs/flutter-apk/app-release.apk CHAMP-Finance-Android.apk
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CHAMP-Finance-Android-apk
+          path: CHAMP-Finance-Android.apk
+          if-no-files-found: error
