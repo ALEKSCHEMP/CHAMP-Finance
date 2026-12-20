@@ -910,13 +910,20 @@ class _RatesFormState extends ConsumerState<_RatesForm> {
   }
 }
 
-/// 5. Modal for JSON Export / Import backup.
-Future<void> showJsonBackupModal(
+/// 5. Модальное окно управления данными (JSON Экспорт / Импорт и очистка к чистому листу).
+Future<void> showDataManagementModal(
   BuildContext context, {
   required ValueChanged<String> onNotify,
 }) {
   return _showChampModal<void>(context, _JsonBackupForm(onNotify: onNotify));
 }
+
+/// Обратно совместимый алиас для showDataManagementModal.
+Future<void> showJsonBackupModal(
+  BuildContext context, {
+  required ValueChanged<String> onNotify,
+}) =>
+    showDataManagementModal(context, onNotify: onNotify);
 
 class _JsonBackupForm extends ConsumerStatefulWidget {
   const _JsonBackupForm({required this.onNotify});
@@ -944,6 +951,69 @@ class _JsonBackupFormState extends ConsumerState<_JsonBackupForm> {
     super.dispose();
   }
 
+  Future<void> _confirmCleanSlate() async {
+    final confirmed = await _showChampModal<bool>(
+      context,
+      Builder(
+        builder: (confirmContext) {
+          final c = confirmContext.champColors;
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              const _ModalHeader(title: 'Начать с чистого листа'),
+              const SizedBox(height: 10),
+              Text(
+                'Все 7 счетов останутся в портфеле, но их балансы и кредитный долг станут 0, история транзакций и счётчик автонакоплений будут очищены. Это действие сохранится локально.',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  height: 1.45,
+                  color: c.textSecondary,
+                ),
+              ),
+              const SizedBox(height: 20),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: <Widget>[
+                  ChampOutlineButton(
+                    onPressed: () => Navigator.of(confirmContext).pop(false),
+                    minHeight: 40,
+                    child: Text(
+                      'Отмена',
+                      style: ChampTypography.mono(
+                        fontSize: 12,
+                        color: c.textPrimary,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  ChampPrimaryButton(
+                    onPressed: () => Navigator.of(confirmContext).pop(true),
+                    minHeight: 40,
+                    child: Text(
+                      'Обнулить всё',
+                      style: ChampTypography.mono(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                        color: c.accentText,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          );
+        },
+      ),
+    );
+
+    if (confirmed != true || !mounted) return;
+    await ref.read(champStateProvider.notifier).resetToCleanSlate();
+    if (!mounted) return;
+    Navigator.of(context).pop();
+    widget.onNotify('Счета и история обнулены. Можно начинать с чистого листа');
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = context.champColors;
@@ -952,7 +1022,7 @@ class _JsonBackupFormState extends ConsumerState<_JsonBackupForm> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
-        const _ModalHeader(title: 'JSON Экспорт / Импорт'),
+        const _ModalHeader(title: 'Данные и JSON Экспорт / Импорт'),
         const SizedBox(height: 8),
         Text(
           'Скопируйте JSON для резервного копирования или вставьте сохраненный снимок для восстановления.',
@@ -1004,6 +1074,36 @@ class _JsonBackupFormState extends ConsumerState<_JsonBackupForm> {
               ),
             ),
           ],
+        ),
+        const SizedBox(height: 18),
+        Container(
+          padding: const EdgeInsets.only(top: 16),
+          decoration: BoxDecoration(
+            border: Border(top: BorderSide(color: c.border)),
+          ),
+          child: ChampOutlineButton(
+            onPressed: _confirmCleanSlate,
+            minHeight: 44,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: <Widget>[
+                const Icon(Icons.delete_sweep_outlined, size: 16),
+                const SizedBox(width: 8),
+                Flexible(
+                  child: Text(
+                    'Начать с чистого листа (обнулить счета и историю)',
+                    textAlign: TextAlign.center,
+                    style: ChampTypography.mono(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                      color: c.textPrimary,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
         ),
       ],
     );

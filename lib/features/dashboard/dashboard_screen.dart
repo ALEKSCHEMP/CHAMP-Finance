@@ -59,7 +59,7 @@ class DashboardScreen extends ConsumerWidget {
                 context,
                 onNotify: (m) => _notify(context, m),
               ),
-              onOpenBackup: () => showJsonBackupModal(
+              onOpenBackup: () => showDataManagementModal(
                 context,
                 onNotify: (m) => _notify(context, m),
               ),

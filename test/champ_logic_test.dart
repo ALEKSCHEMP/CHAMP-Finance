@@ -458,6 +458,71 @@ void main() {
       expect(second.blockedByCooldown, isTrue);
     });
 
+    test(
+        'resetToCleanSlate обнуляет балансы 7 счетов, кредитный долг, историю и сохраняет чистое состояние после перезапуска',
+        () async {
+      final prefs = await SharedPreferences.getInstance();
+      final storage = StorageService(prefs);
+      final container = ProviderContainer(
+        overrides: [
+          storageServiceProvider.overrideWithValue(storage),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      // Убеждаемся, что изначально загружены демо-данные.
+      final before = container.read(champStateProvider);
+      expect(before.accounts.length, 7);
+      expect(before.transactions, isNotEmpty);
+      expect(before.savingsRule.totalAutoSavedUah, greaterThan(0));
+      expect(before.totalDebtInBase, greaterThan(0));
+
+      // Выполняем очистку к чистому листу.
+      await container.read(champStateProvider.notifier).resetToCleanSlate();
+
+      final clean = container.read(champStateProvider);
+      expect(clean.accounts.length, 7);
+      expect(
+        clean.accounts.map((a) => a.id).toList(),
+        <String>[
+          'mono_black',
+          'mono_white',
+          'privat_credit',
+          'privat_envelope',
+          'cash_uah',
+          'cash_eur',
+          'whitebit_usdt',
+        ],
+      );
+      for (final acc in clean.accounts) {
+        expect(acc.balance, 0.0, reason: 'Баланс счета ${acc.name} должен быть 0');
+        expect(acc.usedCredit, 0.0, reason: 'Кредитный долг ${acc.name} должен быть 0');
+      }
+      expect(clean.transactions, isEmpty);
+      expect(clean.savingsRule.totalAutoSavedUah, 0.0);
+      expect(clean.netWorthInBase, 0.0);
+      expect(clean.totalAssetsInBase, 0.0);
+      expect(clean.totalDebtInBase, 0.0);
+
+      // Имитируем перезапуск приложения: создаем новый ProviderContainer поверх того же SharedPreferences.
+      final restartedContainer = ProviderContainer(
+        overrides: [
+          storageServiceProvider.overrideWithValue(StorageService(prefs)),
+        ],
+      );
+      addTearDown(restartedContainer.dispose);
+
+      final reloaded = restartedContainer.read(champStateProvider);
+      expect(reloaded.accounts.length, 7);
+      for (final acc in reloaded.accounts) {
+        expect(acc.balance, 0.0);
+        expect(acc.usedCredit, 0.0);
+      }
+      expect(reloaded.transactions, isEmpty);
+      expect(reloaded.savingsRule.totalAutoSavedUah, 0.0);
+      expect(reloaded.netWorthInBase, 0.0);
+    });
+
     test('точно конвертирует валюты через RatesService', () {
       final service = RatesService();
       addTearDown(service.dispose);

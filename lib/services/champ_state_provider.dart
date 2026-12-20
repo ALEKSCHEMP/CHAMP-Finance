@@ -472,6 +472,27 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
     _commit(StorageService.createDefaultState());
   }
 
+  /// Переводит приложение в режим «с чистого листа»: сохраняет структуру всех счетов,
+  /// обнуляет их балансы (и кредитный долг), очищает историю транзакций и счётчик автонакоплений,
+  /// а затем немедленно сохраняет состояние в StorageService, чтобы демо-данные не возвращались.
+  Future<void> resetToCleanSlate() async {
+    final zeroAccounts = state.accounts.map((acc) {
+      if (acc.type == AccountType.credit) {
+        return acc.copyWith(balance: 0.0, creditLimit: 0.0);
+      }
+      return acc.copyWith(balance: 0.0);
+    }).toList();
+
+    final cleanState = state.copyWith(
+      accounts: zeroAccounts,
+      transactions: const <Transaction>[],
+      savingsRule: state.savingsRule.copyWith(totalAutoSavedUah: 0.0),
+    );
+
+    state = cleanState;
+    await ref.read(storageServiceProvider).saveState(cleanState);
+  }
+
   String exportBackupJson() {
     return ref.read(storageServiceProvider).exportJson(state);
   }
