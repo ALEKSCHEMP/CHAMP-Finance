@@ -1,0 +1,41 @@
+services:
+  champ-api:
+    build: .
+    container_name: champ-finance-api
+    restart: unless-stopped
+    environment:
+      # Обязательно задайте длинный случайный секрет в файле .env на сервере:
+      # CHAMP_JWT_SECRET=<openssl rand -hex 32>
+      - CHAMP_JWT_SECRET=${CHAMP_JWT_SECRET:-}
+      - CHAMP_DATA_DIR=/app/data
+      - CHAMP_JWT_EXPIRE_DAYS=30
+      - CHAMP_CORS_ORIGINS=https://alekschemp.github.io
+    volumes:
+      # Изолированные файлы баз пользователей хранятся на хосте в ./data/users/{user_id}.json
+      - ./data:/app/data
+    ports:
+      # Слушаем на локальном интерфейсе для проксирования через Caddy или Nginx
+      - "127.0.0.1:8000:8000"
+
+  # Опциональный встроенный Caddy для автоматического HTTPS (Let's Encrypt).
+  # Запускается командой: docker compose --profile caddy up -d
+  caddy:
+    image: caddy:2-alpine
+    container_name: champ-finance-caddy
+    profiles: ["caddy"]
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      - CHAMP_DOMAIN=${CHAMP_DOMAIN:-api.example.com}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - champ-api
+
+volumes:
+  caddy_data:
+  caddy_config:

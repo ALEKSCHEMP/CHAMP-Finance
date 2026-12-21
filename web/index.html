@@ -40,6 +40,95 @@
   </style>
 </head>
 <body>
+  <script>
+    // Легкий мост WebAuthn / Passkey для нативной разблокировки Face ID / Touch ID в Safari PWA на iPhone
+    window.champWebAuthn = (function () {
+      function toBase64Url(buffer) {
+        const bytes = new Uint8Array(buffer);
+        let binary = '';
+        for (let i = 0; i < bytes.byteLength; i++) {
+          binary += String.fromCharCode(bytes[i]);
+        }
+        return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      }
+
+      function fromBase64Url(base64url) {
+        const padded = base64url.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((base64url.length + 3) % 4);
+        const binary = atob(padded);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) {
+          bytes[i] = binary.charCodeAt(i);
+        }
+        return bytes;
+      }
+
+      async function isSupported() {
+        try {
+          if (!window.isSecureContext || !window.PublicKeyCredential || !navigator.credentials) {
+            return false;
+          }
+          if (typeof PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable === 'function') {
+            return await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
+          }
+          return true;
+        } catch (_) {
+          return false;
+        }
+      }
+
+      async function registerPasskey(userLabel) {
+        if (!(await isSupported())) return '';
+        const challenge = new Uint8Array(32);
+        crypto.getRandomValues(challenge);
+        const userId = new Uint8Array(16);
+        crypto.getRandomValues(userId);
+        const label = (userLabel && userLabel.trim()) ? userLabel.trim() : 'CHAMP Finance';
+
+        const cred = await navigator.credentials.create({
+          publicKey: {
+            challenge: challenge,
+            rp: { name: 'CHAMP Finance', id: window.location.hostname },
+            user: { id: userId, name: label, displayName: label },
+            pubKeyCredParams: [
+              { type: 'public-key', alg: -7 },
+              { type: 'public-key', alg: -257 }
+            ],
+            authenticatorSelection: {
+              authenticatorAttachment: 'platform',
+              userVerification: 'required',
+              residentKey: 'preferred'
+            },
+            timeout: 60000,
+            attestation: 'none'
+          }
+        });
+        if (!cred || !cred.rawId) return '';
+        return toBase64Url(cred.rawId);
+      }
+
+      async function authenticatePasskey(credentialId) {
+        if (!(await isSupported()) || !credentialId) return false;
+        const challenge = new Uint8Array(32);
+        crypto.getRandomValues(challenge);
+        const assertion = await navigator.credentials.get({
+          publicKey: {
+            challenge: challenge,
+            rpId: window.location.hostname,
+            allowCredentials: [{
+              type: 'public-key',
+              id: fromBase64Url(credentialId),
+              transports: ['internal']
+            }],
+            userVerification: 'required',
+            timeout: 60000
+          }
+        });
+        return Boolean(assertion);
+      }
+
+      return { isSupported, registerPasskey, authenticatePasskey };
+    })();
+  </script>
   <script src="flutter_bootstrap.js" async></script>
 </body>
 </html>

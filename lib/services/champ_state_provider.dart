@@ -1,9 +1,12 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/utils/money_formatter.dart';
 import '../models/models.dart';
 import 'gemini_ai_service.dart';
 import 'rates_service.dart';
+import 'remote_vault_service.dart';
 import 'storage_service.dart';
 
 /// Провайдер локального хранилища; переопределяется в `main.dart` и тестах.
@@ -20,6 +23,99 @@ final ratesServiceProvider = Provider<RatesService>((ref) {
   ref.onDispose(service.dispose);
   return service;
 });
+
+/// Провайдер клиента синхронизации с собственным сервером DigitalOcean.
+final remoteVaultServiceProvider = Provider<RemoteVaultService>((ref) {
+  final service = RemoteVaultService();
+  ref.onDispose(service.dispose);
+  return service;
+});
+
+/// Состояние подключения и фоновой синхронизации с сервером DigitalOcean.
+class VaultSyncState {
+  const VaultSyncState({
+    required this.config,
+    this.isSyncing = false,
+    this.statusMessage,
+    this.hasError = false,
+  });
+
+  final RemoteVaultConfig config;
+  final bool isSyncing;
+  final String? statusMessage;
+  final bool hasError;
+
+  bool get isConnected => config.isConnected;
+
+  VaultSyncState copyWith({
+    RemoteVaultConfig? config,
+    bool? isSyncing,
+    String? statusMessage,
+    bool clearStatusMessage = false,
+    bool? hasError,
+  }) {
+    return VaultSyncState(
+      config: config ?? this.config,
+      isSyncing: isSyncing ?? this.isSyncing,
+      statusMessage: clearStatusMessage
+          ? null
+          : (statusMessage ?? this.statusMessage),
+      hasError: hasError ?? this.hasError,
+    );
+  }
+}
+
+class VaultSyncNotifier extends Notifier<VaultSyncState> {
+  @override
+  VaultSyncState build() {
+    final config = ref.read(storageServiceProvider).loadRemoteVaultConfig();
+    return VaultSyncState(config: config);
+  }
+
+  Future<void> setConfig(RemoteVaultConfig config) async {
+    await ref.read(storageServiceProvider).saveRemoteVaultConfig(config);
+    state = state.copyWith(config: config, hasError: false);
+  }
+
+  void setSyncing(bool value, {String? statusMessage}) {
+    state = state.copyWith(
+      isSyncing: value,
+      statusMessage: statusMessage,
+    );
+  }
+
+  void setResult({
+    RemoteVaultConfig? config,
+    required String message,
+    required bool hasError,
+  }) {
+    if (config != null) {
+      ref.read(storageServiceProvider).saveRemoteVaultConfig(config);
+    }
+    state = state.copyWith(
+      config: config ?? state.config,
+      isSyncing: false,
+      statusMessage: message,
+      hasError: hasError,
+    );
+  }
+
+  Future<void> clearSession({bool keepServerUrl = true}) async {
+    await ref
+        .read(storageServiceProvider)
+        .clearRemoteVaultSession(keepServerUrl: keepServerUrl);
+    final updated = ref.read(storageServiceProvider).loadRemoteVaultConfig();
+    state = VaultSyncState(
+      config: updated,
+      isSyncing: false,
+      statusMessage: 'Сессия завершена (локальный режим)',
+      hasError: false,
+    );
+  }
+}
+
+final vaultSyncStateProvider =
+    NotifierProvider<VaultSyncNotifier, VaultSyncState>(VaultSyncNotifier.new);
 
 /// Реактивное состояние пользовательского API-ключа Gemini.
 class GeminiApiKeyNotifier extends Notifier<String> {
@@ -192,9 +288,14 @@ class RatesRefreshOutcome {
 
 class ChampStateNotifier extends Notifier<ChampAppState> {
   int _idSequence = 0;
+  Timer? _remotePushDebounce;
 
   @override
   ChampAppState build() {
+    ref.onDispose(() {
+      _remotePushDebounce?.cancel();
+      _remotePushDebounce = null;
+    });
     final storage = ref.read(storageServiceProvider);
     return storage.loadState();
   }
@@ -204,9 +305,221 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
     return '${prefix}_${DateTime.now().microsecondsSinceEpoch}_$_idSequence';
   }
 
-  void _commit(ChampAppState next) {
+  void _commit(ChampAppState next, {bool syncRemote = true}) {
     state = next;
-    ref.read(storageServiceProvider).saveState(next);
+    final storage = ref.read(storageServiceProvider);
+    final now = DateTime.now().toUtc();
+    storage.saveState(next);
+    storage.saveLocalUpdatedAt(now);
+
+    if (syncRemote && ref.read(vaultSyncStateProvider).isConnected) {
+      _scheduleBackgroundPush(next, now);
+    }
+  }
+
+  void _scheduleBackgroundPush(ChampAppState snapshot, DateTime updatedAt) {
+    _remotePushDebounce?.cancel();
+    _remotePushDebounce = Timer(const Duration(milliseconds: 700), () {
+      _pushSnapshotInBackground(snapshot, updatedAt);
+    });
+  }
+
+  Future<void> _pushSnapshotInBackground(
+    ChampAppState snapshot,
+    DateTime updatedAt,
+  ) async {
+    final syncState = ref.read(vaultSyncStateProvider);
+    if (!syncState.isConnected) return;
+
+    final syncNotifier = ref.read(vaultSyncStateProvider.notifier);
+    final vaultService = ref.read(remoteVaultServiceProvider);
+    syncNotifier.setSyncing(true, statusMessage: 'Отправка на сервер...');
+
+    final res = await vaultService.pushVault(
+      syncState.config,
+      snapshot,
+      updatedAt: updatedAt,
+    );
+
+    if (res.unauthorized) {
+      await syncNotifier.clearSession(keepServerUrl: true);
+      syncNotifier.setResult(message: res.message, hasError: true);
+      return;
+    }
+
+    if (res.ok) {
+      syncNotifier.setResult(
+        config: syncState.config.copyWith(
+          lastSyncedAt: res.updatedAt ?? updatedAt,
+        ),
+        message: res.message,
+        hasError: false,
+      );
+    } else {
+      syncNotifier.setResult(message: res.message, hasError: true);
+    }
+  }
+
+  /// Регистрирует нового пользователя на сервере DigitalOcean и отправляет текущие данные.
+  Future<({bool ok, String message})> registerRemoteVault({
+    required String serverUrl,
+    required String username,
+    required String password,
+  }) async {
+    final syncNotifier = ref.read(vaultSyncStateProvider.notifier);
+    final vaultService = ref.read(remoteVaultServiceProvider);
+    syncNotifier.setSyncing(true, statusMessage: 'Регистрация на сервере...');
+
+    final auth = await vaultService.register(
+      serverUrl: serverUrl,
+      username: username,
+      password: password,
+    );
+    if (!auth.ok || auth.config == null) {
+      syncNotifier.setResult(message: auth.message, hasError: true);
+      return (ok: false, message: auth.message);
+    }
+
+    await syncNotifier.setConfig(auth.config!);
+    final now = DateTime.now().toUtc();
+    final pushRes = await vaultService.pushVault(
+      auth.config!,
+      state,
+      updatedAt: now,
+    );
+    if (pushRes.ok) {
+      await ref.read(storageServiceProvider).saveLocalUpdatedAt(
+            pushRes.updatedAt ?? now,
+          );
+      syncNotifier.setResult(
+        config: auth.config!.copyWith(lastSyncedAt: pushRes.updatedAt ?? now),
+        message: 'Аккаунт создан и синхронизирован с DigitalOcean',
+        hasError: false,
+      );
+      return (
+        ok: true,
+        message: 'Аккаунт создан и синхронизирован с DigitalOcean',
+      );
+    }
+
+    syncNotifier.setResult(
+      config: auth.config!,
+      message: pushRes.message,
+      hasError: true,
+    );
+    return (ok: true, message: auth.message);
+  }
+
+  /// Выполняет вход на сервер DigitalOcean и сразу подтягивает данные пользователя (или пушит локальные, если сервер пуст).
+  Future<({bool ok, String message})> loginRemoteVault({
+    required String serverUrl,
+    required String username,
+    required String password,
+  }) async {
+    final syncNotifier = ref.read(vaultSyncStateProvider.notifier);
+    final vaultService = ref.read(remoteVaultServiceProvider);
+    syncNotifier.setSyncing(true, statusMessage: 'Вход на сервер...');
+
+    final auth = await vaultService.login(
+      serverUrl: serverUrl,
+      username: username,
+      password: password,
+    );
+    if (!auth.ok || auth.config == null) {
+      syncNotifier.setResult(message: auth.message, hasError: true);
+      return (ok: false, message: auth.message);
+    }
+
+    await syncNotifier.setConfig(auth.config!);
+    return syncWithRemoteVault(preferRemoteIfExists: true);
+  }
+
+  /// Двусторонняя синхронизация с сервером DigitalOcean при сохранении локального оффлайн-кэша:
+  /// - если на сервере есть более свежий снимок (или `preferRemoteIfExists == true`) -> обновляет локальное состояние;
+  /// - если на сервере пусто или локальная версия новее -> отправляет локальные данные на сервер.
+  Future<({bool ok, String message})> syncWithRemoteVault({
+    bool preferRemoteIfExists = false,
+  }) async {
+    final syncState = ref.read(vaultSyncStateProvider);
+    if (!syncState.isConnected) {
+      return (ok: false, message: 'Сервер DigitalOcean не подключен');
+    }
+
+    final syncNotifier = ref.read(vaultSyncStateProvider.notifier);
+    final vaultService = ref.read(remoteVaultServiceProvider);
+    final storage = ref.read(storageServiceProvider);
+
+    syncNotifier.setSyncing(true, statusMessage: 'Синхронизация с сервером...');
+
+    final pull = await vaultService.pullVault(syncState.config);
+    if (pull.unauthorized) {
+      await syncNotifier.clearSession(keepServerUrl: true);
+      syncNotifier.setResult(message: pull.message, hasError: true);
+      return (ok: false, message: pull.message);
+    }
+
+    if (!pull.ok) {
+      syncNotifier.setResult(message: pull.message, hasError: true);
+      return (ok: false, message: pull.message);
+    }
+
+    final localUpdatedAt = storage.loadLocalUpdatedAt();
+    final remoteEnvelope = pull.envelope;
+    final shouldApplyRemote = pull.exists &&
+        remoteEnvelope != null &&
+        (preferRemoteIfExists ||
+            localUpdatedAt == null ||
+            remoteEnvelope.updatedAt.isAfter(localUpdatedAt));
+
+    if (shouldApplyRemote) {
+      _remotePushDebounce?.cancel();
+      state = remoteEnvelope.data;
+      await storage.saveState(remoteEnvelope.data);
+      await storage.saveLocalUpdatedAt(remoteEnvelope.updatedAt);
+
+      syncNotifier.setResult(
+        config: syncState.config.copyWith(
+          lastSyncedAt: DateTime.now().toUtc(),
+        ),
+        message: 'Свежие данные загружены с DigitalOcean',
+        hasError: false,
+      );
+      return (ok: true, message: 'Свежие данные загружены с DigitalOcean');
+    }
+
+    // Локальные данные новее (или на сервере ещё пусто) -> отправляем на сервер.
+    final pushAt = localUpdatedAt ?? DateTime.now().toUtc();
+    final push = await vaultService.pushVault(
+      syncState.config,
+      state,
+      updatedAt: pushAt,
+    );
+    if (push.unauthorized) {
+      await syncNotifier.clearSession(keepServerUrl: true);
+      syncNotifier.setResult(message: push.message, hasError: true);
+      return (ok: false, message: push.message);
+    }
+    if (push.ok) {
+      final confirmedAt = push.updatedAt ?? pushAt;
+      await storage.saveLocalUpdatedAt(confirmedAt);
+      syncNotifier.setResult(
+        config: syncState.config.copyWith(lastSyncedAt: confirmedAt),
+        message: 'Синхронизировано с DigitalOcean',
+        hasError: false,
+      );
+      return (ok: true, message: 'Синхронизировано с DigitalOcean');
+    }
+
+    syncNotifier.setResult(message: push.message, hasError: true);
+    return (ok: false, message: push.message);
+  }
+
+  /// Отключает аккаунт DigitalOcean (удаляет JWT-токен, локальные данные остаются на устройстве).
+  Future<void> disconnectRemoteVault() async {
+    _remotePushDebounce?.cancel();
+    await ref
+        .read(vaultSyncStateProvider.notifier)
+        .clearSession(keepServerUrl: true);
   }
 
   void toggleTheme() {
@@ -925,7 +1238,13 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
     );
 
     state = cleanState;
-    await ref.read(storageServiceProvider).saveState(cleanState);
+    final storage = ref.read(storageServiceProvider);
+    final now = DateTime.now().toUtc();
+    await storage.saveState(cleanState);
+    await storage.saveLocalUpdatedAt(now);
+    if (ref.read(vaultSyncStateProvider).isConnected) {
+      _scheduleBackgroundPush(cleanState, now);
+    }
   }
 
   String exportBackupJson() {

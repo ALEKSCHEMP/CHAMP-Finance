@@ -5,9 +5,11 @@ import 'dart:typed_data';
 import 'package:champ_finance/features/savings_analytics/analytics_panel.dart';
 import 'package:champ_finance/features/smart_input/smart_input_parser.dart';
 import 'package:champ_finance/models/models.dart';
+import 'package:champ_finance/services/biometric_auth_service.dart';
 import 'package:champ_finance/services/champ_state_provider.dart';
 import 'package:champ_finance/services/gemini_ai_service.dart';
 import 'package:champ_finance/services/rates_service.dart';
+import 'package:champ_finance/services/remote_vault_service.dart';
 import 'package:champ_finance/services/storage_service.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -1245,6 +1247,257 @@ void main() {
       expect(transport.percentOfTotal, 20);
       expect(transport.subCategories.single.name, 'Такси');
       expect(transport.subCategories.single.percentOfCategory, 100);
+    });
+  });
+
+  group('DigitalOcean RemoteVaultService, сериализация снимка и Face ID / PIN',
+      () {
+    test(
+        'корректно сериализует VaultSnapshotEnvelope (счета, subCategory, цели, категории) и нормализует URL',
+        () {
+      expect(
+        RemoteVaultService.normalizeServerUrl('api.champ-finance.ua/'),
+        'https://api.champ-finance.ua',
+      );
+      expect(
+        RemoteVaultService.normalizeServerUrl('localhost:8000///'),
+        'http://localhost:8000',
+      );
+
+      final baseState = StorageService.createDefaultState();
+      final customTree = <String, List<String>>{
+        ...baseState.expenseCategories,
+        'Питомцы': <String>['Корм', 'Ветеринар'],
+      };
+      final enriched = baseState.copyWith(
+        expenseCategories: customTree,
+        transactions: <Transaction>[
+          ...baseState.transactions,
+          const Transaction(
+            id: 'tx_sync_sub',
+            date: '2026-12-21',
+            type: TransactionType.expense,
+            accountId: 'mono_black',
+            amount: 540.0,
+            currency: ChampCurrency.uah,
+            category: 'Питомцы',
+            subCategory: 'Корм',
+            description: 'Зоомагазин',
+          ),
+        ],
+      );
+
+      final updatedAt = DateTime.utc(2026, 12, 21, 14, 30, 0);
+      final envelope = VaultSnapshotEnvelope(
+        updatedAt: updatedAt,
+        version: 1,
+        data: enriched,
+      );
+
+      final restored = VaultSnapshotEnvelope.fromJson(
+        jsonDecode(jsonEncode(envelope.toJson())) as Map<String, dynamic>,
+      );
+
+      expect(restored.updatedAt, updatedAt);
+      expect(restored.data.accounts.length, 7);
+      expect(restored.data.goals.length, baseState.goals.length);
+      expect(restored.data.subCategoriesFor('Питомцы'), contains('Корм'));
+      final syncedTx = restored.data.transactions
+          .firstWhere((t) => t.id == 'tx_sync_sub');
+      expect(syncedTx.category, 'Питомцы');
+      expect(syncedTx.subCategory, 'Корм');
+      expect(syncedTx.amount, 540.0);
+    });
+
+    test(
+        'регистрирует аккаунт, синхронизирует снимок с DigitalOcean, подтягивает свежую версию и работает оффлайн',
+        () async {
+      final prefs = await SharedPreferences.getInstance();
+      final storage = StorageService(prefs);
+
+      Map<String, dynamic>? storedRemoteVault;
+      String? lastAuthHeader;
+      var simulateOffline = false;
+
+      final mockClient = MockClient((http.Request request) async {
+        if (simulateOffline) {
+          throw const SocketException('Сервер недоступен');
+        }
+        lastAuthHeader = request.headers['Authorization'];
+
+        if (request.url.path == '/auth/register' && request.method == 'POST') {
+          final body = jsonDecode(request.body) as Map<String, dynamic>;
+          return http.Response.bytes(
+            utf8.encode(
+              jsonEncode(<String, dynamic>{
+                'access_token': 'jwt-token-do-123',
+                'token_type': 'bearer',
+                'user_id': '11111111-2222-3333-4444-555555555555',
+                'username': body['username'],
+                'expires_at': '2027-01-20T00:00:00Z',
+              }),
+            ),
+            201,
+            headers: const <String, String>{
+              'content-type': 'application/json; charset=utf-8',
+            },
+          );
+        }
+
+        if (request.url.path == '/api/v1/vault' && request.method == 'POST') {
+          expect(lastAuthHeader, 'Bearer jwt-token-do-123');
+          final body = jsonDecode(request.body) as Map<String, dynamic>;
+          storedRemoteVault = <String, dynamic>{
+            'exists': true,
+            'user_id': '11111111-2222-3333-4444-555555555555',
+            'updatedAt': body['updatedAt'],
+            'version': body['version'] ?? 1,
+            'data': body['data'],
+          };
+          return http.Response.bytes(
+            utf8.encode(jsonEncode(storedRemoteVault)),
+            200,
+            headers: const <String, String>{
+              'content-type': 'application/json; charset=utf-8',
+            },
+          );
+        }
+
+        if (request.url.path == '/api/v1/vault' && request.method == 'GET') {
+          expect(lastAuthHeader, 'Bearer jwt-token-do-123');
+          if (storedRemoteVault == null) {
+            return http.Response.bytes(
+              utf8.encode(
+                jsonEncode(<String, dynamic>{
+                  'exists': false,
+                  'user_id': '11111111-2222-3333-4444-555555555555',
+                }),
+              ),
+              200,
+              headers: const <String, String>{
+                'content-type': 'application/json; charset=utf-8',
+              },
+            );
+          }
+          return http.Response.bytes(
+            utf8.encode(jsonEncode(storedRemoteVault)),
+            200,
+            headers: const <String, String>{
+              'content-type': 'application/json; charset=utf-8',
+            },
+          );
+        }
+
+        return http.Response('Not found', 404);
+      });
+
+      final vaultService = RemoteVaultService(httpClient: mockClient);
+      final container = ProviderContainer(
+        overrides: [
+          storageServiceProvider.overrideWithValue(storage),
+          remoteVaultServiceProvider.overrideWithValue(vaultService),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      final notifier = container.read(champStateProvider.notifier);
+
+      // 1. Регистрация -> сохраняет JWT и сразу отправляет локальный снимок на DigitalOcean.
+      final regRes = await notifier.registerRemoteVault(
+        serverUrl: 'api.champ-do.ua',
+        username: 'aleks',
+        password: 'supersecret123',
+      );
+      expect(regRes.ok, isTrue);
+      expect(storedRemoteVault, isNotNull);
+      expect(container.read(vaultSyncStateProvider).isConnected, isTrue);
+      expect(
+        storage.loadRemoteVaultConfig().serverUrl,
+        'https://api.champ-do.ua',
+      );
+
+      // 2. Имитируем более свежие данные на сервере (с другого устройства: новый расход с subCategory).
+      final remoteState = container.read(champStateProvider).copyWith(
+            transactions: <Transaction>[
+              const Transaction(
+                id: 'tx_from_mac',
+                date: '2026-12-21',
+                type: TransactionType.expense,
+                accountId: 'mono_black',
+                amount: 999.0,
+                currency: ChampCurrency.uah,
+                category: 'Продукты',
+                subCategory: 'Кофе и напитки',
+                description: 'Синхронизировано с macOS',
+              ),
+            ],
+          );
+      storedRemoteVault!['updatedAt'] =
+          DateTime.now().toUtc().add(const Duration(minutes: 5)).toIso8601String();
+      storedRemoteVault!['data'] = remoteState.toJson();
+
+      final pullSync = await notifier.syncWithRemoteVault();
+      expect(pullSync.ok, isTrue);
+      expect(
+        container.read(champStateProvider).transactions.first.id,
+        'tx_from_mac',
+      );
+      expect(
+        container.read(champStateProvider).transactions.first.subCategory,
+        'Кофе и напитки',
+      );
+
+      // 3. Оффлайн-режим: при обрыве сети приложение не падает и сохраняет локальный кэш.
+      simulateOffline = true;
+      final offlineSync = await notifier.syncWithRemoteVault();
+      expect(offlineSync.ok, isFalse);
+      expect(offlineSync.message, contains('Оффлайн'));
+      expect(storage.loadState().transactions.first.id, 'tx_from_mac');
+
+      // 4. Выход очищает JWT, оставляя URL и локальные данные.
+      await notifier.disconnectRemoteVault();
+      expect(container.read(vaultSyncStateProvider).isConnected, isFalse);
+      expect(
+        storage.loadRemoteVaultConfig().serverUrl,
+        'https://api.champ-do.ua',
+      );
+    });
+
+    test('хеширует 4-значный PIN, включает защиту и разблокирует SecurityLockNotifier',
+        () async {
+      final prefs = await SharedPreferences.getInstance();
+      final storage = StorageService(prefs);
+      final container = ProviderContainer(
+        overrides: [
+          storageServiceProvider.overrideWithValue(storage),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      expect(BiometricAuthService.isValidPinFormat('2580'), isTrue);
+      expect(BiometricAuthService.isValidPinFormat('12a4'), isFalse);
+      expect(BiometricAuthService.hashPin('2580'),
+          BiometricAuthService.hashPin('2580'));
+      expect(BiometricAuthService.hashPin('2580'),
+          isNot(BiometricAuthService.hashPin('0000')));
+
+      final lockNotifier = container.read(securityLockProvider.notifier);
+      final enableRes = await lockNotifier.setLockEnabled(true, pin: '2580');
+      expect(enableRes.ok, isTrue);
+      expect(container.read(securityLockProvider).isEnabled, isTrue);
+      expect(container.read(securityLockProvider).hasPin, isTrue);
+
+      // Блокируем приложение (как при возврате из фона).
+      lockNotifier.lockIfEnabled();
+      expect(container.read(securityLockProvider).isLocked, isTrue);
+
+      // Неверный PIN не разблокирует.
+      expect(lockNotifier.unlockWithPin('1111'), isFalse);
+      expect(container.read(securityLockProvider).isLocked, isTrue);
+
+      // Верный PIN разблокирует.
+      expect(lockNotifier.unlockWithPin('2580'), isTrue);
+      expect(container.read(securityLockProvider).isLocked, isFalse);
     });
   });
 }

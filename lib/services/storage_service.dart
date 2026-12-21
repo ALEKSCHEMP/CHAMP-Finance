@@ -5,6 +5,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../core/utils/money_formatter.dart';
 import '../models/models.dart';
 import 'rates_service.dart';
+import 'remote_vault_service.dart';
 
 /// Локальное хранилище CHAMP Finance на базе SharedPreferences с JSON Export/Import
 /// и выделенным офлайн-кэшем курсов валют и отметки троттлинга Monobank API.
@@ -17,6 +18,16 @@ class StorageService {
       'champ_finance_monobank_last_fetch_v1';
   static const String geminiApiKeyStorageKey =
       'champ_finance_gemini_api_key_v1';
+  static const String remoteVaultConfigKey =
+      'champ_finance_remote_vault_config_v1';
+  static const String localUpdatedAtKey =
+      'champ_finance_local_updated_at_v1';
+  static const String securityLockEnabledKey =
+      'champ_finance_security_lock_enabled_v1';
+  static const String securityPinHashKey =
+      'champ_finance_security_pin_hash_v1';
+  static const String securityPasskeyIdKey =
+      'champ_finance_security_passkey_id_v1';
 
   final SharedPreferences _prefs;
 
@@ -309,9 +320,92 @@ class StorageService {
   /// Проверяет, задан ли пользовательский API-ключ Gemini.
   bool hasGeminiApiKey() => loadGeminiApiKey().isNotEmpty;
 
+  // ===========================================================================
+  // Удалённый сервер синхронизации DigitalOcean (RemoteVaultConfig)
+  // ===========================================================================
+
+  /// Загружает конфигурацию подключения к серверу DigitalOcean и JWT-сессию.
+  RemoteVaultConfig loadRemoteVaultConfig() {
+    final raw = _prefs.getString(remoteVaultConfigKey);
+    if (raw == null || raw.isEmpty) return const RemoteVaultConfig();
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic>) {
+        return RemoteVaultConfig.fromJson(decoded);
+      }
+    } catch (_) {
+      return const RemoteVaultConfig();
+    }
+    return const RemoteVaultConfig();
+  }
+
+  /// Сохраняет конфигурацию сервера DigitalOcean и JWT-токен.
+  Future<bool> saveRemoteVaultConfig(RemoteVaultConfig config) {
+    return _prefs.setString(remoteVaultConfigKey, jsonEncode(config.toJson()));
+  }
+
+  /// Очищает JWT-токен (выход из аккаунта), сохраняя URL сервера для удобства повторного входа.
+  Future<bool> clearRemoteVaultSession({bool keepServerUrl = true}) {
+    if (!keepServerUrl) {
+      return _prefs.remove(remoteVaultConfigKey);
+    }
+    final current = loadRemoteVaultConfig();
+    return saveRemoteVaultConfig(
+      RemoteVaultConfig(serverUrl: current.serverUrl),
+    );
+  }
+
+  /// Возвращает время последнего локального изменения снимка (UTC).
+  DateTime? loadLocalUpdatedAt() {
+    final raw = _prefs.getString(localUpdatedAtKey);
+    if (raw == null || raw.isEmpty) return null;
+    return DateTime.tryParse(raw)?.toUtc();
+  }
+
+  /// Фиксирует время локального изменения снимка (UTC).
+  Future<bool> saveLocalUpdatedAt(DateTime timestamp) {
+    return _prefs.setString(
+      localUpdatedAtKey,
+      timestamp.toUtc().toIso8601String(),
+    );
+  }
+
+  // ===========================================================================
+  // Защита входа (Face ID / Touch ID / WebAuthn Passkey / резервный PIN)
+  // ===========================================================================
+
+  bool loadSecurityLockEnabled() =>
+      _prefs.getBool(securityLockEnabledKey) ?? false;
+
+  Future<bool> saveSecurityLockEnabled(bool enabled) =>
+      _prefs.setBool(securityLockEnabledKey, enabled);
+
+  String loadSecurityPinHash() =>
+      (_prefs.getString(securityPinHashKey) ?? '').trim();
+
+  Future<bool> saveSecurityPinHash(String hash) {
+    final trimmed = hash.trim();
+    if (trimmed.isEmpty) {
+      return _prefs.remove(securityPinHashKey);
+    }
+    return _prefs.setString(securityPinHashKey, trimmed);
+  }
+
+  String loadPasskeyCredentialId() =>
+      (_prefs.getString(securityPasskeyIdKey) ?? '').trim();
+
+  Future<bool> savePasskeyCredentialId(String credentialId) {
+    final trimmed = credentialId.trim();
+    if (trimmed.isEmpty) {
+      return _prefs.remove(securityPasskeyIdKey);
+    }
+    return _prefs.setString(securityPasskeyIdKey, trimmed);
+  }
+
   Future<bool> clearState() async {
     await _prefs.remove(ratesCacheKey);
     await _prefs.remove(monobankLastFetchKey);
+    await _prefs.remove(localUpdatedAtKey);
     return _prefs.remove(storageKey);
   }
 

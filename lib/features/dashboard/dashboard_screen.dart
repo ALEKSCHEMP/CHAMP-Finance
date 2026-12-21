@@ -7,6 +7,7 @@ import '../../models/models.dart';
 import '../../services/champ_state_provider.dart';
 import '../savings_analytics/analytics_panel.dart';
 import '../savings_analytics/goals_panel.dart';
+import '../security/sync_security_modal.dart';
 import '../smart_input/smart_input_card.dart';
 import 'widgets/accounts_section.dart';
 import 'widgets/champ_header.dart';
@@ -123,6 +124,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
               ),
               onRefreshRates: () => _handleRefreshRates(context),
               onOpenAiSettings: () => showAiSettingsModal(
+                context,
+                onNotify: (m) => _notify(context, m),
+              ),
+              onOpenSyncSecurity: () => showSyncAndSecurityModal(
                 context,
                 onNotify: (m) => _notify(context, m),
               ),

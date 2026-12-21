@@ -1,0 +1,427 @@
+"""CHAMP Finance Vault API — лёгкий сервер синхронизации для DigitalOcean Droplet.
+
+Обеспечивает:
+- Регистрацию и вход пользователей с хешированием паролей (bcrypt) и выдачей JWT (HS256).
+- Строгую изоляцию данных: у каждого пользователя собственный JSON-файл
+  `data/users/{user_id}.json`, недоступный другим пользователям.
+- Атомарную запись файлов и защиту от path traversal.
+- Корректные CORS-заголовки (включая https://alekschemp.github.io для iPhone PWA).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import secrets
+import tempfile
+import threading
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import bcrypt
+import jwt
+from fastapi import Depends, FastAPI, Header, HTTPException, status
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+
+# =============================================================================
+# Конфигурация сервера и путей хранения
+# =============================================================================
+
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = Path(os.getenv("CHAMP_DATA_DIR", str(BASE_DIR / "data"))).resolve()
+USERS_DIR = DATA_DIR / "users"
+USERS_INDEX_FILE = DATA_DIR / "users_index.json"
+JWT_SECRET_FILE = DATA_DIR / ".jwt_secret"
+
+JWT_ALGORITHM = "HS256"
+JWT_EXPIRE_DAYS = int(os.getenv("CHAMP_JWT_EXPIRE_DAYS", "30"))
+MAX_VAULT_BYTES = int(os.getenv("CHAMP_MAX_VAULT_BYTES", str(10 * 1024 * 1024)))
+
+USERNAME_REGEX = re.compile(r"^[a-zA-Z0-9._@-]{3,64}$")
+UUID_REGEX = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+)
+
+_INDEX_LOCK = threading.Lock()
+_USER_LOCKS_GUARD = threading.Lock()
+_USER_LOCKS: Dict[str, threading.Lock] = {}
+
+
+def _ensure_directories() -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    USERS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _load_or_create_jwt_secret() -> str:
+    env_secret = os.getenv("CHAMP_JWT_SECRET", "").strip()
+    if env_secret:
+        return env_secret
+    _ensure_directories()
+    if JWT_SECRET_FILE.exists():
+        stored = JWT_SECRET_FILE.read_text(encoding="utf-8").strip()
+        if stored:
+            return stored
+    generated = secrets.token_urlsafe(48)
+    _atomic_write_text(JWT_SECRET_FILE, generated)
+    try:
+        os.chmod(JWT_SECRET_FILE, 0o600)
+    except OSError:
+        pass
+    return generated
+
+
+def _atomic_write_text(target: Path, content: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(
+        dir=str(target.parent), prefix=f".{target.name}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as tmp_file:
+            tmp_file.write(content)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+
+
+def _atomic_write_json(target: Path, payload: Dict[str, Any]) -> None:
+    serialized = json.dumps(payload, ensure_ascii=False, indent=2)
+    _atomic_write_text(target, serialized)
+
+
+def _get_user_lock(user_id: str) -> threading.Lock:
+    with _USER_LOCKS_GUARD:
+        lock = _USER_LOCKS.get(user_id)
+        if lock is None:
+            lock = threading.Lock()
+            _USER_LOCKS[user_id] = lock
+        return lock
+
+
+def _safe_user_vault_path(user_id: str) -> Path:
+    """Гарантирует строгую изоляцию файла пользователя и защиту от path traversal."""
+    if not UUID_REGEX.match(user_id):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Некорректный идентификатор пользователя в токене",
+        )
+    candidate = (USERS_DIR / f"{user_id}.json").resolve()
+    if candidate.parent != USERS_DIR.resolve():
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Доступ к запрашиваемому файлу запрещен",
+        )
+    return candidate
+
+
+def _load_users_index() -> Dict[str, Dict[str, Any]]:
+    if not USERS_INDEX_FILE.exists():
+        return {}
+    try:
+        raw = json.loads(USERS_INDEX_FILE.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return raw
+    except Exception:
+        pass
+    return {}
+
+
+def _save_users_index(index: Dict[str, Dict[str, Any]]) -> None:
+    _atomic_write_json(USERS_INDEX_FILE, index)
+
+
+def _hash_password(password: str) -> str:
+    salt = bcrypt.gensalt(rounds=12)
+    hashed = bcrypt.hashpw(password.encode("utf-8"), salt)
+    return hashed.decode("utf-8")
+
+
+def _verify_password(password: str, password_hash: str) -> bool:
+    try:
+        return bcrypt.checkpw(
+            password.encode("utf-8"), password_hash.encode("utf-8")
+        )
+    except Exception:
+        return False
+
+
+def _create_jwt_token(user_id: str, username: str) -> tuple[str, str]:
+    now = datetime.now(timezone.utc)
+    expires = now + timedelta(days=JWT_EXPIRE_DAYS)
+    payload = {
+        "sub": user_id,
+        "username": username,
+        "iat": int(now.timestamp()),
+        "exp": int(expires.timestamp()),
+    }
+    token = jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+    return token, expires.isoformat()
+
+
+def _parse_cors_origins() -> List[str]:
+    defaults = [
+        "https://alekschemp.github.io",
+        "http://localhost:3000",
+        "http://localhost:8080",
+        "http://127.0.0.1:8080",
+    ]
+    extra_raw = os.getenv("CHAMP_CORS_ORIGINS", "").strip()
+    if not extra_raw:
+        return defaults
+    extras = [item.strip().rstrip("/") for item in extra_raw.split(",") if item.strip()]
+    merged: List[str] = []
+    for origin in [*defaults, *extras]:
+        if origin not in merged:
+            merged.append(origin)
+    return merged
+
+
+_ensure_directories()
+JWT_SECRET = _load_or_create_jwt_secret()
+
+# =============================================================================
+# Модели запросов и ответов
+# =============================================================================
+
+
+class AuthRequest(BaseModel):
+    username: str = Field(..., min_length=3, max_length=64)
+    password: str = Field(..., min_length=6, max_length=128)
+
+
+class AuthResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user_id: str
+    username: str
+    expires_at: str
+
+
+class VaultPushRequest(BaseModel):
+    data: Dict[str, Any]
+    updatedAt: Optional[str] = None
+    version: int = 1
+
+
+class VaultResponse(BaseModel):
+    exists: bool
+    user_id: str
+    updatedAt: Optional[str] = None
+    version: int = 1
+    data: Optional[Dict[str, Any]] = None
+
+
+class AuthenticatedUser(BaseModel):
+    user_id: str
+    username: str
+
+
+# =============================================================================
+# FastAPI-приложение и CORS
+# =============================================================================
+
+app = FastAPI(
+    title="CHAMP Finance Vault API",
+    version="1.0.0",
+    description="Изолированная облачная синхронизация CHAMP Finance на DigitalOcean",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_parse_cors_origins(),
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
+)
+
+
+def get_current_user(
+    authorization: Optional[str] = Header(default=None),
+) -> AuthenticatedUser:
+    """Извлекает и валидирует JWT-токен из заголовка Authorization: Bearer <token>."""
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Отсутствует заголовок Authorization Bearer",
+        )
+    token = authorization.split(" ", 1)[1].strip()
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Пустой JWT-токен",
+        )
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+    except jwt.ExpiredSignatureError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Срок действия токена истек. Выполните вход повторно.",
+        ) from exc
+    except jwt.InvalidTokenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Недействительный JWT-токен",
+        ) from exc
+
+    user_id = str(payload.get("sub", "")).strip()
+    username = str(payload.get("username", "")).strip()
+    if not UUID_REGEX.match(user_id) or not username:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Поврежденные данные сессии",
+        )
+    return AuthenticatedUser(user_id=user_id, username=username)
+
+
+# =============================================================================
+# Эндпоинты
+# =============================================================================
+
+
+@app.get("/health")
+def health_check() -> Dict[str, Any]:
+    return {
+        "status": "ok",
+        "service": "champ-finance-vault",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+@app.post(
+    "/auth/register",
+    response_model=AuthResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def register(req: AuthRequest) -> AuthResponse:
+    username = req.username.strip()
+    normalized = username.lower()
+    if not USERNAME_REGEX.match(username):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Логин должен содержать 3–64 символа (латиница, цифры, . _ @ -)",
+        )
+
+    with _INDEX_LOCK:
+        index = _load_users_index()
+        if normalized in index:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Пользователь с таким логином уже зарегистрирован",
+            )
+
+        user_id = str(uuid.uuid4())
+        index[normalized] = {
+            "user_id": user_id,
+            "username": username,
+            "password_hash": _hash_password(req.password),
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        _save_users_index(index)
+
+    token, expires_at = _create_jwt_token(user_id, username)
+    return AuthResponse(
+        access_token=token,
+        user_id=user_id,
+        username=username,
+        expires_at=expires_at,
+    )
+
+
+@app.post("/auth/login", response_model=AuthResponse)
+def login(req: AuthRequest) -> AuthResponse:
+    normalized = req.username.strip().lower()
+    with _INDEX_LOCK:
+        index = _load_users_index()
+        record = index.get(normalized)
+
+    if not record or not _verify_password(
+        req.password, str(record.get("password_hash", ""))
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Неверный логин или пароль",
+        )
+
+    user_id = str(record["user_id"])
+    username = str(record["username"])
+    token, expires_at = _create_jwt_token(user_id, username)
+    return AuthResponse(
+        access_token=token,
+        user_id=user_id,
+        username=username,
+        expires_at=expires_at,
+    )
+
+
+@app.get("/api/v1/vault", response_model=VaultResponse)
+def get_vault(
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> VaultResponse:
+    """Возвращает изолированный JSON-файл базы данных текущего пользователя."""
+    vault_path = _safe_user_vault_path(current_user.user_id)
+    with _get_user_lock(current_user.user_id):
+        if not vault_path.exists():
+            return VaultResponse(
+                exists=False,
+                user_id=current_user.user_id,
+                updatedAt=None,
+                version=1,
+                data=None,
+            )
+        try:
+            stored = json.loads(vault_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Ошибка чтения файла хранилища пользователя",
+            ) from exc
+
+    return VaultResponse(
+        exists=True,
+        user_id=current_user.user_id,
+        updatedAt=stored.get("updatedAt"),
+        version=int(stored.get("version", 1)),
+        data=stored.get("data"),
+    )
+
+
+@app.post("/api/v1/vault", response_model=VaultResponse)
+def save_vault(
+    req: VaultPushRequest,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> VaultResponse:
+    """Атомарно сохраняет снимок данных в изолированный файл `data/users/{user_id}.json`."""
+    serialized_size = len(json.dumps(req.data, ensure_ascii=False).encode("utf-8"))
+    if serialized_size > MAX_VAULT_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="Размер снимка превышает допустимый лимит сервера",
+        )
+
+    updated_at = req.updatedAt or datetime.now(timezone.utc).isoformat()
+    envelope = {
+        "user_id": current_user.user_id,
+        "updatedAt": updated_at,
+        "version": req.version,
+        "data": req.data,
+    }
+
+    vault_path = _safe_user_vault_path(current_user.user_id)
+    with _get_user_lock(current_user.user_id):
+        _atomic_write_json(vault_path, envelope)
+
+    return VaultResponse(
+        exists=True,
+        user_id=current_user.user_id,
+        updatedAt=updated_at,
+        version=req.version,
+        data=req.data,
+    )

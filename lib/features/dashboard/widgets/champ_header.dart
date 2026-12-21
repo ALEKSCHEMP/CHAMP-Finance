@@ -4,13 +4,14 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../../core/theme/champ_theme.dart';
 import '../../../core/theme/champ_widgets.dart';
 import '../../../models/models.dart';
+import '../../../services/biometric_auth_service.dart';
 import '../../../services/champ_state_provider.dart';
 
 /// Монохромная верхняя панель навигации с логотипом CHAMP, виджетом курсов валют,
-/// индикатором источника/времени обновления, кнопкой ручной синхронизации и переключателем темы.
+/// индикатором источника/времени обновления, кнопкой сервера DigitalOcean / Face ID и переключателем темы.
 ///
 /// На узких экранах iPhone (< 760px) использует двухстрочную компоновку:
-/// 1-я строка: логотип + все 5 иконок действий (включая `{}`), без обрезания справа.
+/// 1-я строка: логотип + все 6 компактных иконок действий (включая сервер и `{}`), без обрезания справа.
 /// 2-я строка: полноширинный бейдж курсов USD / EUR / USDT.
 class ChampHeader extends ConsumerWidget {
   const ChampHeader({
@@ -18,6 +19,7 @@ class ChampHeader extends ConsumerWidget {
     required this.onOpenRates,
     required this.onRefreshRates,
     required this.onOpenAiSettings,
+    required this.onOpenSyncSecurity,
     required this.onOpenBackup,
     required this.onOpenReset,
   });
@@ -25,6 +27,7 @@ class ChampHeader extends ConsumerWidget {
   final VoidCallback onOpenRates;
   final VoidCallback onRefreshRates;
   final VoidCallback onOpenAiSettings;
+  final VoidCallback onOpenSyncSecurity;
   final VoidCallback onOpenBackup;
   final VoidCallback onOpenReset;
 
@@ -33,6 +36,9 @@ class ChampHeader extends ConsumerWidget {
     final c = context.champColors;
     final state = ref.watch(champStateProvider);
     final syncState = ref.watch(ratesSyncStateProvider);
+    final vaultSync = ref.watch(vaultSyncStateProvider);
+    final lockEnabled =
+        ref.watch(securityLockProvider.select((s) => s.isEnabled));
     final hasGeminiKey = ref.watch(geminiApiKeyProvider).isNotEmpty;
     final notifier = ref.read(champStateProvider.notifier);
 
@@ -46,7 +52,7 @@ class ChampHeader extends ConsumerWidget {
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 1280),
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
             child: LayoutBuilder(
               builder: (context, constraints) {
                 final isCompact = constraints.maxWidth < 760;
@@ -57,6 +63,9 @@ class ChampHeader extends ConsumerWidget {
                   isDark: state.isDark,
                   isRefreshing: syncState.isRefreshing,
                   hasGeminiKey: hasGeminiKey,
+                  isVaultConnected: vaultSync.isConnected,
+                  isVaultSyncing: vaultSync.isSyncing,
+                  isLockEnabled: lockEnabled,
                   onToggleTheme: notifier.toggleTheme,
                 );
 
@@ -68,7 +77,7 @@ class ChampHeader extends ConsumerWidget {
 
                 if (isCompact) {
                   // Компактная двухстрочная мобильная шапка для iPhone:
-                  // все 5 иконок (включая `{}`) полностью помещаются в 1-й строке без обрезания.
+                  // все 6 иконок (включая DigitalOcean и `{}`) полностью помещаются в 1-й строке без обрезания.
                   return Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: <Widget>[
@@ -115,7 +124,7 @@ class ChampHeader extends ConsumerWidget {
     required ChampColors c,
     required bool isCompact,
   }) {
-    final logoSize = isCompact ? 32.0 : 36.0;
+    final logoSize = isCompact ? 30.0 : 36.0;
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
@@ -237,14 +246,60 @@ class ChampHeader extends ConsumerWidget {
     required bool isDark,
     required bool isRefreshing,
     required bool hasGeminiKey,
+    required bool isVaultConnected,
+    required bool isVaultSyncing,
+    required bool isLockEnabled,
     required VoidCallback onToggleTheme,
   }) {
-    final gap = isCompact ? 5.0 : 8.0;
-    final btnHeight = isCompact ? 34.0 : 38.0;
-    final btnPad = EdgeInsets.all(isCompact ? 7 : 9);
-    final iconSize = isCompact ? 15.5 : 17.0;
+    final gap = isCompact ? 4.0 : 8.0;
+    final btnHeight = isCompact ? 32.0 : 38.0;
+    final btnPad = EdgeInsets.all(isCompact ? 6.0 : 9.0);
+    final iconSize = isCompact ? 14.5 : 17.0;
 
     return <Widget>[
+      Tooltip(
+        message: isVaultConnected
+            ? 'DigitalOcean подключён • Face ID / PIN'
+            : 'Сервер DigitalOcean и защита Face ID / PIN',
+        child: ChampOutlineButton(
+          onPressed: onOpenSyncSecurity,
+          minHeight: btnHeight,
+          padding: btnPad,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              if (isVaultSyncing)
+                SizedBox(
+                  width: iconSize - 2,
+                  height: iconSize - 2,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 1.8,
+                    color: c.textPrimary,
+                  ),
+                )
+              else
+                Icon(
+                  isVaultConnected
+                      ? Icons.cloud_done_outlined
+                      : Icons.cloud_outlined,
+                  size: iconSize,
+                ),
+              if (isVaultConnected || isLockEnabled) ...[
+                const SizedBox(width: 2.5),
+                Container(
+                  width: 4,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: c.textPrimary,
+                    shape: BoxShape.circle,
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+      SizedBox(width: gap),
       Tooltip(
         message: isRefreshing
             ? 'Обновление курсов...'
@@ -279,10 +334,10 @@ class ChampHeader extends ConsumerWidget {
             children: <Widget>[
               Icon(Icons.auto_awesome_outlined, size: iconSize - 0.5),
               if (hasGeminiKey) ...[
-                const SizedBox(width: 3),
+                const SizedBox(width: 2.5),
                 Container(
-                  width: 4.5,
-                  height: 4.5,
+                  width: 4,
+                  height: 4,
                   decoration: BoxDecoration(
                     color: c.textPrimary,
                     shape: BoxShape.circle,

@@ -7,6 +7,7 @@ import '../../../core/theme/champ_widgets.dart';
 import '../../../core/utils/money_formatter.dart';
 import '../../../models/models.dart';
 import '../../../services/champ_state_provider.dart';
+import '../../security/sync_security_modal.dart';
 import '../../smart_input/receipt_scanner_dialog.dart';
 
 Future<T?> _showChampModal<T>(BuildContext context, Widget child) {
@@ -1372,7 +1373,34 @@ class _JsonBackupFormState extends ConsumerState<_JsonBackupForm> {
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
         const _ModalHeader(title: 'Данные и JSON Экспорт / Импорт'),
-        const SizedBox(height: 8),
+        const SizedBox(height: 10),
+        ChampOutlineButton(
+          onPressed: () {
+            Navigator.of(context).pop();
+            showSyncAndSecurityModal(context, onNotify: widget.onNotify);
+          },
+          minHeight: 42,
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: <Widget>[
+              Icon(Icons.cloud_outlined, size: 16, color: c.textPrimary),
+              const SizedBox(width: 8),
+              Flexible(
+                child: Text(
+                  'Сервер DigitalOcean и Face ID',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ChampTypography.mono(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w700,
+                    color: c.textPrimary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
         Text(
           'Скопируйте JSON для резервного копирования или вставьте сохраненный снимок для восстановления.',
           style: TextStyle(fontSize: 12, color: c.textSecondary),

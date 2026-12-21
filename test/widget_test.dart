@@ -1,5 +1,6 @@
 import 'package:champ_finance/app.dart';
 import 'package:champ_finance/core/theme/champ_theme.dart';
+import 'package:champ_finance/services/biometric_auth_service.dart';
 import 'package:champ_finance/services/champ_state_provider.dart';
 import 'package:champ_finance/services/storage_service.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -179,5 +180,55 @@ void main() {
       lightSwitch.thumbColor!.resolve(<WidgetState>{}),
       const Color(0xFF666666),
     );
+  });
+
+  testWidgets(
+      'BiometricLockScreen отображается при включенной защите и разблокируется по 4-значному PIN',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues(<String, Object>{
+      StorageService.securityLockEnabledKey: true,
+      StorageService.securityPinHashKey: BiometricAuthService.hashPin('2580'),
+    });
+    final prefs = await SharedPreferences.getInstance();
+
+    tester.view.physicalSize = const Size(375, 812);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          storageServiceProvider.overrideWithValue(StorageService(prefs)),
+        ],
+        child: const ChampFinanceApp(
+          autoSyncRatesOnStart: false,
+          autoSyncRemoteVaultOnStart: false,
+          autoPromptBiometrics: false,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Экран блокировки виден поверх приложения.
+    expect(find.text('Защищено Face ID / Touch ID'), findsOneWidget);
+    expect(find.text('Разблокировать'), findsOneWidget);
+    expect(find.text('Войти по PIN-коду'), findsOneWidget);
+
+    // Переключаемся на резервный 4-значный PIN и вводим 2580.
+    await tester.tap(find.text('Войти по PIN-коду'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('2'));
+    await tester.tap(find.text('5'));
+    await tester.tap(find.text('8'));
+    await tester.tap(find.text('0'));
+    await tester.pumpAndSettle();
+
+    // После верного PIN экран блокировки исчезает, открывается дашборд.
+    expect(find.text('Защищено Face ID / Touch ID'), findsNothing);
+    expect(find.text('− Расход'), findsOneWidget);
+    expect(find.byIcon(Icons.cloud_outlined), findsOneWidget);
   });
 }

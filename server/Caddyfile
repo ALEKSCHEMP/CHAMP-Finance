@@ -1,0 +1,4 @@
+{$CHAMP_DOMAIN} {
+    encode gzip zstd
+    reverse_proxy champ-api:8000
+}
