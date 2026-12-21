@@ -1,23 +1,28 @@
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/theme/champ_theme.dart';
-import '../../core/theme/champ_widgets.dart';
 import '../../services/biometric_auth_service.dart';
 
-/// Экран блокировки CHAMP Finance в строгом OLED-монохроме.
+/// Минималистичный OLED-экран блокировки CHAMP Finance в стиле Monobank.
 ///
-/// Отображается при запуске приложения и возврате из фона, если включена защита.
-/// Поддерживает Face ID / Touch ID (`local_auth`), WebAuthn Passkey (Safari PWA)
-/// и резервный 4-значный PIN-код с минималистичной цифровой клавиатурой.
+/// - На старте: строгий OLED-чёрный фон (`#000000`), по центру — только чистая
+///   белая заглавная буква `C` без рамок и кнопок, сразу запускается Face ID / Touch ID / Passkey.
+/// - При успешной разблокировке (биометрия или PIN):
+///   - Фаза 1 (0–480 мс): `C` плавно сдвигается влево, а справа с горизонтальным раскрытием
+///     выезжает `HAMP FINANCE`, собирая логотип `CHAMP FINANCE` строго в одну строку.
+///   - Фаза 2 (480–800 мс): короткая фиксация полного логотипа и плавное растворение
+///     (`Opacity 1.0 -> 0.0`) с лёгким приближением (`Scale 1.0 -> 1.04`).
+/// - При отмене или недоступности биометрии внизу плавно появляются только две компактные кнопки:
+///   «Повторить Face ID» и «Войти по PIN-коду».
 class BiometricLockScreen extends ConsumerStatefulWidget {
   const BiometricLockScreen({
     super.key,
     this.autoPromptBiometrics = true,
   });
 
-  /// Автоматически запрашивать Face ID / Touch ID при появлении экрана блокировки.
+  /// Автоматически запускать проверку Face ID / Touch ID / Passkey при открытии экрана.
   final bool autoPromptBiometrics;
 
   @override
@@ -25,35 +30,127 @@ class BiometricLockScreen extends ConsumerStatefulWidget {
       _BiometricLockScreenState();
 }
 
-class _BiometricLockScreenState extends ConsumerState<BiometricLockScreen> {
+class _BiometricLockScreenState extends ConsumerState<BiometricLockScreen>
+    with SingleTickerProviderStateMixin {
+  static const Color _oledBlack = Color(0xFF000000);
+  static const Color _pureWhite = Color(0xFFFFFFFF);
+  static const Color _mutedGray = Color(0xFF9A9A9A);
+  static const Color _surfaceDark = Color(0xFF0D0D0D);
+  static const Color _borderDark = Color(0xFF262626);
+
+  late final AnimationController _unlockController;
+  late final Animation<double> _revealFactor;
+  late final Animation<double> _revealOpacity;
+  late final Animation<double> _dismissOpacity;
+  late final Animation<double> _dismissScale;
+
+  bool _isUnlocking = false;
+  bool _showFallbackControls = false;
   bool _showPinPad = false;
   String _pinInput = '';
 
   @override
   void initState() {
     super.initState();
-    final lockState = ref.read(securityLockProvider);
-    // На Web PWA без привязанного Passkey сразу открываем компактный ввод 4-значного PIN.
-    if (kIsWeb && !lockState.hasPasskey && lockState.hasPin) {
-      _showPinPad = true;
-    } else if (widget.autoPromptBiometrics && !kIsWeb) {
+
+    // Общая длительность кинетической анимации: 800 мс
+    _unlockController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 800),
+    );
+
+    // Фаза 1 (0–480 мс = 0.0..0.60): горизонтальное раскрытие `HAMP FINANCE`
+    _revealFactor = CurvedAnimation(
+      parent: _unlockController,
+      curve: const Interval(0.0, 0.60, curve: Curves.easeOutCubic),
+    );
+
+    _revealOpacity = CurvedAnimation(
+      parent: _unlockController,
+      curve: const Interval(0.06, 0.56, curve: Curves.easeOutCubic),
+    );
+
+    // Фаза 2 (480–800 мс): короткая фиксация (480–536 мс), затем растворение + масштаб 1.0 -> 1.04
+    _dismissOpacity = Tween<double>(begin: 1.0, end: 0.0).animate(
+      CurvedAnimation(
+        parent: _unlockController,
+        curve: const Interval(0.67, 1.0, curve: Curves.easeOutCubic),
+      ),
+    );
+
+    _dismissScale = Tween<double>(begin: 1.0, end: 1.04).animate(
+      CurvedAnimation(
+        parent: _unlockController,
+        curve: const Interval(0.67, 1.0, curve: Curves.easeOutCubic),
+      ),
+    );
+
+    _unlockController.addStatusListener((status) {
+      if (status == AnimationStatus.completed && mounted) {
+        ref.read(securityLockProvider.notifier).completeUnlock();
+      }
+    });
+
+    if (widget.autoPromptBiometrics) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
-        ref.read(securityLockProvider.notifier).unlockWithBiometrics();
+        _triggerBiometrics();
       });
     }
   }
 
+  @override
+  void dispose() {
+    _unlockController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _triggerBiometrics() async {
+    if (_isUnlocking) return;
+    setState(() {
+      _showFallbackControls = false;
+      _showPinPad = false;
+      _pinInput = '';
+    });
+
+    final ok =
+        await ref.read(securityLockProvider.notifier).verifyBiometricsOnly();
+    if (!mounted) return;
+
+    if (ok) {
+      _startKineticUnlock();
+    } else {
+      setState(() {
+        _showFallbackControls = true;
+      });
+    }
+  }
+
+  void _startKineticUnlock() {
+    if (_isUnlocking) return;
+    HapticFeedback.mediumImpact();
+    setState(() {
+      _isUnlocking = true;
+      _showFallbackControls = false;
+      _showPinPad = false;
+      _pinInput = '';
+    });
+    _unlockController.forward(from: 0.0);
+  }
+
   void _appendDigit(String digit) {
-    if (_pinInput.length >= 4) return;
+    if (_isUnlocking || _pinInput.length >= 4) return;
     final next = '$_pinInput$digit';
     setState(() => _pinInput = next);
 
     if (next.length == 4) {
-      final ok = ref.read(securityLockProvider.notifier).unlockWithPin(next);
-      if (!ok && mounted) {
+      final ok = ref.read(securityLockProvider.notifier).verifyPinOnly(next);
+      if (ok) {
+        _startKineticUnlock();
+      } else {
+        HapticFeedback.lightImpact();
         Future<void>.delayed(const Duration(milliseconds: 220), () {
-          if (mounted) {
+          if (mounted && !_isUnlocking) {
             setState(() => _pinInput = '');
           }
         });
@@ -62,220 +159,97 @@ class _BiometricLockScreenState extends ConsumerState<BiometricLockScreen> {
   }
 
   void _backspace() {
-    if (_pinInput.isEmpty) return;
+    if (_isUnlocking || _pinInput.isEmpty) return;
     setState(() => _pinInput = _pinInput.substring(0, _pinInput.length - 1));
+  }
+
+  TextStyle _brandWordmarkStyle() {
+    return const TextStyle(
+      fontSize: 26,
+      fontWeight: FontWeight.w800,
+      letterSpacing: 1.5,
+      height: 1.0,
+      color: _pureWhite,
+    );
   }
 
   @override
   Widget build(BuildContext context) {
-    final c = context.champColors;
     final lockState = ref.watch(securityLockProvider);
-    final notifier = ref.read(securityLockProvider.notifier);
+    final showButtons =
+        _showFallbackControls && !_isUnlocking && !lockState.isAuthenticating;
 
-    return Scaffold(
-      backgroundColor: c.bgPrimary,
-      body: SafeArea(
-        child: Center(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 340),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: <Widget>[
-                  // Монохромный логотип `C CHAMP`
-                  Center(
-                    child: Column(
-                      children: <Widget>[
-                        Container(
-                          width: 56,
-                          height: 56,
-                          decoration: BoxDecoration(
-                            color: c.accentBg,
-                            borderRadius: BorderRadius.circular(12),
-                            border: Border.all(color: c.borderStrong),
-                          ),
-                          alignment: Alignment.center,
-                          child: Text(
+    return FadeTransition(
+      opacity: _dismissOpacity,
+      child: ScaleTransition(
+        scale: _dismissScale,
+        child: Scaffold(
+          backgroundColor: _oledBlack,
+          body: SafeArea(
+            child: Stack(
+              fit: StackFit.expand,
+              children: <Widget>[
+                // Центр экрана: чистая белая `C`, раскрывающаяся в `CHAMP FINANCE` в одну строку
+                AnimatedAlign(
+                  duration: const Duration(milliseconds: 240),
+                  curve: Curves.easeOutCubic,
+                  alignment: _showPinPad
+                      ? const Alignment(0.0, -0.72)
+                      : Alignment.center,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 24),
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.center,
+                        children: <Widget>[
+                          Text(
                             'C',
-                            style: ChampTypography.mono(
-                              fontSize: 28,
-                              fontWeight: FontWeight.w800,
-                              color: c.accentText,
-                            ),
+                            maxLines: 1,
+                            softWrap: false,
+                            style: _brandWordmarkStyle(),
                           ),
-                        ),
-                        const SizedBox(height: 14),
-                        Text(
-                          'CHAMP',
-                          style: TextStyle(
-                            fontSize: 22,
-                            fontWeight: FontWeight.w800,
-                            letterSpacing: 1.4,
-                            color: c.textPrimary,
-                          ),
-                        ),
-                        const SizedBox(height: 8),
-                        Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: <Widget>[
-                            Icon(
-                              Icons.lock_outline_rounded,
-                              size: 14,
-                              color: c.textSecondary,
-                            ),
-                            const SizedBox(width: 6),
-                            Text(
-                              'Защищено Face ID / Touch ID',
-                              style: ChampTypography.mono(
-                                fontSize: 11,
-                                color: c.textSecondary,
+                          ClipRect(
+                            child: SizeTransition(
+                              axis: Axis.horizontal,
+                              axisAlignment: -1.0,
+                              sizeFactor: _revealFactor,
+                              child: FadeTransition(
+                                opacity: _revealOpacity,
+                                child: Text(
+                                  'HAMP FINANCE',
+                                  maxLines: 1,
+                                  softWrap: false,
+                                  style: _brandWordmarkStyle(),
+                                ),
                               ),
                             ),
-                          ],
-                        ),
-                      ],
+                          ),
+                        ],
+                      ),
                     ),
                   ),
-                  const SizedBox(height: 28),
+                ),
 
-                  if (!_showPinPad) ...[
-                    // Главная монохромная кнопка разблокировки
-                    ChampPrimaryButton(
-                      onPressed: lockState.isAuthenticating
-                          ? null
-                          : () => notifier.unlockWithBiometrics(),
-                      minHeight: 48,
-                      child: lockState.isAuthenticating
-                          ? SizedBox(
-                              width: 18,
-                              height: 18,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 2,
-                                color: c.accentText,
-                              ),
-                            )
-                          : Row(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: <Widget>[
-                                Icon(
-                                  Icons.fingerprint_rounded,
-                                  size: 18,
-                                  color: c.accentText,
-                                ),
-                                const SizedBox(width: 8),
-                                Text(
-                                  'Разблокировать',
-                                  style: ChampTypography.mono(
-                                    fontSize: 13,
-                                    fontWeight: FontWeight.w700,
-                                    color: c.accentText,
-                                  ),
-                                ),
-                              ],
-                            ),
+                // Нижняя зона: появляется только при отмене или ошибке биометрии
+                if (!_isUnlocking)
+                  Align(
+                    alignment: Alignment.bottomCenter,
+                    child: AnimatedSwitcher(
+                      duration: const Duration(milliseconds: 240),
+                      switchInCurve: Curves.easeOutCubic,
+                      switchOutCurve: Curves.easeOutCubic,
+                      child: _showPinPad
+                          ? _buildPinPanel(lockState)
+                          : (showButtons
+                              ? _buildFallbackButtons(lockState)
+                              : const SizedBox.shrink(
+                                  key: ValueKey<String>('empty_controls'),
+                                )),
                     ),
-                    if (lockState.hasPin) ...[
-                      const SizedBox(height: 10),
-                      ChampOutlineButton(
-                        onPressed: () {
-                          setState(() {
-                            _showPinPad = true;
-                            _pinInput = '';
-                          });
-                        },
-                        minHeight: 44,
-                        child: Text(
-                          'Войти по PIN-коду',
-                          style: ChampTypography.mono(
-                            fontSize: 12,
-                            color: c.textPrimary,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ] else ...[
-                    // Резервный 4-значный PIN-код
-                    Text(
-                      'ВВЕДИТЕ 4-ЗНАЧНЫЙ PIN-КОД',
-                      textAlign: TextAlign.center,
-                      style: ChampTypography.mono(
-                        fontSize: 10.5,
-                        color: c.textSecondary,
-                      ),
-                    ),
-                    const SizedBox(height: 16),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: <Widget>[
-                        for (var i = 0; i < 4; i++)
-                          Container(
-                            margin: const EdgeInsets.symmetric(horizontal: 10),
-                            width: 14,
-                            height: 14,
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              color: i < _pinInput.length
-                                  ? c.textPrimary
-                                  : Colors.transparent,
-                              border: Border.all(
-                                color: i < _pinInput.length
-                                    ? c.textPrimary
-                                    : c.borderStrong.withOpacity(0.5),
-                                width: 1.5,
-                              ),
-                            ),
-                          ),
-                      ],
-                    ),
-                    const SizedBox(height: 22),
-                    _buildKeypad(c),
-                    const SizedBox(height: 12),
-                    if (!kIsWeb || lockState.hasPasskey)
-                      ChampOutlineButton(
-                        onPressed: () {
-                          setState(() {
-                            _showPinPad = false;
-                            _pinInput = '';
-                          });
-                        },
-                        minHeight: 42,
-                        child: Text(
-                          'Использовать Face ID / Touch ID',
-                          style: ChampTypography.mono(
-                            fontSize: 11.5,
-                            color: c.textPrimary,
-                          ),
-                        ),
-                      ),
-                  ],
-
-                  if (lockState.errorMessage != null &&
-                      lockState.errorMessage!.isNotEmpty) ...[
-                    const SizedBox(height: 16),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 10,
-                      ),
-                      decoration: BoxDecoration(
-                        color: c.bgSecondary,
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(color: c.border),
-                      ),
-                      child: Text(
-                        lockState.errorMessage!,
-                        textAlign: TextAlign.center,
-                        style: ChampTypography.mono(
-                          fontSize: 11,
-                          color: c.textSecondary,
-                        ),
-                      ),
-                    ),
-                  ],
-                ],
-              ),
+                  ),
+              ],
             ),
           ),
         ),
@@ -283,7 +257,126 @@ class _BiometricLockScreenState extends ConsumerState<BiometricLockScreen> {
     );
   }
 
-  Widget _buildKeypad(ChampColors c) {
+  Widget _buildFallbackButtons(SecurityLockState lockState) {
+    return Padding(
+      key: const ValueKey<String>('fallback_controls'),
+      padding: const EdgeInsets.fromLTRB(24, 0, 24, 28),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 340),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            if (lockState.errorMessage != null &&
+                lockState.errorMessage!.isNotEmpty) ...[
+              Text(
+                lockState.errorMessage!,
+                textAlign: TextAlign.center,
+                style: ChampTypography.mono(
+                  fontSize: 11,
+                  color: _mutedGray,
+                ),
+              ),
+              const SizedBox(height: 14),
+            ],
+            Row(
+              children: <Widget>[
+                Expanded(
+                  child: _CompactLockButton(
+                    label: 'Повторить Face ID',
+                    inverted: true,
+                    onPressed: _triggerBiometrics,
+                  ),
+                ),
+                if (lockState.hasPin) ...[
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: _CompactLockButton(
+                      label: 'Войти по PIN-коду',
+                      inverted: false,
+                      onPressed: () {
+                        setState(() {
+                          _showPinPad = true;
+                          _pinInput = '';
+                        });
+                      },
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPinPanel(SecurityLockState lockState) {
+    return Padding(
+      key: const ValueKey<String>('pin_panel'),
+      padding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 320),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            Text(
+              'ВВЕДИТЕ 4-ЗНАЧНЫЙ PIN-КОД',
+              textAlign: TextAlign.center,
+              style: ChampTypography.mono(
+                fontSize: 10.5,
+                color: _mutedGray,
+              ),
+            ),
+            const SizedBox(height: 14),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: <Widget>[
+                for (var i = 0; i < 4; i++)
+                  Container(
+                    margin: const EdgeInsets.symmetric(horizontal: 10),
+                    width: 12,
+                    height: 12,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: i < _pinInput.length
+                          ? _pureWhite
+                          : Colors.transparent,
+                      border: Border.all(
+                        color: i < _pinInput.length
+                            ? _pureWhite
+                            : _pureWhite.withOpacity(0.4),
+                        width: 1.5,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+            if (lockState.errorMessage != null &&
+                lockState.errorMessage!.isNotEmpty) ...[
+              const SizedBox(height: 10),
+              Text(
+                lockState.errorMessage!,
+                textAlign: TextAlign.center,
+                style: ChampTypography.mono(fontSize: 10.5, color: _mutedGray),
+              ),
+            ],
+            const SizedBox(height: 18),
+            _buildKeypad(),
+            const SizedBox(height: 14),
+            _CompactLockButton(
+              label: 'Повторить Face ID',
+              inverted: false,
+              onPressed: _triggerBiometrics,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildKeypad() {
     const rows = <List<String>>[
       <String>['1', '2', '3'],
       <String>['4', '5', '6'],
@@ -292,6 +385,7 @@ class _BiometricLockScreenState extends ConsumerState<BiometricLockScreen> {
     ];
 
     return Column(
+      mainAxisSize: MainAxisSize.min,
       children: <Widget>[
         for (var r = 0; r < rows.length; r++) ...[
           if (r > 0) const SizedBox(height: 10),
@@ -300,7 +394,7 @@ class _BiometricLockScreenState extends ConsumerState<BiometricLockScreen> {
             children: <Widget>[
               for (var col = 0; col < 3; col++) ...[
                 if (col > 0) const SizedBox(width: 14),
-                _buildKeyButton(c, rows[r][col]),
+                _buildKeyButton(rows[r][col]),
               ],
             ],
           ),
@@ -309,38 +403,88 @@ class _BiometricLockScreenState extends ConsumerState<BiometricLockScreen> {
     );
   }
 
-  Widget _buildKeyButton(ChampColors c, String label) {
+  Widget _buildKeyButton(String label) {
     if (label.isEmpty) {
-      return const SizedBox(width: 68, height: 52);
+      return const SizedBox(width: 66, height: 50);
     }
     final isBackspace = label == '⌫';
     return SizedBox(
-      width: 68,
-      height: 52,
+      width: 66,
+      height: 50,
       child: Material(
-        color: c.bgSecondary,
+        color: _surfaceDark,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(8),
-          side: BorderSide(color: c.border),
+          side: const BorderSide(color: _borderDark),
         ),
         child: InkWell(
           onTap: isBackspace ? _backspace : () => _appendDigit(label),
           borderRadius: BorderRadius.circular(8),
           child: Center(
             child: isBackspace
-                ? Icon(
+                ? const Icon(
                     Icons.backspace_outlined,
                     size: 18,
-                    color: c.textSecondary,
+                    color: _mutedGray,
                   )
                 : Text(
                     label,
                     style: ChampTypography.mono(
                       fontSize: 18,
                       fontWeight: FontWeight.w700,
-                      color: c.textPrimary,
+                      color: _pureWhite,
                     ),
                   ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _CompactLockButton extends StatelessWidget {
+  const _CompactLockButton({
+    required this.label,
+    required this.inverted,
+    required this.onPressed,
+  });
+
+  final String label;
+  final bool inverted;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    return SizedBox(
+      height: 44,
+      child: Material(
+        color: inverted ? const Color(0xFFFFFFFF) : const Color(0xFF0A0A0A),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(8),
+          side: BorderSide(
+            color:
+                inverted ? const Color(0xFFFFFFFF) : const Color(0xFF2B2B2B),
+          ),
+        ),
+        child: InkWell(
+          onTap: onPressed,
+          borderRadius: BorderRadius.circular(8),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+            child: Center(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: ChampTypography.mono(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  color: inverted
+                      ? const Color(0xFF000000)
+                      : const Color(0xFFFFFFFF),
+                ),
+              ),
+            ),
           ),
         ),
       ),

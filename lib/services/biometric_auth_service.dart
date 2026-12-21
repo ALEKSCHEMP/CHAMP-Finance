@@ -275,8 +275,9 @@ class SecurityLockNotifier extends Notifier<SecurityLockState> {
     state = state.copyWith(isLocked: true, clearError: true);
   }
 
-  /// Пытается разблокировать приложение через Face ID / Touch ID / WebAuthn Passkey.
-  Future<bool> unlockWithBiometrics() async {
+  /// Выполняет проверку Face ID / Touch ID / WebAuthn Passkey без мгновенного
+  /// снятия `isLocked`, чтобы экран блокировки успел проиграть анимацию `C -> CHAMP FINANCE`.
+  Future<bool> verifyBiometricsOnly() async {
     if (state.isAuthenticating) return false;
     state = state.copyWith(isAuthenticating: true, clearError: true);
 
@@ -288,7 +289,6 @@ class SecurityLockNotifier extends Notifier<SecurityLockState> {
 
     if (res.ok) {
       state = state.copyWith(
-        isLocked: false,
         isAuthenticating: false,
         clearError: true,
       );
@@ -302,8 +302,9 @@ class SecurityLockNotifier extends Notifier<SecurityLockState> {
     return false;
   }
 
-  /// Проверяет введённый 4-значный PIN-код и разблокирует приложение при совпадении.
-  bool unlockWithPin(String pin) {
+  /// Проверяет введённый 4-значный PIN-код без мгновенного снятия `isLocked`
+  /// (для запуска кинетической анимации разблокировки перед показом дашборда).
+  bool verifyPinOnly(String pin) {
     final storage = ref.read(storageServiceProvider);
     final expectedHash = storage.loadSecurityPinHash();
     if (expectedHash.isEmpty) {
@@ -314,11 +315,38 @@ class SecurityLockNotifier extends Notifier<SecurityLockState> {
     }
     final actualHash = BiometricAuthService.hashPin(pin);
     if (actualHash == expectedHash) {
-      state = state.copyWith(isLocked: false, clearError: true);
+      state = state.copyWith(clearError: true);
       return true;
     }
     state = state.copyWith(errorMessage: 'Неверный PIN-код. Попробуйте снова.');
     return false;
+  }
+
+  /// Завершает разблокировку после окончания анимации растворения экрана блокировки.
+  void completeUnlock() {
+    state = state.copyWith(
+      isLocked: false,
+      isAuthenticating: false,
+      clearError: true,
+    );
+  }
+
+  /// Пытается разблокировать приложение через Face ID / Touch ID / WebAuthn Passkey.
+  Future<bool> unlockWithBiometrics() async {
+    final ok = await verifyBiometricsOnly();
+    if (ok) {
+      completeUnlock();
+    }
+    return ok;
+  }
+
+  /// Проверяет введённый 4-значный PIN-код и разблокирует приложение при совпадении.
+  bool unlockWithPin(String pin) {
+    final ok = verifyPinOnly(pin);
+    if (ok) {
+      completeUnlock();
+    }
+    return ok;
   }
 }
 

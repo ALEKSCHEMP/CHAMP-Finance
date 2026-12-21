@@ -1,5 +1,8 @@
+import 'dart:async';
+
 import 'package:champ_finance/app.dart';
 import 'package:champ_finance/core/theme/champ_theme.dart';
+import 'package:champ_finance/features/security/biometric_lock_screen.dart';
 import 'package:champ_finance/services/biometric_auth_service.dart';
 import 'package:champ_finance/services/champ_state_provider.dart';
 import 'package:champ_finance/services/storage_service.dart';
@@ -183,13 +186,17 @@ void main() {
   });
 
   testWidgets(
-      'BiometricLockScreen отображается при включенной защите и разблокируется по 4-значному PIN',
+      'BiometricLockScreen: на старте только C без кнопок, автозапуск Face ID и кинетическая анимация C -> CHAMP FINANCE',
       (WidgetTester tester) async {
     SharedPreferences.setMockInitialValues(<String, Object>{
       StorageService.securityLockEnabledKey: true,
       StorageService.securityPinHashKey: BiometricAuthService.hashPin('2580'),
     });
     final prefs = await SharedPreferences.getInstance();
+    final authCompleter = Completer<({bool ok, String? errorMessage})>();
+    final fakeAuth = _FakeBiometricAuthService(
+      onAuthenticate: () => authCompleter.future,
+    );
 
     tester.view.physicalSize = const Size(375, 812);
     tester.view.devicePixelRatio = 1.0;
@@ -202,33 +209,117 @@ void main() {
       ProviderScope(
         overrides: [
           storageServiceProvider.overrideWithValue(StorageService(prefs)),
+          biometricAuthServiceProvider.overrideWithValue(fakeAuth),
         ],
         child: const ChampFinanceApp(
           autoSyncRatesOnStart: false,
           autoSyncRemoteVaultOnStart: false,
-          autoPromptBiometrics: false,
+          autoPromptBiometrics: true,
+        ),
+      ),
+    );
+    // Первый кадр + запуск postFrameCallback (автозапуск Face ID).
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    // Пока идёт проверка Face ID — на экране только C, никаких кнопок нет.
+    expect(find.byType(BiometricLockScreen), findsOneWidget);
+    expect(find.text('C'), findsAtLeastNWidgets(1));
+    expect(find.text('Повторить Face ID'), findsNothing);
+    expect(find.text('Войти по PIN-коду'), findsNothing);
+    expect(fakeAuth.calls, 1);
+
+    // Face ID пройден -> начинается кинетическая анимация раскрытия `C` + `HAMP FINANCE`.
+    authCompleter.complete((ok: true, errorMessage: null));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.byType(BiometricLockScreen), findsOneWidget);
+    expect(find.text('HAMP FINANCE'), findsOneWidget);
+    expect(find.text('Повторить Face ID'), findsNothing);
+
+    // После завершения анимации (800 мс) экран блокировки бесшовно исчезает -> открыт дашборд.
+    await tester.pumpAndSettle();
+    expect(find.byType(BiometricLockScreen), findsNothing);
+    expect(find.text('− Расход'), findsOneWidget);
+    expect(find.byIcon(Icons.cloud_outlined), findsOneWidget);
+  });
+
+  testWidgets(
+      'BiometricLockScreen: при отмене Face ID показывает 2 компактные кнопки и разблокирует через PIN с анимацией',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues(<String, Object>{
+      StorageService.securityLockEnabledKey: true,
+      StorageService.securityPinHashKey: BiometricAuthService.hashPin('2580'),
+    });
+    final prefs = await SharedPreferences.getInstance();
+    final fakeAuth = _FakeBiometricAuthService(
+      onAuthenticate: () async => (
+        ok: false,
+        errorMessage: 'Проверка отменена пользователем',
+      ),
+    );
+
+    tester.view.physicalSize = const Size(375, 812);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          storageServiceProvider.overrideWithValue(StorageService(prefs)),
+          biometricAuthServiceProvider.overrideWithValue(fakeAuth),
+        ],
+        child: const ChampFinanceApp(
+          autoSyncRatesOnStart: false,
+          autoSyncRemoteVaultOnStart: false,
+          autoPromptBiometrics: true,
         ),
       ),
     );
     await tester.pumpAndSettle();
 
-    // Экран блокировки виден поверх приложения.
-    expect(find.text('Защищено Face ID / Touch ID'), findsOneWidget);
-    expect(find.text('Разблокировать'), findsOneWidget);
+    // После отмены Face ID появляются только 2 минималистичные кнопки внизу.
+    expect(find.text('Повторить Face ID'), findsOneWidget);
     expect(find.text('Войти по PIN-коду'), findsOneWidget);
 
-    // Переключаемся на резервный 4-значный PIN и вводим 2580.
+    // Открываем монохромную PIN-клавиатуру и вводим 2580.
     await tester.tap(find.text('Войти по PIN-коду'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('2'));
     await tester.tap(find.text('5'));
     await tester.tap(find.text('8'));
     await tester.tap(find.text('0'));
-    await tester.pumpAndSettle();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
 
-    // После верного PIN экран блокировки исчезает, открывается дашборд.
-    expect(find.text('Защищено Face ID / Touch ID'), findsNothing);
+    // Во время кинетической анимации кнопки скрыты, раскрывается HAMP FINANCE.
+    expect(find.text('HAMP FINANCE'), findsOneWidget);
+    expect(find.text('Повторить Face ID'), findsNothing);
+
+    await tester.pumpAndSettle();
+    expect(find.byType(BiometricLockScreen), findsNothing);
     expect(find.text('− Расход'), findsOneWidget);
-    expect(find.byIcon(Icons.cloud_outlined), findsOneWidget);
   });
+}
+
+class _FakeBiometricAuthService extends BiometricAuthService {
+  _FakeBiometricAuthService({required this.onAuthenticate});
+
+  final Future<({bool ok, String? errorMessage})> Function() onAuthenticate;
+  int calls = 0;
+
+  @override
+  Future<bool> isBiometricAvailable() async => true;
+
+  @override
+  Future<({bool ok, String? errorMessage})> authenticate({
+    String? passkeyCredentialId,
+    String reason = 'Подтвердите вход в CHAMP Finance',
+  }) {
+    calls++;
+    return onAuthenticate();
+  }
 }
