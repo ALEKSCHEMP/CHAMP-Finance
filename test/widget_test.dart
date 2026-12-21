@@ -229,12 +229,35 @@ void main() {
     expect(find.text('Войти по PIN-коду'), findsNothing);
     expect(fakeAuth.calls, 1);
 
-    // Face ID пройден -> начинается кинетическая анимация раскрытия `C` + `HAMP FINANCE`.
+    // Face ID пройден -> начинается кинетическая анимация раскрытия `C` + `HAMP` (w800) + ` FINANCE` (w300).
     authCompleter.complete((ok: true, errorMessage: null));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 300));
     expect(find.byType(BiometricLockScreen), findsOneWidget);
-    expect(find.text('HAMP FINANCE'), findsOneWidget);
+    final revealFinder = find.text('HAMP FINANCE', findRichText: true);
+    expect(revealFinder, findsOneWidget);
+    final richText = tester.widget<RichText>(revealFinder);
+    final rootSpan = richText.text as TextSpan;
+    final innerSpans = rootSpan.children!;
+    final textSpans = <TextSpan>[];
+    void collect(List<InlineSpan> list) {
+      for (final item in list) {
+        if (item is TextSpan) {
+          if (item.text != null && item.text!.isNotEmpty) {
+            textSpans.add(item);
+          }
+          if (item.children != null) {
+            collect(item.children!);
+          }
+        }
+      }
+    }
+
+    collect(innerSpans);
+    expect(textSpans[0].text, 'HAMP');
+    expect(textSpans[0].style?.fontWeight, FontWeight.w800);
+    expect(textSpans[1].text, ' FINANCE');
+    expect(textSpans[1].style?.fontWeight, FontWeight.w300);
     expect(find.text('Повторить Face ID'), findsNothing);
 
     // После завершения анимации (800 мс) экран блокировки бесшовно исчезает -> открыт дашборд.
@@ -296,7 +319,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 300));
 
     // Во время кинетической анимации кнопки скрыты, раскрывается HAMP FINANCE.
-    expect(find.text('HAMP FINANCE'), findsOneWidget);
+    expect(find.text('HAMP FINANCE', findRichText: true), findsOneWidget);
     expect(find.text('Повторить Face ID'), findsNothing);
 
     await tester.pumpAndSettle();

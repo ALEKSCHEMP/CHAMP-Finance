@@ -163,13 +163,23 @@ class _BiometricLockScreenState extends ConsumerState<BiometricLockScreen>
     setState(() => _pinInput = _pinInput.substring(0, _pinInput.length - 1));
   }
 
-  TextStyle _brandWordmarkStyle() {
+  TextStyle _brandBoldStyle() {
     return ChampTypography.brand(
       fontSize: 26,
       fontWeight: FontWeight.w800,
       letterSpacing: 1.5,
       height: 1.0,
       color: _pureWhite,
+    );
+  }
+
+  TextStyle _brandLightStyle() {
+    return ChampTypography.brand(
+      fontSize: 26,
+      fontWeight: FontWeight.w300,
+      letterSpacing: 1.5,
+      height: 1.0,
+      color: const Color(0xFFF4F4F5),
     );
   }
 
@@ -190,6 +200,7 @@ class _BiometricLockScreenState extends ConsumerState<BiometricLockScreen>
               fit: StackFit.expand,
               children: <Widget>[
                 // Центр экрана: чистая белая `C`, раскрывающаяся в `CHAMP FINANCE` в одну строку
+                // (`CHAMP` — w800 #FFFFFF, `FINANCE` — w300 #F4F4F5 в тон иконке приложения).
                 AnimatedAlign(
                   duration: const Duration(milliseconds: 240),
                   curve: Curves.easeOutCubic,
@@ -208,7 +219,7 @@ class _BiometricLockScreenState extends ConsumerState<BiometricLockScreen>
                             'C',
                             maxLines: 1,
                             softWrap: false,
-                            style: _brandWordmarkStyle(),
+                            style: _brandBoldStyle(),
                           ),
                           ClipRect(
                             child: SizeTransition(
@@ -217,11 +228,21 @@ class _BiometricLockScreenState extends ConsumerState<BiometricLockScreen>
                               sizeFactor: _revealFactor,
                               child: FadeTransition(
                                 opacity: _revealOpacity,
-                                child: Text(
-                                  'HAMP FINANCE',
+                                child: Text.rich(
+                                  TextSpan(
+                                    children: <InlineSpan>[
+                                      TextSpan(
+                                        text: 'HAMP',
+                                        style: _brandBoldStyle(),
+                                      ),
+                                      TextSpan(
+                                        text: ' FINANCE',
+                                        style: _brandLightStyle(),
+                                      ),
+                                    ],
+                                  ),
                                   maxLines: 1,
                                   softWrap: false,
-                                  style: _brandWordmarkStyle(),
                                 ),
                               ),
                             ),
