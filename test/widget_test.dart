@@ -100,6 +100,14 @@ void main() {
     expect(find.text('Цели'), findsOneWidget);
     expect(find.text('Аналитика'), findsOneWidget);
 
+    // Открываем модалку «Добавить расход» -> видим кнопку загрузки чека / выписки и поле подраздела.
+    await tester.tap(find.text('− Расход'));
+    await tester.pumpAndSettle();
+    expect(find.text('Загрузить чек / скрин выписки'), findsOneWidget);
+    expect(find.text('Настроить'), findsOneWidget);
+    await tester.tap(find.text('Отмена'));
+    await tester.pumpAndSettle();
+
     // Переключаемся на вкладку «Кошельки»: видим 7 счетов и обе кредитные карты.
     await tester.tap(find.text('Кошельки'));
     await tester.pumpAndSettle();
@@ -125,11 +133,14 @@ void main() {
     expect(find.text('+ Новая цель'), findsOneWidget);
     expect(find.text('+ Пополнить'), findsOneWidget);
 
-    // Переходим на вкладку «Аналитика».
+    // Переходим на вкладку «Аналитика» и раскрываем категорию «Продукты» -> видим подраздел.
     await tester.tap(find.text('Аналитика'));
     await tester.pumpAndSettle();
     expect(find.text('АНАЛИТИКА И СТРУКТУРА КАПИТАЛА'), findsOneWidget);
     expect(find.text('ИСТОРИЯ ТРАНЗАКЦИЙ'), findsOneWidget);
+    await tester.tap(find.text('Продукты').first);
+    await tester.pumpAndSettle();
+    expect(find.text('Мясо и птица'), findsAtLeastNWidgets(1));
   });
 
   test('SwitchThemeData строго монохромен в OLED Dark и Crisp Light', () {

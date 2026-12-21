@@ -120,6 +120,7 @@ class StorageService {
           amount: 845.00,
           currency: ChampCurrency.uah,
           category: 'Продукты',
+          subCategory: 'Мясо и птица',
           description: 'Супермаркет Сільпо',
         ),
         Transaction(
@@ -130,6 +131,7 @@ class StorageService {
           amount: 120.00,
           currency: ChampCurrency.uah,
           category: 'Кафе и рестораны',
+          subCategory: 'Кофейня',
           description: 'Спешелти кофейня (Флэт Уайт)',
         ),
         Transaction(
@@ -150,6 +152,7 @@ class StorageService {
           amount: 3200.00,
           currency: ChampCurrency.uah,
           category: 'Шопинг и техника',
+          subCategory: 'Электроника и гаджеты',
           description: 'Аксессуары для рабочего стола',
         ),
         Transaction(
@@ -160,6 +163,7 @@ class StorageService {
           amount: 460.00,
           currency: ChampCurrency.uah,
           category: 'Транспорт и такси',
+          subCategory: 'Такси',
           description: 'Uklon по городу',
         ),
         Transaction(
@@ -176,6 +180,7 @@ class StorageService {
           description: 'Пополнение резервного конверта',
         ),
       ],
+      expenseCategories: defaultExpenseCategoryTree(),
     );
   }
 

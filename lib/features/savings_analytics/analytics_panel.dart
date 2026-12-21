@@ -8,10 +8,111 @@ import '../../core/theme/champ_widgets.dart';
 import '../../core/utils/money_formatter.dart';
 import '../../models/models.dart';
 import '../../services/champ_state_provider.dart';
+import '../dashboard/widgets/champ_modals.dart';
 
-/// Monochrome analytics panel with 3 tabs: Categories, Cashflow, Currency Allocation Donut.
+/// Статистика расходов по конкретному подразделу внутри раздела.
+class SubCategoryExpenseStat {
+  const SubCategoryExpenseStat({
+    required this.name,
+    required this.amountInBase,
+    required this.percentOfCategory,
+    required this.percentOfTotal,
+  });
+
+  final String name;
+  final double amountInBase;
+  final int percentOfCategory;
+  final int percentOfTotal;
+}
+
+/// Агрегированная статистика расходов по разделу с вложенным breakdown по подразделам.
+class CategoryExpenseBreakdown {
+  const CategoryExpenseBreakdown({
+    required this.category,
+    required this.amountInBase,
+    required this.percentOfTotal,
+    required this.subCategories,
+  });
+
+  final String category;
+  final double amountInBase;
+  final int percentOfTotal;
+  final List<SubCategoryExpenseStat> subCategories;
+}
+
+/// Чистый агрегатор двухуровневой аналитики расходов (Раздел -> Подразделы).
+class ExpenseAnalyticsAggregator {
+  ExpenseAnalyticsAggregator._();
+
+  static const String uncategorizedSubLabel = 'Без подраздела';
+
+  static List<CategoryExpenseBreakdown> buildBreakdown(ChampAppState state) {
+    final base = state.baseCurrency;
+    final catTotals = <String, double>{};
+    final catSubTotals = <String, Map<String, double>>{};
+    var totalExpense = 0.0;
+
+    for (final tx in state.transactions) {
+      if (tx.type != TransactionType.expense) continue;
+      final val = state.rates.convert(tx.amount, tx.currency, base);
+      if (val <= 0) continue;
+
+      final cat = tx.category.trim().isEmpty ? 'Другое' : tx.category.trim();
+      final rawSub = tx.subCategory?.trim();
+      final sub = (rawSub != null && rawSub.isNotEmpty)
+          ? rawSub
+          : uncategorizedSubLabel;
+
+      catTotals[cat] = (catTotals[cat] ?? 0.0) + val;
+      final subMap = catSubTotals.putIfAbsent(cat, () => <String, double>{});
+      subMap[sub] = (subMap[sub] ?? 0.0) + val;
+      totalExpense += val;
+    }
+
+    final sortedCats = catTotals.entries.toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+
+    return sortedCats.map((entry) {
+      final catAmount = entry.value;
+      final subMap = catSubTotals[entry.key] ?? const <String, double>{};
+      final sortedSubs = subMap.entries.toList()
+        ..sort((a, b) => b.value.compareTo(a.value));
+
+      final subStats = sortedSubs.map((subEntry) {
+        final pctOfCat = catAmount > 0
+            ? ((subEntry.value / catAmount) * 100).round()
+            : 0;
+        final pctOfTotal = totalExpense > 0
+            ? ((subEntry.value / totalExpense) * 100).round()
+            : 0;
+        return SubCategoryExpenseStat(
+          name: subEntry.key,
+          amountInBase: subEntry.value,
+          percentOfCategory: pctOfCat,
+          percentOfTotal: pctOfTotal,
+        );
+      }).toList();
+
+      return CategoryExpenseBreakdown(
+        category: entry.key,
+        amountInBase: catAmount,
+        percentOfTotal:
+            totalExpense > 0 ? ((catAmount / totalExpense) * 100).round() : 0,
+        subCategories: subStats,
+      );
+    }).toList();
+  }
+}
+
+/// Монохромная панель аналитики с 3 вкладками: Расходы (с детализацией по подразделам),
+/// Доход / Расход и Структура активов.
 class AnalyticsPanel extends ConsumerWidget {
-  const AnalyticsPanel({super.key});
+  const AnalyticsPanel({
+    super.key,
+    this.onNotify,
+  });
+
+  final ValueChanged<String>? onNotify;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -49,11 +150,48 @@ class AnalyticsPanel extends ConsumerWidget {
                   ),
                 ],
               ),
-              ChampSegmentedControl<AnalyticsTab>(
-                items: AnalyticsTab.values,
-                selected: state.analyticsTab,
-                labelBuilder: (tab) => tab.label,
-                onSelected: notifier.setAnalyticsTab,
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: <Widget>[
+                  ChampSegmentedControl<AnalyticsTab>(
+                    items: AnalyticsTab.values,
+                    selected: state.analyticsTab,
+                    labelBuilder: (tab) => tab.label,
+                    onSelected: notifier.setAnalyticsTab,
+                  ),
+                  if (state.analyticsTab == AnalyticsTab.categories)
+                    ChampOutlineButton(
+                      onPressed: () => showCategoriesManagerModal(
+                        context,
+                        onNotify: onNotify ?? (_) {},
+                      ),
+                      minHeight: 32,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 5,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          Icon(
+                            Icons.account_tree_outlined,
+                            size: 14,
+                            color: c.textPrimary,
+                          ),
+                          const SizedBox(width: 5),
+                          Text(
+                            'Разделы',
+                            style: ChampTypography.mono(
+                              fontSize: 10.5,
+                              color: c.textPrimary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                ],
               ),
             ],
           ),
@@ -72,29 +210,35 @@ class AnalyticsPanel extends ConsumerWidget {
   }
 }
 
-class _CategoriesBreakdown extends StatelessWidget {
+class _CategoriesBreakdown extends StatefulWidget {
   const _CategoriesBreakdown({required this.state});
 
   final ChampAppState state;
 
   @override
+  State<_CategoriesBreakdown> createState() => _CategoriesBreakdownState();
+}
+
+class _CategoriesBreakdownState extends State<_CategoriesBreakdown> {
+  final Set<String> _expandedCategories = <String>{};
+
+  void _toggleCategory(String category) {
+    setState(() {
+      if (_expandedCategories.contains(category)) {
+        _expandedCategories.remove(category);
+      } else {
+        _expandedCategories.add(category);
+      }
+    });
+  }
+
+  @override
   Widget build(BuildContext context) {
     final c = context.champColors;
-    final base = state.baseCurrency;
-    final catMap = <String, double>{};
-    double totalExpense = 0;
+    final base = widget.state.baseCurrency;
+    final breakdown = ExpenseAnalyticsAggregator.buildBreakdown(widget.state);
 
-    for (final tx in state.transactions) {
-      if (tx.type != TransactionType.expense) continue;
-      final val = state.rates.convert(tx.amount, tx.currency, base);
-      catMap[tx.category] = (catMap[tx.category] ?? 0) + val;
-      totalExpense += val;
-    }
-
-    final sorted = catMap.entries.toList()
-      ..sort((a, b) => b.value.compareTo(a.value));
-
-    if (sorted.isEmpty) {
+    if (breakdown.isEmpty) {
       return Center(
         child: Text(
           'Нет данных о расходах',
@@ -105,16 +249,23 @@ class _CategoriesBreakdown extends StatelessWidget {
 
     return Column(
       mainAxisAlignment: MainAxisAlignment.center,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: <Widget>[
-        for (var i = 0; i < sorted.length; i++) ...[
-          if (i > 0) const SizedBox(height: 12),
-          _CategoryBarRow(
-            category: sorted[i].key,
-            formattedAmount: MoneyFormatter.format(sorted[i].value, base),
-            percent: totalExpense > 0
-                ? ((sorted[i].value / totalExpense) * 100).round()
-                : 0,
-            opacity: (1.0 - i * 0.14).clamp(0.25, 1.0),
+        Padding(
+          padding: const EdgeInsets.only(bottom: 10),
+          child: Text(
+            'Нажмите на раздел, чтобы раскрыть детализацию по подразделам',
+            style: TextStyle(fontSize: 11, color: c.textSecondary),
+          ),
+        ),
+        for (var i = 0; i < breakdown.length; i++) ...[
+          if (i > 0) const SizedBox(height: 10),
+          _ExpandableCategoryCard(
+            item: breakdown[i],
+            baseCurrency: base,
+            opacity: (1.0 - i * 0.14).clamp(0.28, 1.0),
+            isExpanded: _expandedCategories.contains(breakdown[i].category),
+            onToggle: () => _toggleCategory(breakdown[i].category),
           ),
         ],
       ],
@@ -122,61 +273,220 @@ class _CategoriesBreakdown extends StatelessWidget {
   }
 }
 
-class _CategoryBarRow extends StatelessWidget {
-  const _CategoryBarRow({
-    required this.category,
-    required this.formattedAmount,
-    required this.percent,
+class _ExpandableCategoryCard extends StatelessWidget {
+  const _ExpandableCategoryCard({
+    required this.item,
+    required this.baseCurrency,
+    required this.opacity,
+    required this.isExpanded,
+    required this.onToggle,
+  });
+
+  final CategoryExpenseBreakdown item;
+  final ChampCurrency baseCurrency;
+  final double opacity;
+  final bool isExpanded;
+  final VoidCallback onToggle;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.champColors;
+    final formattedTotal = MoneyFormatter.format(item.amountInBase, baseCurrency);
+    final subCount = item.subCategories.length;
+
+    return Container(
+      decoration: BoxDecoration(
+        color: isExpanded ? c.bgSecondary : Colors.transparent,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(
+          color: isExpanded ? c.borderStrong.withOpacity(0.45) : c.border,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          InkWell(
+            onTap: onToggle,
+            borderRadius: BorderRadius.circular(7),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.center,
+                    children: <Widget>[
+                      Icon(
+                        isExpanded
+                            ? Icons.keyboard_arrow_up_rounded
+                            : Icons.keyboard_arrow_down_rounded,
+                        size: 16,
+                        color: c.textSecondary,
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: <Widget>[
+                            Text(
+                              item.category,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: ChampTypography.mono(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                                color: c.textPrimary,
+                              ),
+                            ),
+                            if (subCount > 0)
+                              Text(
+                                'Подразделов: $subCount',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: ChampTypography.mono(
+                                  fontSize: 9.5,
+                                  color: c.textSecondary,
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Text(
+                        '$formattedTotal (${item.percentOfTotal}%)',
+                        style: ChampTypography.mono(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w700,
+                          color: c.textPrimary,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 7),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(3),
+                    child: Container(
+                      height: 8,
+                      width: double.infinity,
+                      color: c.border,
+                      alignment: Alignment.centerLeft,
+                      child: AnimatedFractionallySizedBox(
+                        duration: const Duration(milliseconds: 360),
+                        curve: Curves.easeOutCubic,
+                        widthFactor: (item.percentOfTotal / 100).clamp(0.0, 1.0),
+                        child: Container(
+                          color: c.textPrimary.withOpacity(opacity),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+
+          // Вложенная детализация по подразделам
+          AnimatedCrossFade(
+            duration: const Duration(milliseconds: 220),
+            firstCurve: Curves.easeOutCubic,
+            secondCurve: Curves.easeOutCubic,
+            crossFadeState: isExpanded
+                ? CrossFadeState.showSecond
+                : CrossFadeState.showFirst,
+            firstChild: const SizedBox.shrink(),
+            secondChild: Container(
+              padding: const EdgeInsets.fromLTRB(16, 4, 12, 12),
+              decoration: BoxDecoration(
+                border: Border(top: BorderSide(color: c.border)),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  for (var j = 0; j < item.subCategories.length; j++) ...[
+                    if (j > 0) const SizedBox(height: 8),
+                    _SubCategoryRow(
+                      stat: item.subCategories[j],
+                      baseCurrency: baseCurrency,
+                      opacity: (0.85 - j * 0.14).clamp(0.25, 0.85),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _SubCategoryRow extends StatelessWidget {
+  const _SubCategoryRow({
+    required this.stat,
+    required this.baseCurrency,
     required this.opacity,
   });
 
-  final String category;
-  final String formattedAmount;
-  final int percent;
+  final SubCategoryExpenseStat stat;
+  final ChampCurrency baseCurrency;
   final double opacity;
 
   @override
   Widget build(BuildContext context) {
     final c = context.champColors;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: <Widget>[
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: <Widget>[
-            Expanded(
-              child: Text(
-                category,
-                overflow: TextOverflow.ellipsis,
-                style: ChampTypography.mono(fontSize: 12, color: c.textPrimary),
+    final formatted = MoneyFormatter.format(stat.amountInBase, baseCurrency);
+
+    return Container(
+      padding: const EdgeInsets.only(left: 10),
+      decoration: BoxDecoration(
+        border: Border(left: BorderSide(color: c.borderStrong.withOpacity(0.45), width: 1.5)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Expanded(
+                child: Text(
+                  stat.name,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ChampTypography.mono(
+                    fontSize: 11,
+                    color: c.textPrimary,
+                  ),
+                ),
               ),
-            ),
-            const SizedBox(width: 8),
-            Text(
-              '$formattedAmount ($percent%)',
-              style: ChampTypography.mono(fontSize: 12, color: c.textPrimary),
-            ),
-          ],
-        ),
-        const SizedBox(height: 6),
-        ClipRRect(
-          borderRadius: BorderRadius.circular(3),
-          child: Container(
-            height: 10,
-            width: double.infinity,
-            color: c.border,
-            alignment: Alignment.centerLeft,
-            child: AnimatedFractionallySizedBox(
-              duration: const Duration(milliseconds: 420),
-              curve: Curves.easeOutCubic,
-              widthFactor: (percent / 100).clamp(0.0, 1.0),
-              child: Container(
-                color: c.textPrimary.withOpacity(opacity),
+              const SizedBox(width: 8),
+              Text(
+                '$formatted (${stat.percentOfCategory}%)',
+                style: ChampTypography.mono(
+                  fontSize: 11,
+                  color: c.textSecondary,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(2),
+            child: Container(
+              height: 5,
+              width: double.infinity,
+              color: c.border,
+              alignment: Alignment.centerLeft,
+              child: AnimatedFractionallySizedBox(
+                duration: const Duration(milliseconds: 300),
+                curve: Curves.easeOutCubic,
+                widthFactor: (stat.percentOfCategory / 100).clamp(0.0, 1.0),
+                child: Container(
+                  color: c.textPrimary.withOpacity(opacity),
+                ),
               ),
             ),
           ),
-        ),
-      ],
+        ],
+      ),
     );
   }
 }

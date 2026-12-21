@@ -99,7 +99,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
       onNotify: (m) => _notify(context, m),
     );
 
-    const analyticsPanel = AnalyticsPanel();
+    final analyticsPanel = AnalyticsPanel(
+      onNotify: (m) => _notify(context, m),
+    );
 
     final transactionsSection = TransactionsSection(
       onNotify: (m) => _notify(context, m),

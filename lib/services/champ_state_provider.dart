@@ -464,6 +464,132 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
   }
 
   // ===========================================================================
+  // Управление пользовательскими разделами и подразделами расходов
+  // ===========================================================================
+
+  /// Создает новый пользовательский раздел расходов (и опциональный первый подраздел).
+  bool addExpenseCategory(String category, {String? initialSubCategory}) {
+    final trimmed = category.trim();
+    if (trimmed.isEmpty) return false;
+
+    final nextTree = _cloneCategoryTree(state.expenseCategories);
+    final existingKey = _findCategoryKey(nextTree, trimmed);
+    final targetKey = existingKey ?? trimmed;
+
+    nextTree.putIfAbsent(targetKey, () => <String>[]);
+
+    final sub = initialSubCategory?.trim();
+    if (sub != null && sub.isNotEmpty) {
+      final list = nextTree[targetKey]!;
+      if (!list.any((s) => s.toLowerCase() == sub.toLowerCase())) {
+        list.add(sub);
+      }
+    }
+
+    _commit(state.copyWith(expenseCategories: nextTree));
+    return true;
+  }
+
+  /// Добавляет подраздел в выбранный раздел (если раздела нет — создает его).
+  bool addExpenseSubCategory(String category, String subCategory) {
+    final trimmedCat = category.trim();
+    final trimmedSub = subCategory.trim();
+    if (trimmedCat.isEmpty || trimmedSub.isEmpty) return false;
+
+    final nextTree = _cloneCategoryTree(state.expenseCategories);
+    final key = _findCategoryKey(nextTree, trimmedCat) ?? trimmedCat;
+    final list = nextTree.putIfAbsent(key, () => <String>[]);
+    if (list.any((s) => s.toLowerCase() == trimmedSub.toLowerCase())) {
+      return false;
+    }
+    list.add(trimmedSub);
+    _commit(state.copyWith(expenseCategories: nextTree));
+    return true;
+  }
+
+  /// Удаляет подраздел из указанного раздела.
+  void deleteExpenseSubCategory(String category, String subCategory) {
+    final nextTree = _cloneCategoryTree(state.expenseCategories);
+    final key = _findCategoryKey(nextTree, category);
+    if (key == null) return;
+    nextTree[key] = nextTree[key]!
+        .where((s) => s.toLowerCase() != subCategory.trim().toLowerCase())
+        .toList();
+    _commit(state.copyWith(expenseCategories: nextTree));
+  }
+
+  /// Удаляет пользовательский раздел расходов (кроме системного раздела «Другое»).
+  void deleteExpenseCategory(String category) {
+    final trimmed = category.trim();
+    if (trimmed.isEmpty || trimmed.toLowerCase() == 'другое') return;
+    final nextTree = _cloneCategoryTree(state.expenseCategories);
+    final key = _findCategoryKey(nextTree, trimmed);
+    if (key == null) return;
+    nextTree.remove(key);
+    _commit(state.copyWith(expenseCategories: nextTree));
+  }
+
+  static Map<String, List<String>> _cloneCategoryTree(
+    Map<String, List<String>> source,
+  ) {
+    return <String, List<String>>{
+      for (final entry in source.entries)
+        entry.key: List<String>.from(entry.value),
+    };
+  }
+
+  static String? _findCategoryKey(
+    Map<String, List<String>> tree,
+    String category,
+  ) {
+    final lower = category.trim().toLowerCase();
+    for (final key in tree.keys) {
+      if (key.toLowerCase() == lower) return key;
+    }
+    return null;
+  }
+
+  /// Гарантирует, что раздел и подраздел расхода присутствуют в дереве пользователя
+  /// (например, если ИИ предложил новый логичный подраздел при анализе чека).
+  static ({
+    Map<String, List<String>> tree,
+    String category,
+    String? subCategory,
+  }) _ensureExpenseCategoryPair(
+    Map<String, List<String>> currentTree,
+    String rawCategory,
+    String? rawSubCategory,
+  ) {
+    final catTrimmed = rawCategory.trim().isEmpty ? 'Другое' : rawCategory.trim();
+    final subTrimmed = rawSubCategory?.trim();
+
+    final nextTree = _cloneCategoryTree(currentTree);
+    final existingKey = _findCategoryKey(nextTree, catTrimmed);
+    final resolvedCategory = existingKey ?? catTrimmed;
+    final subs = nextTree.putIfAbsent(resolvedCategory, () => <String>[]);
+
+    String? resolvedSub;
+    if (subTrimmed != null && subTrimmed.isNotEmpty) {
+      for (final candidate in subs) {
+        if (candidate.toLowerCase() == subTrimmed.toLowerCase()) {
+          resolvedSub = candidate;
+          break;
+        }
+      }
+      if (resolvedSub == null) {
+        resolvedSub = subTrimmed;
+        subs.add(resolvedSub);
+      }
+    }
+
+    return (
+      tree: nextTree,
+      category: resolvedCategory,
+      subCategory: resolvedSub,
+    );
+  }
+
+  // ===========================================================================
   // Операции: строгий учёт без скрытых автосписаний и округления трат
   // ===========================================================================
 
@@ -477,6 +603,7 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
     String? toAccountId,
     required double amount,
     required String category,
+    String? subCategory,
     required String description,
     String? date,
   }) {
@@ -484,6 +611,7 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
 
     final accounts = List<Account>.from(state.accounts);
     final transactions = List<Transaction>.from(state.transactions);
+    var nextCategories = state.expenseCategories;
 
     final accIndex = accounts.indexWhere((a) => a.id == accountId);
     if (accIndex == -1) return null;
@@ -494,6 +622,12 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
 
     if (type == TransactionType.expense) {
       // Строгое списание только суммы расхода со счёта траты, без скрытых переводов.
+      final ensured = _ensureExpenseCategoryPair(
+        nextCategories,
+        category,
+        subCategory,
+      );
+      nextCategories = ensured.tree;
       accounts[accIndex] = account.copyWith(balance: account.balance - amount);
       transactions.insert(
         0,
@@ -504,7 +638,8 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
           accountId: account.id,
           amount: amount,
           currency: account.currency,
-          category: category,
+          category: ensured.category,
+          subCategory: ensured.subCategory,
           description: description,
         ),
       );
@@ -521,6 +656,10 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
           amount: amount,
           currency: account.currency,
           category: category,
+          subCategory:
+              (subCategory != null && subCategory.trim().isNotEmpty)
+                  ? subCategory.trim()
+                  : null,
           description: description,
         ),
       );
@@ -573,6 +712,7 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
       state.copyWith(
         accounts: accounts,
         transactions: transactions,
+        expenseCategories: nextCategories,
       ),
     );
 
@@ -586,6 +726,77 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
           '$prefix${MoneyFormatter.format(amount, account.currency)} (${account.name})',
       hasPendingGoalSuggestion: hasSuggestion,
     );
+  }
+
+  /// Пакетно добавляет список распознанных операций (например, позиции чека или выписки)
+  /// с автоматической конвертацией валюты под выбранный счёт и регистрацией новых подразделов.
+  int addBatchTransactions(
+    List<GeminiParsedTransaction> items, {
+    String? overrideAccountId,
+  }) {
+    if (items.isEmpty) return 0;
+
+    final accounts = List<Account>.from(state.accounts);
+    final transactions = List<Transaction>.from(state.transactions);
+    var nextCategories = _cloneCategoryTree(state.expenseCategories);
+    var addedCount = 0;
+
+    for (final item in items) {
+      if (item.amount <= 0) continue;
+      final targetAccountId = overrideAccountId ?? item.accountId;
+      final accIndex = accounts.indexWhere((a) => a.id == targetAccountId);
+      if (accIndex == -1) continue;
+      final account = accounts[accIndex];
+
+      final debitAmount = item.currency == account.currency
+          ? double.parse(item.amount.toStringAsFixed(2))
+          : double.parse(
+              state.rates
+                  .convert(item.amount, item.currency, account.currency)
+                  .toStringAsFixed(2),
+            );
+      if (debitAmount <= 0) continue;
+
+      final txDate = item.date ?? MoneyFormatter.formatIsoDate(DateTime.now());
+      final ensured = _ensureExpenseCategoryPair(
+        nextCategories,
+        item.category,
+        item.subCategory,
+      );
+      nextCategories = ensured.tree;
+
+      accounts[accIndex] = account.copyWith(
+        balance: account.balance - debitAmount,
+      );
+      transactions.insert(
+        0,
+        Transaction(
+          id: _nextId('tx'),
+          date: txDate,
+          type: TransactionType.expense,
+          accountId: account.id,
+          amount: debitAmount,
+          currency: account.currency,
+          category: ensured.category,
+          subCategory: ensured.subCategory,
+          description: item.description.trim().isEmpty
+              ? ensured.category
+              : item.description.trim(),
+        ),
+      );
+      addedCount++;
+    }
+
+    if (addedCount > 0) {
+      _commit(
+        state.copyWith(
+          accounts: accounts,
+          transactions: transactions,
+          expenseCategories: nextCategories,
+        ),
+      );
+    }
+    return addedCount;
   }
 
   PendingIncomeAllocation? _buildIncomeAllocationPrompt({

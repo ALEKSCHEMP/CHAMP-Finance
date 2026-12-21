@@ -68,6 +68,7 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard> {
         toAccountId: tx.toAccountId,
         amount: tx.amount,
         category: tx.category,
+        subCategory: tx.subCategory,
         description: tx.description,
         date: tx.date,
       );
@@ -83,8 +84,13 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard> {
 
     final goalHint = hasGoalSuggestion ? ' • Доступно отложение по целям' : '';
     if (messages.length == 1) {
+      final first = items.first;
+      final catLabel =
+          (first.subCategory != null && first.subCategory!.isNotEmpty)
+              ? '${first.category} • ${first.subCategory}'
+              : first.category;
       widget.onNotify(
-        '$engineLabel: ${messages.first} (${items.first.category})$goalHint',
+        '$engineLabel: ${messages.first} ($catLabel)$goalHint',
       );
     } else {
       widget.onNotify(
@@ -99,11 +105,12 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard> {
 
     setState(() => _isParsing = true);
     try {
-      final accounts = ref.read(champStateProvider).accounts;
+      final appState = ref.read(champStateProvider);
       final gemini = ref.read(geminiAiServiceProvider);
       final result = await gemini.parseNaturalLanguageTransactions(
         text,
-        accounts,
+        appState.accounts,
+        categoryTree: appState.expenseCategories,
       );
 
       if (!mounted) return;
@@ -134,10 +141,17 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard> {
       return;
     }
 
-    _applyParsedTransactions(
-      scanResult.transactions,
-      engineLabel: scanResult.usedGeminiVision ? 'Gemini Vision' : 'Скан чека',
-    );
+    final added = ref.read(champStateProvider.notifier).addBatchTransactions(
+          scanResult.transactions,
+          overrideAccountId: scanResult.selectedAccountId,
+        );
+    if (added > 0) {
+      final prefix =
+          scanResult.usedGeminiVision ? 'Gemini Vision' : 'Скан документа';
+      widget.onNotify(
+        '$prefix: добавлено расходов ($added) • ${scanResult.documentKind.label}',
+      );
+    }
   }
 
   @override

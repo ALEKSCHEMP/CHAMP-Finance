@@ -36,7 +36,8 @@ class _TransactionsSectionState extends ConsumerState<TransactionsSection> {
       final q = _search.toLowerCase();
       final matchSearch = q.isEmpty ||
           tx.description.toLowerCase().contains(q) ||
-          tx.category.toLowerCase().contains(q);
+          tx.category.toLowerCase().contains(q) ||
+          (tx.subCategory?.toLowerCase().contains(q) ?? false);
       final matchAcc = _accountFilter == 'all' ||
           tx.accountId == _accountFilter ||
           tx.toAccountId == _accountFilter;
@@ -45,7 +46,11 @@ class _TransactionsSectionState extends ConsumerState<TransactionsSection> {
       return matchSearch && matchAcc && matchCat;
     }).toList();
 
-    final categories = kAllFilterCategories;
+    final categories = state.allFilterCategories;
+    final activeCategoryFilter =
+        (_categoryFilter == 'all' || categories.contains(_categoryFilter))
+            ? _categoryFilter
+            : 'all';
 
     return ChampCard(
       padding: const EdgeInsets.all(20),
@@ -73,7 +78,7 @@ class _TransactionsSectionState extends ConsumerState<TransactionsSection> {
                   ),
                   const SizedBox(height: 3),
                   Text(
-                    'Журнал всех расходов, поступлений, переводов и автонакоплений',
+                    'Журнал всех расходов, поступлений, переводов и пополнений целей',
                     style: TextStyle(fontSize: 12, color: c.textSecondary),
                   ),
                 ],
@@ -115,7 +120,7 @@ class _TransactionsSectionState extends ConsumerState<TransactionsSection> {
                     },
                   ),
                   _FilterDropdown(
-                    value: _categoryFilter,
+                    value: activeCategoryFilter,
                     items: <DropdownMenuItem<String>>[
                       const DropdownMenuItem(
                         value: 'all',
@@ -358,12 +363,28 @@ class _DesktopTxTable extends StatelessWidget {
                 ),
                 Expanded(
                   flex: 2,
-                  child: Align(
-                    alignment: Alignment.centerLeft,
-                    child: ChampBadge(
-                      label: tx.category,
-                      inverted: tx.type == TransactionType.income,
-                    ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      ChampBadge(
+                        label: tx.category,
+                        inverted: tx.type == TransactionType.income,
+                      ),
+                      if (tx.subCategory != null &&
+                          tx.subCategory!.trim().isNotEmpty) ...[
+                        const SizedBox(height: 3),
+                        Text(
+                          '↳ ${tx.subCategory!}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: ChampTypography.mono(
+                            fontSize: 10,
+                            color: c.textSecondary,
+                          ),
+                        ),
+                      ],
+                    ],
                   ),
                 ),
                 Expanded(
@@ -474,7 +495,9 @@ class _MobileTxList extends StatelessWidget {
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text(
-                        '${_formatAccountLabel(tx, state)} • ${tx.date}',
+                        tx.subCategory != null && tx.subCategory!.isNotEmpty
+                            ? '${tx.subCategory!} • ${_formatAccountLabel(tx, state)} • ${tx.date}'
+                            : '${_formatAccountLabel(tx, state)} • ${tx.date}',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: ChampTypography.mono(

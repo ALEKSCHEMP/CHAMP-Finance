@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:champ_finance/features/savings_analytics/analytics_panel.dart';
 import 'package:champ_finance/features/smart_input/smart_input_parser.dart';
 import 'package:champ_finance/models/models.dart';
 import 'package:champ_finance/services/champ_state_provider.dart';
@@ -962,6 +963,288 @@ void main() {
       expect(mono.creditUsed, 12000.0);
       expect(state.totalDebtInBase, 12000.0);
       expect(state.netWorthInBase, -7000.0);
+    });
+  });
+
+  group('Двухуровневые категории, чеки/выписки Gemini Vision и аналитика подразделов',
+      () {
+    test(
+        'распознает товарный чек с разбивкой по подразделам и передает дерево категорий пользователя в промпт',
+        () async {
+      final prefs = await SharedPreferences.getInstance();
+      final storage = StorageService(prefs);
+      await storage.saveGeminiApiKey('AIza-test-vision-receipt');
+      final defaults = StorageService.createDefaultState();
+
+      final customTree = <String, List<String>>{
+        'Продукты': <String>['Мясо и птица', 'Кофе и напитки', 'Сыры'],
+        'Питомцы': <String>['Корм'],
+      };
+
+      String? capturedPromptText;
+      final mockClient = MockClient((http.Request request) async {
+        final decodedReq = jsonDecode(request.body) as Map<String, dynamic>;
+        final parts = ((decodedReq['contents'] as List<dynamic>).first
+            as Map<String, dynamic>)['parts'] as List<dynamic>;
+        capturedPromptText = (parts.first as Map<String, dynamic>)['text'] as String;
+
+        final responsePayload = jsonEncode(<String, dynamic>{
+          'documentType': 'receipt',
+          'items': <Map<String, dynamic>>[
+            <String, dynamic>{
+              'title': 'Сільпо: куриное филе, говядина',
+              'amount': 1450.0,
+              'currency': 'UAH',
+              'category': 'Продукты',
+              'subCategory': 'Мясо и птица',
+              'date': '2026-12-21',
+              'accountId': 'mono_black',
+            },
+            <String, dynamic>{
+              'title': 'Сільпо: кофе арабика',
+              'amount': 420.0,
+              'currency': 'UAH',
+              'category': 'Продукты',
+              'subCategory': 'Кофе и напитки',
+              'date': '2026-12-21',
+              'accountId': 'mono_black',
+            },
+            <String, dynamic>{
+              'title': 'Сільпо: специи для стейка',
+              'amount': 130.0,
+              'currency': 'UAH',
+              'category': 'Продукты',
+              'subCategory': 'Специи и соусы',
+              'date': '2026-12-21',
+              'accountId': 'mono_black',
+            },
+          ],
+        });
+
+        return http.Response.bytes(
+          utf8.encode(
+            jsonEncode(<String, dynamic>{
+              'candidates': <Map<String, dynamic>>[
+                <String, dynamic>{
+                  'content': <String, dynamic>{
+                    'parts': <Map<String, dynamic>>[
+                      <String, dynamic>{'text': responsePayload},
+                    ],
+                  },
+                },
+              ],
+            }),
+          ),
+          200,
+          headers: const <String, String>{
+            'content-type': 'application/json; charset=utf-8',
+          },
+        );
+      });
+
+      final service = GeminiAiService(
+        httpClient: mockClient,
+        storageService: storage,
+      );
+      addTearDown(service.dispose);
+
+      final fakeReceipt = Uint8List.fromList(<int>[0x89, 0x50, 0x4E, 0x47, 7, 8]);
+      final result = await service.parseReceiptImage(
+        fakeReceipt,
+        'image/png',
+        defaults.accounts,
+        categoryTree: customTree,
+      );
+
+      expect(capturedPromptText, contains('Питомцы: Корм'));
+      expect(capturedPromptText, contains('Мясо и птица'));
+      expect(result.usedGemini, isTrue);
+      expect(result.documentKind, ReceiptDocumentKind.receipt);
+      expect(result.transactions.length, 3);
+      expect(result.transactions[0].category, 'Продукты');
+      expect(result.transactions[0].subCategory, 'Мясо и птица');
+      expect(result.transactions[0].amount, 1450.0);
+      expect(result.transactions[1].subCategory, 'Кофе и напитки');
+      expect(result.transactions[2].subCategory, 'Специи и соусы');
+    });
+
+    test(
+        'распознает скриншот банковской выписки и корневой JSON-массив с подразделами',
+        () {
+      final accounts = StorageService.createDefaultState().accounts;
+
+      // Формат 1: documentType = bank_statement
+      final statementJson = jsonEncode(<String, dynamic>{
+        'documentType': 'bank_statement',
+        'items': <Map<String, dynamic>>[
+          <String, dynamic>{
+            'title': 'WOG АЗС',
+            'amount': 1800.0,
+            'currency': 'UAH',
+            'category': 'Транспорт и такси',
+            'subCategory': 'Топливо',
+            'date': '2026-12-20',
+          },
+          <String, dynamic>{
+            'title': 'Uklon',
+            'amount': 245.5,
+            'currency': 'UAH',
+            'category': 'Транспорт и такси',
+            'subCategory': 'Такси',
+            'date': '2026-12-19',
+          },
+        ],
+      });
+
+      final parsedStatement = GeminiAiService.parseReceiptDocumentResponseJson(
+        statementJson,
+        accounts,
+      );
+      expect(parsedStatement.documentKind, ReceiptDocumentKind.bankStatement);
+      expect(parsedStatement.transactions.length, 2);
+      expect(parsedStatement.transactions[0].description, 'WOG АЗС');
+      expect(parsedStatement.transactions[0].subCategory, 'Топливо');
+      expect(parsedStatement.transactions[0].date, '2026-12-20');
+      expect(parsedStatement.transactions[1].subCategory, 'Такси');
+
+      // Формат 2: прямой JSON-массив [{title, amount, currency, category, subCategory, date}]
+      final rawArrayJson = jsonEncode(<Map<String, dynamic>>[
+        <String, dynamic>{
+          'title': 'Аптека Подорожник',
+          'amount': 390.0,
+          'currency': 'UAH',
+          'category': 'Здоровье и спорт',
+          'subCategory': 'Аптека',
+          'date': '2026-12-21',
+        },
+      ]);
+      final parsedArray = GeminiAiService.parseReceiptResponseJson(
+        rawArrayJson,
+        accounts,
+      );
+      expect(parsedArray.length, 1);
+      expect(parsedArray.first.category, 'Здоровье и спорт');
+      expect(parsedArray.first.subCategory, 'Аптека');
+    });
+
+    test(
+        'сохраняет пользовательские разделы/подразделы, пакетно импортирует чек и агрегирует аналитику по подразделам',
+        () async {
+      final prefs = await SharedPreferences.getInstance();
+      final storage = StorageService(prefs);
+      final container = ProviderContainer(
+        overrides: [
+          storageServiceProvider.overrideWithValue(storage),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      final notifier = container.read(champStateProvider.notifier);
+      await notifier.resetToCleanSlate();
+      notifier.updateAccount(
+        accountId: 'mono_black',
+        name: 'Monobank Black',
+        creditLimit: 70000.0,
+        balance: 80000.0,
+      );
+
+      // 1. Пользователь создает свой раздел и подраздел -> сохраняется в StorageService.
+      expect(
+        notifier.addExpenseCategory('Питомцы', initialSubCategory: 'Корм'),
+        isTrue,
+      );
+      expect(notifier.addExpenseSubCategory('Питомцы', 'Ветеринар'), isTrue);
+
+      final reloaded = storage.loadState();
+      expect(reloaded.expenseCategoryNames, contains('Питомцы'));
+      expect(
+        reloaded.subCategoriesFor('Питомцы'),
+        containsAll(<String>['Корм', 'Ветеринар']),
+      );
+
+      // 2. Пакетное добавление распознанных позиций чека (включая новый подраздел от ИИ).
+      final addedCount = notifier.addBatchTransactions(
+        const <GeminiParsedTransaction>[
+          GeminiParsedTransaction(
+            type: TransactionType.expense,
+            amount: 1450.0,
+            currency: ChampCurrency.uah,
+            accountId: 'mono_black',
+            category: 'Продукты',
+            subCategory: 'Мясо и птица',
+            description: 'Сільпо: мясо',
+            date: '2026-12-21',
+          ),
+          GeminiParsedTransaction(
+            type: TransactionType.expense,
+            amount: 420.0,
+            currency: ChampCurrency.uah,
+            accountId: 'mono_black',
+            category: 'Продукты',
+            subCategory: 'Кофе и напитки',
+            description: 'Сільпо: кофе',
+            date: '2026-12-21',
+          ),
+          GeminiParsedTransaction(
+            type: TransactionType.expense,
+            amount: 130.0,
+            currency: ChampCurrency.uah,
+            accountId: 'mono_black',
+            category: 'Продукты',
+            subCategory: 'Специи и соусы',
+            description: 'Сільпо: специи',
+            date: '2026-12-21',
+          ),
+          GeminiParsedTransaction(
+            type: TransactionType.expense,
+            amount: 500.0,
+            currency: ChampCurrency.uah,
+            accountId: 'mono_black',
+            category: 'Транспорт и такси',
+            subCategory: 'Такси',
+            description: 'Uklon',
+            date: '2026-12-21',
+          ),
+        ],
+        overrideAccountId: 'mono_black',
+      );
+      expect(addedCount, 4);
+
+      final state = container.read(champStateProvider);
+      // Новый подраздел «Специи и соусы», предложенный ИИ, автоматически добавлен в дерево.
+      expect(state.subCategoriesFor('Продукты'), contains('Специи и соусы'));
+      // Баланс Monobank Black уменьшился ровно на 1450 + 420 + 130 + 500 = 2500 ₴.
+      expect(state.accountById('mono_black')!.balance, 77500.0);
+
+      // 3. Проверка агрегации аналитики по разделам и подразделам.
+      final breakdown = ExpenseAnalyticsAggregator.buildBreakdown(state);
+      expect(breakdown.length, 2);
+
+      // Первый раздел по сумме — Продукты: 2000 ₴ из 2500 ₴ (80%)
+      final groceries = breakdown[0];
+      expect(groceries.category, 'Продукты');
+      expect(groceries.amountInBase, closeTo(2000.0, 0.01));
+      expect(groceries.percentOfTotal, 80);
+      expect(groceries.subCategories.length, 3);
+
+      // Внутри Продуктов: Мясо 1450 (73%), Кофе 420 (21%), Специи 130 (7%)
+      expect(groceries.subCategories[0].name, 'Мясо и птица');
+      expect(groceries.subCategories[0].amountInBase, closeTo(1450.0, 0.01));
+      expect(groceries.subCategories[0].percentOfCategory, 73);
+      expect(groceries.subCategories[1].name, 'Кофе и напитки');
+      expect(groceries.subCategories[1].amountInBase, closeTo(420.0, 0.01));
+      expect(groceries.subCategories[1].percentOfCategory, 21);
+      expect(groceries.subCategories[2].name, 'Специи и соусы');
+      expect(groceries.subCategories[2].amountInBase, closeTo(130.0, 0.01));
+      expect(groceries.subCategories[2].percentOfCategory, 7);
+
+      // Второй раздел — Транспорт и такси: 500 ₴ (20%)
+      final transport = breakdown[1];
+      expect(transport.category, 'Транспорт и такси');
+      expect(transport.amountInBase, closeTo(500.0, 0.01));
+      expect(transport.percentOfTotal, 20);
+      expect(transport.subCategories.single.name, 'Такси');
+      expect(transport.subCategories.single.percentOfCategory, 100);
     });
   });
 }

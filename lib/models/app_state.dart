@@ -30,6 +30,7 @@ class ChampAppState {
     required this.goals,
     required this.accounts,
     required this.transactions,
+    this.expenseCategories = kDefaultExpenseCategoryTree,
   });
 
   final bool isDark;
@@ -39,6 +40,40 @@ class ChampAppState {
   final List<SavingsGoal> goals;
   final List<Account> accounts;
   final List<Transaction> transactions;
+
+  /// Пользовательское двухуровневое дерево категорий расходов: Раздел -> Подразделы.
+  final Map<String, List<String>> expenseCategories;
+
+  /// Упорядоченный список всех разделов расходов (включая пользовательские).
+  List<String> get expenseCategoryNames {
+    final names = <String>[...expenseCategories.keys];
+    if (!names.contains('Другое')) {
+      names.add('Другое');
+    }
+    return names;
+  }
+
+  /// Возвращает список подразделов для указанного раздела расходов.
+  List<String> subCategoriesFor(String category) {
+    final direct = expenseCategories[category];
+    if (direct != null) return direct;
+    final lower = category.trim().toLowerCase();
+    for (final entry in expenseCategories.entries) {
+      if (entry.key.toLowerCase() == lower) {
+        return entry.value;
+      }
+    }
+    return const <String>[];
+  }
+
+  /// Полный список категорий для фильтра истории транзакций (включая пользовательские).
+  List<String> get allFilterCategories => <String>{
+        ...expenseCategoryNames,
+        ...kIncomeCategories,
+        'Цели',
+        'Накопления',
+        'Перевод',
+      }.toList();
 
   double get totalAssetsInBase {
     double sum = 0;
@@ -82,6 +117,7 @@ class ChampAppState {
     List<SavingsGoal>? goals,
     List<Account>? accounts,
     List<Transaction>? transactions,
+    Map<String, List<String>>? expenseCategories,
   }) {
     return ChampAppState(
       isDark: isDark ?? this.isDark,
@@ -91,6 +127,7 @@ class ChampAppState {
       goals: goals ?? this.goals,
       accounts: accounts ?? this.accounts,
       transactions: transactions ?? this.transactions,
+      expenseCategories: expenseCategories ?? this.expenseCategories,
     );
   }
 
@@ -102,7 +139,42 @@ class ChampAppState {
         'goals': goals.map((g) => g.toJson()).toList(),
         'accounts': accounts.map((a) => a.toJson()).toList(),
         'transactions': transactions.map((t) => t.toJson()).toList(),
+        'expenseCategories': <String, List<String>>{
+          for (final entry in expenseCategories.entries)
+            entry.key: List<String>.from(entry.value),
+        },
       };
+
+  static Map<String, List<String>> _parseExpenseCategories(dynamic raw) {
+    if (raw is! Map) {
+      return defaultExpenseCategoryTree();
+    }
+    final result = <String, List<String>>{};
+    raw.forEach((key, value) {
+      final catName = key.toString().trim();
+      if (catName.isEmpty) return;
+      final subs = <String>[];
+      if (value is List) {
+        for (final item in value) {
+          final subName = item.toString().trim();
+          if (subName.isNotEmpty &&
+              !subs.any((s) => s.toLowerCase() == subName.toLowerCase())) {
+            subs.add(subName);
+          }
+        }
+      }
+      result[catName] = subs;
+    });
+    if (result.isEmpty) {
+      return defaultExpenseCategoryTree();
+    }
+    if (!result.containsKey('Другое')) {
+      result['Другое'] = List<String>.from(
+        kDefaultExpenseCategoryTree['Другое'] ?? const <String>[],
+      );
+    }
+    return result;
+  }
 
   factory ChampAppState.fromJson(Map<String, dynamic> json) {
     final rawAccounts = json['accounts'] as List<dynamic>? ?? const <dynamic>[];
@@ -157,6 +229,7 @@ class ChampAppState {
           .whereType<Map<String, dynamic>>()
           .map(Transaction.fromJson)
           .toList(),
+      expenseCategories: _parseExpenseCategories(json['expenseCategories']),
     );
   }
 }

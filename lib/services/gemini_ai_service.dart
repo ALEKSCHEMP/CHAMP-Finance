@@ -8,6 +8,30 @@ import '../features/smart_input/smart_input_parser.dart';
 import '../models/models.dart';
 import 'storage_service.dart';
 
+/// Тип документа, распознанного через Gemini Vision.
+enum ReceiptDocumentKind {
+  receipt('Товарный чек'),
+  bankStatement('Банковская выписка'),
+  unknown('Изображение');
+
+  const ReceiptDocumentKind(this.label);
+
+  final String label;
+
+  static ReceiptDocumentKind fromRaw(String? value) {
+    final normalized = (value ?? '').toLowerCase().trim();
+    if (normalized == 'bank_statement' ||
+        normalized == 'statement' ||
+        normalized.contains('выписк')) {
+      return ReceiptDocumentKind.bankStatement;
+    }
+    if (normalized == 'receipt' || normalized.contains('чек')) {
+      return ReceiptDocumentKind.receipt;
+    }
+    return ReceiptDocumentKind.unknown;
+  }
+}
+
 /// Распознанная ИИ (или локальным парсером) финансовая операция.
 class GeminiParsedTransaction {
   const GeminiParsedTransaction({
@@ -17,6 +41,7 @@ class GeminiParsedTransaction {
     required this.accountId,
     this.toAccountId,
     required this.category,
+    this.subCategory,
     required this.description,
     this.date,
   });
@@ -27,23 +52,53 @@ class GeminiParsedTransaction {
   final String accountId;
   final String? toAccountId;
   final String category;
+
+  /// Опциональный подраздел внутри категории (например: «Мясо и птица»).
+  final String? subCategory;
   final String description;
 
-  /// Дата в формате `YYYY-MM-DD`, если определена из фразы или фискального чека.
+  /// Дата в формате `YYYY-MM-DD`, если определена из фразы, чека или выписки.
   final String? date;
+
+  GeminiParsedTransaction copyWith({
+    TransactionType? type,
+    double? amount,
+    ChampCurrency? currency,
+    String? accountId,
+    String? toAccountId,
+    String? category,
+    String? subCategory,
+    bool clearSubCategory = false,
+    String? description,
+    String? date,
+  }) {
+    return GeminiParsedTransaction(
+      type: type ?? this.type,
+      amount: amount ?? this.amount,
+      currency: currency ?? this.currency,
+      accountId: accountId ?? this.accountId,
+      toAccountId: toAccountId ?? this.toAccountId,
+      category: category ?? this.category,
+      subCategory: clearSubCategory ? null : (subCategory ?? this.subCategory),
+      description: description ?? this.description,
+      date: date ?? this.date,
+    );
+  }
 }
 
-/// Результат разбора текста или изображения чека.
+/// Результат разбора текста или изображения (чека / банковской выписки).
 class AiParseResult {
   const AiParseResult({
     required this.transactions,
     required this.usedGemini,
     this.fallbackReason,
+    this.documentKind = ReceiptDocumentKind.unknown,
   });
 
   final List<GeminiParsedTransaction> transactions;
   final bool usedGemini;
   final String? fallbackReason;
+  final ReceiptDocumentKind documentKind;
 
   bool get isEmpty => transactions.isEmpty;
   bool get isNotEmpty => transactions.isNotEmpty;
@@ -64,7 +119,8 @@ class AiConnectionCheckResult {
 ///
 /// Поддерживает:
 /// 1. Разбор одной или нескольких транзакций из естественного языка (`parseNaturalLanguageTransactions`).
-/// 2. Распознавание фискальных чеков по изображению (`parseReceiptImage`).
+/// 2. Мультимодальный анализ товарных чеков (с группировкой по подразделам) и скриншотов
+///    банковских выписок (`parseReceiptImage`) с учетом пользовательских разделов и подразделов.
 /// 3. Бесшовный автоматический откат на локальный `SmartInputParser` при отсутствии ключа или сети.
 class GeminiAiService {
   GeminiAiService({
@@ -98,11 +154,15 @@ class GeminiAiService {
   Future<AiParseResult> parseNaturalLanguageTransactions(
     String text,
     List<Account> accounts, {
+    Map<String, List<String>>? categoryTree,
     Duration timeout = const Duration(seconds: 15),
   }) async {
     final trimmed = text.trim();
     if (trimmed.isEmpty) {
-      return const AiParseResult(transactions: <GeminiParsedTransaction>[], usedGemini: false);
+      return const AiParseResult(
+        transactions: <GeminiParsedTransaction>[],
+        usedGemini: false,
+      );
     }
 
     final apiKey = _resolveApiKey();
@@ -115,7 +175,11 @@ class GeminiAiService {
     }
 
     try {
-      final body = _buildTextRequestBody(trimmed, accounts);
+      final body = _buildTextRequestBody(
+        trimmed,
+        accounts,
+        categoryTree: categoryTree,
+      );
       final response = await _client
           .post(
             generateContentUri,
@@ -136,7 +200,11 @@ class GeminiAiService {
       }
 
       final bodyText = utf8.decode(response.bodyBytes, allowMalformed: true);
-      final parsed = parseTransactionsResponseJson(bodyText, accounts);
+      final parsed = parseTransactionsResponseJson(
+        bodyText,
+        accounts,
+        categoryTree: categoryTree,
+      );
       if (parsed.isEmpty) {
         return _fallbackLocalParse(
           trimmed,
@@ -155,12 +223,14 @@ class GeminiAiService {
     }
   }
 
-  /// Распознает фискальный чек по байтам изображения через Gemini Vision (`gemini-2.5-flash`).
+  /// Мультимодально анализирует фото товарного чека или скриншот банковской выписки
+  /// через Gemini Vision (`gemini-2.5-flash`) с разбивкой по разделам и подразделам.
   Future<AiParseResult> parseReceiptImage(
     Uint8List imageBytes,
     String mimeType,
     List<Account> accounts, {
-    Duration timeout = const Duration(seconds: 20),
+    Map<String, List<String>>? categoryTree,
+    Duration timeout = const Duration(seconds: 25),
   }) async {
     if (imageBytes.isEmpty) {
       return const AiParseResult(
@@ -176,12 +246,17 @@ class GeminiAiService {
         transactions: <GeminiParsedTransaction>[],
         usedGemini: false,
         fallbackReason:
-            'Для OCR реального фото укажите API-ключ Gemini в настройках AI',
+            'Для анализа реальных чеков и выписок укажите API-ключ Gemini в настройках AI',
       );
     }
 
     try {
-      final body = _buildReceiptRequestBody(imageBytes, mimeType, accounts);
+      final body = buildReceiptRequestBody(
+        imageBytes,
+        mimeType,
+        accounts,
+        categoryTree: categoryTree,
+      );
       final response = await _client
           .post(
             generateContentUri,
@@ -203,16 +278,25 @@ class GeminiAiService {
       }
 
       final bodyText = utf8.decode(response.bodyBytes, allowMalformed: true);
-      final parsed = parseReceiptResponseJson(bodyText, accounts);
-      if (parsed.isEmpty) {
+      final parsedDoc = parseReceiptDocumentResponseJson(
+        bodyText,
+        accounts,
+        categoryTree: categoryTree,
+      );
+      if (parsedDoc.transactions.isEmpty) {
         return const AiParseResult(
           transactions: <GeminiParsedTransaction>[],
           usedGemini: false,
-          fallbackReason: 'Не удалось распознать итоговую сумму на чеке',
+          fallbackReason:
+              'Не удалось извлечь расходы с изображения. Попробуйте более четкое фото или скриншот.',
         );
       }
 
-      return AiParseResult(transactions: parsed, usedGemini: true);
+      return AiParseResult(
+        transactions: parsedDoc.transactions,
+        usedGemini: true,
+        documentKind: parsedDoc.documentKind,
+      );
     } catch (_) {
       return const AiParseResult(
         transactions: <GeminiParsedTransaction>[],
@@ -288,8 +372,9 @@ class GeminiAiService {
   /// Разбирает полный JSON-ответ Gemini API с одной или несколькими транзакциями.
   static List<GeminiParsedTransaction> parseTransactionsResponseJson(
     String rawResponseBody,
-    List<Account> accounts,
-  ) {
+    List<Account> accounts, {
+    Map<String, List<String>>? categoryTree,
+  }) {
     final structuredJson = _extractStructuredJsonText(rawResponseBody);
     if (structuredJson == null) return const <GeminiParsedTransaction>[];
 
@@ -297,6 +382,8 @@ class GeminiAiService {
     List<dynamic> rawItems;
     if (decoded is Map<String, dynamic> && decoded['transactions'] is List) {
       rawItems = decoded['transactions'] as List<dynamic>;
+    } else if (decoded is Map<String, dynamic> && decoded['items'] is List) {
+      rawItems = decoded['items'] as List<dynamic>;
     } else if (decoded is List<dynamic>) {
       rawItems = decoded;
     } else if (decoded is Map<String, dynamic> && decoded['amount'] != null) {
@@ -308,7 +395,11 @@ class GeminiAiService {
     final result = <GeminiParsedTransaction>[];
     for (final item in rawItems) {
       if (item is! Map<String, dynamic>) continue;
-      final parsed = _mapTransactionObject(item, accounts);
+      final parsed = _mapTransactionObject(
+        item,
+        accounts,
+        categoryTree: categoryTree,
+      );
       if (parsed != null) {
         result.add(parsed);
       }
@@ -316,21 +407,86 @@ class GeminiAiService {
     return result;
   }
 
-  /// Разбирает JSON-ответ Gemini Vision для одного фискального чека.
-  static List<GeminiParsedTransaction> parseReceiptResponseJson(
+  /// Разбирает JSON-ответ Gemini Vision для товарного чека или банковской выписки
+  /// с определением типа документа и извлечением массива распознанных расходов.
+  static ({
+    ReceiptDocumentKind documentKind,
+    List<GeminiParsedTransaction> transactions,
+  }) parseReceiptDocumentResponseJson(
     String rawResponseBody,
-    List<Account> accounts,
-  ) {
+    List<Account> accounts, {
+    Map<String, List<String>>? categoryTree,
+  }) {
     final structuredJson = _extractStructuredJsonText(rawResponseBody);
-    if (structuredJson == null) return const <GeminiParsedTransaction>[];
+    if (structuredJson == null) {
+      return (
+        documentKind: ReceiptDocumentKind.unknown,
+        transactions: const <GeminiParsedTransaction>[],
+      );
+    }
 
     final decoded = jsonDecode(structuredJson);
-    if (decoded is Map<String, dynamic>) {
-      if (decoded['transactions'] is List) {
-        return parseTransactionsResponseJson(rawResponseBody, accounts);
+
+    // 1. Корневой JSON-массив: [{title, amount, currency, category, subCategory, date}]
+    if (decoded is List<dynamic>) {
+      final result = <GeminiParsedTransaction>[];
+      for (final item in decoded) {
+        if (item is! Map<String, dynamic>) continue;
+        final normalized = <String, dynamic>{
+          ...item,
+          if (item['type'] == null) 'type': 'expense',
+        };
+        final tx = _mapTransactionObject(
+          normalized,
+          accounts,
+          categoryTree: categoryTree,
+        );
+        if (tx != null) result.add(tx);
       }
+      return (
+        documentKind: result.length > 1
+            ? ReceiptDocumentKind.receipt
+            : ReceiptDocumentKind.unknown,
+        transactions: result,
+      );
+    }
+
+    if (decoded is Map<String, dynamic>) {
+      final kind = ReceiptDocumentKind.fromRaw(
+        (decoded['documentType'] as String?) ??
+            (decoded['document_type'] as String?),
+      );
+
+      // 2. Новый структурированный формат: {documentType, items: [...]} или {transactions: [...]}
+      final listRaw = decoded['items'] ?? decoded['transactions'];
+      if (listRaw is List<dynamic>) {
+        final result = <GeminiParsedTransaction>[];
+        for (final item in listRaw) {
+          if (item is! Map<String, dynamic>) continue;
+          final normalized = <String, dynamic>{
+            ...item,
+            if (item['type'] == null) 'type': 'expense',
+          };
+          final tx = _mapTransactionObject(
+            normalized,
+            accounts,
+            categoryTree: categoryTree,
+          );
+          if (tx != null) result.add(tx);
+        }
+        return (
+          documentKind: kind == ReceiptDocumentKind.unknown
+              ? ReceiptDocumentKind.receipt
+              : kind,
+          transactions: result,
+        );
+      }
+
+      // 3. Обратная совместимость со старым одиночным форматом чека.
       final merchant = (decoded['merchant'] as String?)?.trim();
-      final desc = (decoded['description'] as String?)?.trim();
+      final desc = ((decoded['title'] as String?) ??
+              (decoded['description'] as String?))
+          ?.trim();
       final combinedDesc = (merchant != null && merchant.isNotEmpty)
           ? (desc != null && desc.isNotEmpty && desc != merchant
               ? 'Чек: $merchant ($desc)'
@@ -342,12 +498,38 @@ class GeminiAiService {
         'type': 'expense',
         'description': combinedDesc,
       };
-      final tx = _mapTransactionObject(normalized, accounts);
-      return tx != null
-          ? <GeminiParsedTransaction>[tx]
-          : const <GeminiParsedTransaction>[];
+      final tx = _mapTransactionObject(
+        normalized,
+        accounts,
+        categoryTree: categoryTree,
+      );
+      return (
+        documentKind: kind == ReceiptDocumentKind.unknown
+            ? ReceiptDocumentKind.receipt
+            : kind,
+        transactions: tx != null
+            ? <GeminiParsedTransaction>[tx]
+            : const <GeminiParsedTransaction>[],
+      );
     }
-    return const <GeminiParsedTransaction>[];
+
+    return (
+      documentKind: ReceiptDocumentKind.unknown,
+      transactions: const <GeminiParsedTransaction>[],
+    );
+  }
+
+  /// Разбирает JSON-ответ Gemini Vision для чека/выписки и возвращает список транзакций.
+  static List<GeminiParsedTransaction> parseReceiptResponseJson(
+    String rawResponseBody,
+    List<Account> accounts, {
+    Map<String, List<String>>? categoryTree,
+  }) {
+    return parseReceiptDocumentResponseJson(
+      rawResponseBody,
+      accounts,
+      categoryTree: categoryTree,
+    ).transactions;
   }
 
   /// Извлекает JSON-строку из `candidates[0].content.parts[*].text` (или возвращает исходный JSON).
@@ -394,13 +576,16 @@ class GeminiAiService {
 
   static GeminiParsedTransaction? _mapTransactionObject(
     Map<String, dynamic> map,
-    List<Account> accounts,
-  ) {
+    List<Account> accounts, {
+    Map<String, List<String>>? categoryTree,
+  }) {
     final rawAmount = map['amount'];
-    final amount = rawAmount is num
+    final parsedAmount = rawAmount is num
         ? rawAmount.toDouble()
         : double.tryParse(rawAmount?.toString().replaceAll(',', '.') ?? '');
-    if (amount == null || amount <= 0) return null;
+    if (parsedAmount == null) return null;
+    final amount = parsedAmount.abs();
+    if (amount <= 0) return null;
 
     final type = _parseTransactionType(map['type'] as String?);
     final currency = ChampCurrency.fromCode(map['currency'] as String?);
@@ -434,12 +619,31 @@ class GeminiAiService {
     }
 
     final rawCategory = (map['category'] as String?)?.trim();
-    final category = _normalizeCategory(rawCategory, type);
+    final category = _normalizeCategory(
+      rawCategory,
+      type,
+      categoryTree: categoryTree,
+    );
 
+    final rawSubCategory = ((map['subCategory'] as String?) ??
+            (map['sub_category'] as String?) ??
+            (map['subcategory'] as String?))
+        ?.trim();
+    final subCategory = _normalizeSubCategory(
+      rawSubCategory,
+      category,
+      categoryTree: categoryTree,
+    );
+
+    final rawTitle = (map['title'] as String?)?.trim();
     final rawDescription = (map['description'] as String?)?.trim();
-    final description = (rawDescription != null && rawDescription.isNotEmpty)
-        ? rawDescription
-        : category;
+    final description = (rawTitle != null && rawTitle.isNotEmpty)
+        ? rawTitle
+        : (rawDescription != null && rawDescription.isNotEmpty)
+            ? rawDescription
+            : (subCategory != null && subCategory.isNotEmpty
+                ? '$category ($subCategory)'
+                : category);
 
     final rawDate = (map['date'] as String?)?.trim();
     final validDate =
@@ -454,6 +658,7 @@ class GeminiAiService {
       accountId: account.id,
       toAccountId: toAccountId,
       category: category,
+      subCategory: subCategory,
       description: description,
       date: validDate,
     );
@@ -470,26 +675,74 @@ class GeminiAiService {
     return TransactionType.expense;
   }
 
-  static String _normalizeCategory(String? raw, TransactionType type) {
+  static String _normalizeCategory(
+    String? raw,
+    TransactionType type, {
+    Map<String, List<String>>? categoryTree,
+  }) {
     if (raw != null && raw.isNotEmpty) {
-      final all = <String>[
+      final tree = categoryTree ?? kDefaultExpenseCategoryTree;
+      final all = <String>{
+        ...tree.keys,
         ...kExpenseCategories,
         ...kIncomeCategories,
+        'Цели',
         'Накопления',
         'Перевод',
-      ];
+      };
       for (final candidate in all) {
         if (candidate.toLowerCase() == raw.toLowerCase()) {
           return candidate;
         }
       }
-      return raw;
+      return _capitalizeFirst(raw);
     }
     return switch (type) {
       TransactionType.income => 'Зарплата / Фриланс',
       TransactionType.transfer => 'Перевод',
       TransactionType.expense => 'Другое',
     };
+  }
+
+  static String? _normalizeSubCategory(
+    String? raw,
+    String category, {
+    Map<String, List<String>>? categoryTree,
+  }) {
+    if (raw == null || raw.trim().isEmpty) return null;
+    final cleaned = raw.trim();
+    if (cleaned.toLowerCase() == 'null' || cleaned == '-') return null;
+
+    final tree = categoryTree ?? kDefaultExpenseCategoryTree;
+    final existing = tree[category] ?? const <String>[];
+    for (final candidate in existing) {
+      if (candidate.toLowerCase() == cleaned.toLowerCase()) {
+        return candidate;
+      }
+    }
+    return _capitalizeFirst(cleaned);
+  }
+
+  static String _capitalizeFirst(String input) {
+    if (input.isEmpty) return input;
+    return input[0].toUpperCase() + input.substring(1);
+  }
+
+  static String _formatCategoryTreeForPrompt(
+    Map<String, List<String>>? categoryTree,
+  ) {
+    final tree = (categoryTree != null && categoryTree.isNotEmpty)
+        ? categoryTree
+        : kDefaultExpenseCategoryTree;
+    final lines = <String>[];
+    tree.forEach((category, subCategories) {
+      if (subCategories.isEmpty) {
+        lines.add('- $category');
+      } else {
+        lines.add('- $category: ${subCategories.join(', ')}');
+      }
+    });
+    return lines.join('\n');
   }
 
   static Account _resolveAccount({
@@ -502,7 +755,7 @@ class GeminiAiService {
         id: 'mono_black',
         name: 'Monobank Black',
         bank: 'monobank',
-        type: AccountType.card,
+        type: AccountType.credit,
         currency: ChampCurrency.uah,
         balance: 0,
       );
@@ -584,8 +837,9 @@ class GeminiAiService {
 
   Map<String, dynamic> _buildTextRequestBody(
     String text,
-    List<Account> accounts,
-  ) {
+    List<Account> accounts, {
+    Map<String, List<String>>? categoryTree,
+  }) {
     final today = MoneyFormatter.formatIsoDate(DateTime.now());
     final accountsDesc = accounts
         .map(
@@ -593,6 +847,7 @@ class GeminiAiService {
               'id="${a.id}", name="${a.name}", bank="${a.bank}", currency="${a.currency.code}", type="${a.type.name}"',
         )
         .join('\n');
+    final categoriesDesc = _formatCategoryTreeForPrompt(categoryTree);
 
     final prompt = '''
 Ты финансовый AI-парсер приложения CHAMP Finance.
@@ -602,11 +857,14 @@ class GeminiAiService {
 Доступные счета пользователя:
 $accountsDesc
 
-Категории расходов: ${kExpenseCategories.join(', ')}.
+Дерево разделов и подразделов расходов пользователя:
+$categoriesDesc
+
 Категории доходов: ${kIncomeCategories.join(', ')}.
 
 Правила:
 - Если во фразе несколько трат/доходов/переводов (например «Кофе 125 грн моно черная и такси 210 грн приват»), верни каждую операцию отдельным элементом массива transactions.
+- Для расходов подбирай раздел (category) и подраздел (subCategory) в первую очередь из дерева пользователя; если подходящего подраздела нет, предложи лаконичный новый подраздел на русском языке.
 - Выбирай accountId строго из списка доступных счетов. Если счет не указан явно, используй mono_black для UAH, cash_eur для EUR, whitebit_usdt для USDT.
 - Описание (description) пиши кратко на русском/украинском языке.
 - Валюта строго одна из: UAH, USD, EUR, USDT.
@@ -645,6 +903,7 @@ $accountsDesc
                     'enum': <String>['expense', 'income', 'transfer'],
                   },
                   'category': <String, dynamic>{'type': 'STRING'},
+                  'subCategory': <String, dynamic>{'type': 'STRING'},
                   'accountId': <String, dynamic>{'type': 'STRING'},
                   'accountName': <String, dynamic>{'type': 'STRING'},
                   'toAccountId': <String, dynamic>{'type': 'STRING'},
@@ -668,24 +927,43 @@ $accountsDesc
     };
   }
 
-  Map<String, dynamic> _buildReceiptRequestBody(
+  /// Формирует тело мультимодального запроса в Gemini Vision (`gemini-2.5-flash`)
+  /// для распознавания фото товарных чеков (с группировкой по подразделам) и скриншотов выписок.
+  static Map<String, dynamic> buildReceiptRequestBody(
     Uint8List imageBytes,
     String mimeType,
-    List<Account> accounts,
-  ) {
+    List<Account> accounts, {
+    Map<String, List<String>>? categoryTree,
+  }) {
     final today = MoneyFormatter.formatIsoDate(DateTime.now());
     final accountsDesc = accounts
         .map((a) => 'id="${a.id}", name="${a.name}", currency="${a.currency.code}"')
         .join('\n');
+    final categoriesDesc = _formatCategoryTreeForPrompt(categoryTree);
 
     final prompt = '''
-Распознай фискальный чек на изображении для CHAMP Finance.
+Ты финансовый AI-аналитик изображений приложения CHAMP Finance.
+Проанализируй прикреплённое изображение (base64) и извлеки ВСЕ расходы в строгий JSON.
 Сегодняшняя дата: $today.
-Доступные счета:
-$accountsDesc
-Категории расходов: ${kExpenseCategories.join(', ')}.
 
-Извлеки итоговую сумму к оплате (amount), валюту (UAH/USD/EUR/USDT), название магазина (merchant), краткое описание покупок (description), категорию (category), дату чека YYYY-MM-DD (date) и подходящий счет (accountId, по умолчанию mono_black для UAH).
+Доступные счета пользователя:
+$accountsDesc
+
+Текущие разделы и подразделы расходов пользователя:
+$categoriesDesc
+
+Инструкции по типу документа:
+1. Определи тип изображения (`documentType`):
+   - `receipt` — если это фото/скан товарного или фискального чека (супермаркет, аптека, кофейня, АЗС и т.д.).
+     В этом случае разбери товарные позиции чека и СГРУППИРУЙ однородные товары по подразделам внутри раздела (например: «Продукты» -> «Мясо и птица», «Продукты» -> «Кофе и напитки», «Продукты» -> «Молочные продукты»), учитывая скидки так, чтобы сумма групп соответствовала итогу чека. В поле `title` укажи краткое название магазина и группы товаров (например: «Сільпо: курица, говядина»).
+   - `bank_statement` — если это скриншот банковской выписки / истории операций (Monobank, ПриватБанк, Revolut и др.).
+     В этом случае извлеки КАЖДУЮ расходную операцию отдельной записью: дату (`YYYY-MM-DD`), сумму (положительным числом), валюту (`UAH`/`USD`/`EUR`/`USDT`), название мерчанта/операции (`title`), раздел (`category`) и подраздел (`subCategory`). Входящие пополнения и заголовки интерфейса не включай.
+
+Правила категоризации:
+- В первую очередь используй существующие разделы и подразделы пользователя из списка выше.
+- Если среди существующих нет подходящего подраздела, создай новый лаконичный и логичный подраздел на русском языке (1–3 слова).
+- Если на изображении виден банк/карта (например Monobank Black или ПриватБанк), подбери подходящий `accountId` из списка счетов, иначе `mono_black` для UAH.
+- Дату приводи строго к формату `YYYY-MM-DD`; если год не указан, используй текущий год из сегодняшней даты ($today).
 ''';
 
     return <String, dynamic>{
@@ -708,24 +986,38 @@ $accountsDesc
         'responseSchema': <String, dynamic>{
           'type': 'OBJECT',
           'properties': <String, dynamic>{
-            'amount': <String, dynamic>{'type': 'NUMBER'},
-            'currency': <String, dynamic>{
+            'documentType': <String, dynamic>{
               'type': 'STRING',
-              'enum': <String>['UAH', 'USD', 'EUR', 'USDT'],
+              'enum': <String>['receipt', 'bank_statement'],
             },
-            'merchant': <String, dynamic>{'type': 'STRING'},
-            'description': <String, dynamic>{'type': 'STRING'},
-            'category': <String, dynamic>{'type': 'STRING'},
-            'date': <String, dynamic>{'type': 'STRING'},
-            'accountId': <String, dynamic>{'type': 'STRING'},
+            'items': <String, dynamic>{
+              'type': 'ARRAY',
+              'items': <String, dynamic>{
+                'type': 'OBJECT',
+                'properties': <String, dynamic>{
+                  'title': <String, dynamic>{'type': 'STRING'},
+                  'amount': <String, dynamic>{'type': 'NUMBER'},
+                  'currency': <String, dynamic>{
+                    'type': 'STRING',
+                    'enum': <String>['UAH', 'USD', 'EUR', 'USDT'],
+                  },
+                  'category': <String, dynamic>{'type': 'STRING'},
+                  'subCategory': <String, dynamic>{'type': 'STRING'},
+                  'date': <String, dynamic>{'type': 'STRING'},
+                  'accountId': <String, dynamic>{'type': 'STRING'},
+                },
+                'required': <String>[
+                  'title',
+                  'amount',
+                  'currency',
+                  'category',
+                  'subCategory',
+                  'date',
+                ],
+              },
+            },
           },
-          'required': <String>[
-            'amount',
-            'currency',
-            'merchant',
-            'description',
-            'category',
-          ],
+          'required': <String>['documentType', 'items'],
         },
       },
     };

@@ -7,6 +7,7 @@ import '../../../core/theme/champ_widgets.dart';
 import '../../../core/utils/money_formatter.dart';
 import '../../../models/models.dart';
 import '../../../services/champ_state_provider.dart';
+import '../../smart_input/receipt_scanner_dialog.dart';
 
 Future<T?> _showChampModal<T>(BuildContext context, Widget child) {
   return showDialog<T>(
@@ -84,7 +85,7 @@ class _FieldLabel extends StatelessWidget {
   }
 }
 
-/// 1. Modal for adding Expense or Income.
+/// 1. Модальное окно добавления Расхода или Дохода (с загрузкой чека/выписки и подразделами).
 Future<void> showAddTransactionModal(
   BuildContext context, {
   required TransactionType type,
@@ -114,6 +115,7 @@ class _AddTransactionFormState extends ConsumerState<_AddTransactionForm> {
   final _formKey = GlobalKey<FormState>();
   final _amountCtrl = TextEditingController();
   final _descCtrl = TextEditingController();
+  final _subCatCtrl = TextEditingController();
   final _dateCtrl = TextEditingController(
     text: MoneyFormatter.formatIsoDate(DateTime.now()),
   );
@@ -121,24 +123,57 @@ class _AddTransactionFormState extends ConsumerState<_AddTransactionForm> {
   late String _accountId;
   late String _category;
 
-  List<String> get _categories => widget.type == TransactionType.expense
-      ? kExpenseCategories
-      : kIncomeCategories;
+  List<String> _resolveCategories(ChampAppState state) {
+    return widget.type == TransactionType.expense
+        ? state.expenseCategoryNames
+        : kIncomeCategories;
+  }
 
   @override
   void initState() {
     super.initState();
-    final accounts = ref.read(champStateProvider).accounts;
-    _accountId = accounts.isNotEmpty ? accounts.first.id : 'mono_black';
-    _category = _categories.first;
+    final state = ref.read(champStateProvider);
+    _accountId =
+        state.accounts.isNotEmpty ? state.accounts.first.id : 'mono_black';
+    final cats = _resolveCategories(state);
+    _category = cats.isNotEmpty ? cats.first : 'Другое';
   }
 
   @override
   void dispose() {
     _amountCtrl.dispose();
     _descCtrl.dispose();
+    _subCatCtrl.dispose();
     _dateCtrl.dispose();
     super.dispose();
+  }
+
+  Future<void> _openReceiptOrStatementScanner() async {
+    final scanResult = await ReceiptScannerDialog.show(
+      context,
+      initialAccountId: _accountId,
+      onOpenAiSettings: () => showAiSettingsModal(
+        context,
+        onNotify: widget.onNotify,
+      ),
+    );
+    if (scanResult == null || !mounted || scanResult.transactions.isEmpty) {
+      return;
+    }
+
+    final added = ref.read(champStateProvider.notifier).addBatchTransactions(
+          scanResult.transactions,
+          overrideAccountId: scanResult.selectedAccountId ?? _accountId,
+        );
+    if (!mounted) return;
+    Navigator.of(context).pop();
+    if (added > 0) {
+      final prefix =
+          scanResult.usedGeminiVision ? 'Gemini Vision' : 'Скан документа';
+      widget.onNotify(
+        '$prefix: добавлено расходов ($added) • ${scanResult.documentKind.label}',
+      );
+    }
   }
 
   void _submit() {
@@ -147,11 +182,16 @@ class _AddTransactionFormState extends ConsumerState<_AddTransactionForm> {
         double.tryParse(_amountCtrl.text.trim().replaceAll(',', '.')) ?? 0;
     if (amount <= 0) return;
 
+    final rawSub = _subCatCtrl.text.trim();
     final feedback = ref.read(champStateProvider.notifier).addTransaction(
           type: widget.type,
           accountId: _accountId,
           amount: amount,
           category: _category,
+          subCategory: (widget.type == TransactionType.expense &&
+                  rawSub.isNotEmpty)
+              ? rawSub
+              : null,
           description: _descCtrl.text.trim(),
           date: _dateCtrl.text.trim(),
         );
@@ -169,7 +209,15 @@ class _AddTransactionFormState extends ConsumerState<_AddTransactionForm> {
   @override
   Widget build(BuildContext context) {
     final c = context.champColors;
-    final accounts = ref.watch(champStateProvider).accounts;
+    final state = ref.watch(champStateProvider);
+    final accounts = state.accounts;
+    final isExpense = widget.type == TransactionType.expense;
+    final categories = _resolveCategories(state);
+    if (!categories.contains(_category)) {
+      _category = categories.isNotEmpty ? categories.first : 'Другое';
+    }
+    final subSuggestions =
+        isExpense ? state.subCategoriesFor(_category) : const <String>[];
 
     return Form(
       key: _formKey,
@@ -178,14 +226,47 @@ class _AddTransactionFormState extends ConsumerState<_AddTransactionForm> {
         mainAxisSize: MainAxisSize.min,
         children: <Widget>[
           _ModalHeader(
-            title: widget.type == TransactionType.expense
-                ? 'Добавить расход'
-                : 'Добавить доход',
+            title: isExpense ? 'Добавить расход' : 'Добавить доход',
           ),
-          const SizedBox(height: 16),
+
+          // Заметная монохромная кнопка мультимодального сканера чека / выписки
+          if (isExpense) ...[
+            const SizedBox(height: 12),
+            ChampOutlineButton(
+              onPressed: _openReceiptOrStatementScanner,
+              minHeight: 44,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: <Widget>[
+                  Icon(
+                    Icons.document_scanner_outlined,
+                    size: 16,
+                    color: c.textPrimary,
+                  ),
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: Text(
+                      'Загрузить чек / скрин выписки',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ChampTypography.mono(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w700,
+                        color: c.textPrimary,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+
+          const SizedBox(height: 14),
           const _FieldLabel('Счет'),
           DropdownButtonFormField<String>(
             value: _accountId,
+            isExpanded: true,
             dropdownColor: c.bgPrimary,
             style: ChampTypography.mono(fontSize: 13, color: c.textPrimary),
             items: accounts
@@ -237,13 +318,13 @@ class _AddTransactionFormState extends ConsumerState<_AddTransactionForm> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
-                    const _FieldLabel('Категория'),
+                    const _FieldLabel('Раздел'),
                     DropdownButtonFormField<String>(
                       value: _category,
                       isExpanded: true,
                       dropdownColor: c.bgPrimary,
                       style: TextStyle(fontSize: 13, color: c.textPrimary),
-                      items: _categories
+                      items: categories
                           .map(
                             (cat) => DropdownMenuItem<String>(
                               value: cat,
@@ -252,7 +333,12 @@ class _AddTransactionFormState extends ConsumerState<_AddTransactionForm> {
                           )
                           .toList(),
                       onChanged: (v) {
-                        if (v != null) setState(() => _category = v);
+                        if (v != null) {
+                          setState(() {
+                            _category = v;
+                            _subCatCtrl.clear();
+                          });
+                        }
                       },
                     ),
                   ],
@@ -260,6 +346,91 @@ class _AddTransactionFormState extends ConsumerState<_AddTransactionForm> {
               ),
             ],
           ),
+
+          // Поле подраздела и компактная горизонтальная лента быстрых чипов
+          if (isExpense) ...[
+            const SizedBox(height: 14),
+            Row(
+              children: <Widget>[
+                const Expanded(
+                  child: _FieldLabel('Подраздел (опционально)'),
+                ),
+                const SizedBox(width: 8),
+                InkWell(
+                  onTap: () => showCategoriesManagerModal(
+                    context,
+                    onNotify: widget.onNotify,
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.only(bottom: 6),
+                    child: Text(
+                      'Настроить',
+                      style: ChampTypography.mono(
+                        fontSize: 10.5,
+                        color: c.textPrimary,
+                      ).copyWith(
+                        decoration: TextDecoration.underline,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            TextFormField(
+              controller: _subCatCtrl,
+              onChanged: (_) => setState(() {}),
+              style: TextStyle(fontSize: 13.5, color: c.textPrimary),
+              decoration: const InputDecoration(
+                hintText: 'Например: Мясо и птица, Кофе, Такси...',
+              ),
+            ),
+            if (subSuggestions.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              SizedBox(
+                height: 26,
+                child: ListView.separated(
+                  scrollDirection: Axis.horizontal,
+                  itemCount: subSuggestions.length,
+                  separatorBuilder: (_, __) => const SizedBox(width: 6),
+                  itemBuilder: (context, idx) {
+                    final sub = subSuggestions[idx];
+                    final isSelected = _subCatCtrl.text.trim().toLowerCase() ==
+                        sub.toLowerCase();
+                    return InkWell(
+                      onTap: () {
+                        setState(() {
+                          _subCatCtrl.text = sub;
+                        });
+                      },
+                      borderRadius: BorderRadius.circular(5),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 4,
+                        ),
+                        decoration: BoxDecoration(
+                          color: isSelected ? c.accentBg : c.bgSecondary,
+                          borderRadius: BorderRadius.circular(5),
+                          border: Border.all(
+                            color: isSelected ? c.accentBg : c.border,
+                          ),
+                        ),
+                        alignment: Alignment.center,
+                        child: Text(
+                          sub,
+                          style: ChampTypography.mono(
+                            fontSize: 10.5,
+                            color: isSelected ? c.accentText : c.textSecondary,
+                          ),
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ),
+            ],
+          ],
+
           const SizedBox(height: 14),
           const _FieldLabel('Описание'),
           TextFormField(
@@ -2143,4 +2314,297 @@ Future<bool?> showDeleteGoalConfirmModal(
       },
     ),
   );
+}
+
+/// 11. Модальное окно управления двухуровневыми разделами и подразделами расходов.
+Future<void> showCategoriesManagerModal(
+  BuildContext context, {
+  required ValueChanged<String> onNotify,
+}) {
+  return _showChampModal<void>(
+    context,
+    _CategoriesManagerForm(onNotify: onNotify),
+  );
+}
+
+class _CategoriesManagerForm extends ConsumerStatefulWidget {
+  const _CategoriesManagerForm({required this.onNotify});
+
+  final ValueChanged<String> onNotify;
+
+  @override
+  ConsumerState<_CategoriesManagerForm> createState() =>
+      _CategoriesManagerFormState();
+}
+
+class _CategoriesManagerFormState
+    extends ConsumerState<_CategoriesManagerForm> {
+  final _newCategoryCtrl = TextEditingController();
+  final _newSubCategoryCtrl = TextEditingController();
+  late String _selectedCategory;
+
+  @override
+  void initState() {
+    super.initState();
+    final cats = ref.read(champStateProvider).expenseCategoryNames;
+    _selectedCategory = cats.isNotEmpty ? cats.first : 'Продукты';
+  }
+
+  @override
+  void dispose() {
+    _newCategoryCtrl.dispose();
+    _newSubCategoryCtrl.dispose();
+    super.dispose();
+  }
+
+  void _addCategory() {
+    final name = _newCategoryCtrl.text.trim();
+    if (name.isEmpty) return;
+    final ok = ref.read(champStateProvider.notifier).addExpenseCategory(name);
+    if (ok) {
+      setState(() {
+        _selectedCategory = name;
+        _newCategoryCtrl.clear();
+      });
+      widget.onNotify('Раздел «$name» сохранён');
+    }
+  }
+
+  void _addSubCategory() {
+    final sub = _newSubCategoryCtrl.text.trim();
+    if (sub.isEmpty) return;
+    final ok = ref.read(champStateProvider.notifier).addExpenseSubCategory(
+          _selectedCategory,
+          sub,
+        );
+    if (ok) {
+      _newSubCategoryCtrl.clear();
+      widget.onNotify('Подраздел «$sub» добавлен в «$_selectedCategory»');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.champColors;
+    final state = ref.watch(champStateProvider);
+    final notifier = ref.read(champStateProvider.notifier);
+    final categories = state.expenseCategoryNames;
+    if (!categories.contains(_selectedCategory)) {
+      _selectedCategory = categories.isNotEmpty ? categories.first : 'Другое';
+    }
+    final currentSubs = state.subCategoriesFor(_selectedCategory);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        const _ModalHeader(title: 'Разделы и подразделы'),
+        const SizedBox(height: 6),
+        Text(
+          'ИИ при анализе чеков и выписок в первую очередь распределяет траты по вашим разделам и подразделам.',
+          style: TextStyle(fontSize: 11.5, height: 1.4, color: c.textSecondary),
+        ),
+        const SizedBox(height: 14),
+
+        // Создание нового раздела
+        const _FieldLabel('НОВЫЙ РАЗДЕЛ'),
+        Row(
+          children: <Widget>[
+            Expanded(
+              child: TextField(
+                controller: _newCategoryCtrl,
+                onSubmitted: (_) => _addCategory(),
+                style: TextStyle(fontSize: 13, color: c.textPrimary),
+                decoration: const InputDecoration(
+                  hintText: 'Например: Питомцы, Обучение...',
+                  isDense: true,
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            ChampOutlineButton(
+              onPressed: _addCategory,
+              minHeight: 40,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              child: Text(
+                '+ Раздел',
+                style: ChampTypography.mono(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  color: c.textPrimary,
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 16),
+
+        // Выбор раздела для просмотра и добавления подразделов
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: <Widget>[
+            const _FieldLabel('ВЫБРАННЫЙ РАЗДЕЛ'),
+            if (_selectedCategory != 'Другое')
+              InkWell(
+                onTap: () {
+                  final toRemove = _selectedCategory;
+                  notifier.deleteExpenseCategory(toRemove);
+                  widget.onNotify('Раздел «$toRemove» удалён');
+                },
+                child: Padding(
+                  padding: const EdgeInsets.only(bottom: 6),
+                  child: Text(
+                    'Удалить раздел',
+                    style: ChampTypography.mono(
+                      fontSize: 10,
+                      color: c.textSecondary,
+                    ).copyWith(decoration: TextDecoration.underline),
+                  ),
+                ),
+              ),
+          ],
+        ),
+        DropdownButtonFormField<String>(
+          value: _selectedCategory,
+          isExpanded: true,
+          dropdownColor: c.bgPrimary,
+          style: TextStyle(fontSize: 13, color: c.textPrimary),
+          items: categories
+              .map(
+                (cat) => DropdownMenuItem<String>(
+                  value: cat,
+                  child: Text(
+                    '$cat (${state.subCategoriesFor(cat).length})',
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              )
+              .toList(),
+          onChanged: (v) {
+            if (v != null) setState(() => _selectedCategory = v);
+          },
+        ),
+        const SizedBox(height: 12),
+
+        // Добавление подраздела в выбранный раздел
+        const _FieldLabel('НОВЫЙ ПОДРАЗДЕЛ'),
+        Row(
+          children: <Widget>[
+            Expanded(
+              child: TextField(
+                controller: _newSubCategoryCtrl,
+                onSubmitted: (_) => _addSubCategory(),
+                style: TextStyle(fontSize: 13, color: c.textPrimary),
+                decoration: const InputDecoration(
+                  hintText: 'Например: Мясо и птица, Кофе...',
+                  isDense: true,
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            ChampPrimaryButton(
+              onPressed: _addSubCategory,
+              minHeight: 40,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              child: Text(
+                '+ Добавить',
+                style: ChampTypography.mono(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  color: c.accentText,
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 14),
+
+        // Список подразделов выбранного раздела
+        Text(
+          'ПОДРАЗДЕЛЫ «${_selectedCategory.toUpperCase()}» (${currentSubs.length})',
+          style: ChampTypography.mono(fontSize: 10, color: c.textSecondary),
+        ),
+        const SizedBox(height: 8),
+        if (currentSubs.isEmpty)
+          Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: c.bgSecondary,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: c.border),
+            ),
+            child: Text(
+              'В этом разделе пока нет подразделов — добавьте свой или позвольте ИИ создать их автоматически при скане чека.',
+              style: TextStyle(fontSize: 11.5, color: c.textSecondary),
+            ),
+          )
+        else
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: <Widget>[
+              for (final sub in currentSubs)
+                Container(
+                  padding: const EdgeInsets.only(
+                    left: 9,
+                    right: 4,
+                    top: 4,
+                    bottom: 4,
+                  ),
+                  decoration: BoxDecoration(
+                    color: c.bgSecondary,
+                    borderRadius: BorderRadius.circular(6),
+                    border: Border.all(color: c.border),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      Text(
+                        sub,
+                        style: ChampTypography.mono(
+                          fontSize: 11,
+                          color: c.textPrimary,
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      InkWell(
+                        onTap: () {
+                          notifier.deleteExpenseSubCategory(
+                            _selectedCategory,
+                            sub,
+                          );
+                        },
+                        borderRadius: BorderRadius.circular(4),
+                        child: Padding(
+                          padding: const EdgeInsets.all(2),
+                          child: Icon(
+                            Icons.close_rounded,
+                            size: 13,
+                            color: c.textSecondary,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+            ],
+          ),
+        const SizedBox(height: 18),
+        Align(
+          alignment: Alignment.centerRight,
+          child: ChampOutlineButton(
+            onPressed: () => Navigator.of(context).pop(),
+            minHeight: 38,
+            child: Text(
+              'Готово',
+              style: ChampTypography.mono(
+                fontSize: 11.5,
+                color: c.textPrimary,
+              ),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
 }
