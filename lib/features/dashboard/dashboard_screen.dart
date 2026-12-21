@@ -352,7 +352,8 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
   }
 }
 
-/// Строго монохромная фиксированная нижняя панель навигации для мобильных экранов (< 768px).
+/// Ультракомпактный монохромный док-бар для мобильных экранов (`width < 768`).
+/// Высота контента — 42 px, иконка и подпись в одну строку, плотное прижатие к нижнему краю.
 class _ChampBottomNavBar extends StatelessWidget {
   const _ChampBottomNavBar({
     required this.currentIndex,
@@ -365,16 +366,20 @@ class _ChampBottomNavBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.champColors;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final bgColor = isDark ? const Color(0xFF000000) : c.bgPrimary;
+    final topBorderColor = isDark ? const Color(0xFF1F1F1F) : c.border;
 
     return Container(
       decoration: BoxDecoration(
-        color: c.bgPrimary,
-        border: Border(top: BorderSide(color: c.border)),
+        color: bgColor,
+        border: Border(top: BorderSide(color: topBorderColor, width: 1)),
       ),
       child: SafeArea(
         top: false,
+        minimum: const EdgeInsets.only(bottom: 2),
         child: SizedBox(
-          height: 60,
+          height: 42,
           child: Row(
             children: <Widget>[
               _BottomNavItem(
@@ -429,42 +434,53 @@ class _BottomNavItem extends StatelessWidget {
     return Expanded(
       child: InkWell(
         onTap: onTap,
-        child: Stack(
-          alignment: Alignment.center,
-          children: <Widget>[
-            Positioned(
-              top: 0,
-              left: 24,
-              right: 24,
-              child: AnimatedContainer(
-                duration: const Duration(milliseconds: 180),
-                curve: Curves.easeOutCubic,
-                height: selected ? 2 : 0,
-                color: c.textPrimary,
+        child: SizedBox(
+          height: 42,
+          child: Stack(
+            alignment: Alignment.center,
+            children: <Widget>[
+              // Тонкий индикатор 2 px сверху над активной вкладкой.
+              Positioned(
+                top: 0,
+                left: 16,
+                right: 16,
+                child: AnimatedContainer(
+                  duration: const Duration(milliseconds: 160),
+                  curve: Curves.easeOutCubic,
+                  height: selected ? 2 : 0,
+                  color: c.textPrimary,
+                ),
               ),
-            ),
-            Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: <Widget>[
-                Icon(
-                  selected ? activeIcon : icon,
-                  size: 21,
-                  color: color,
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: <Widget>[
+                    Icon(
+                      selected ? activeIcon : icon,
+                      size: 16,
+                      color: color,
+                    ),
+                    const SizedBox(width: 5),
+                    Flexible(
+                      child: Text(
+                        label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: ChampTypography.mono(
+                          fontSize: 11,
+                          fontWeight:
+                              selected ? FontWeight.w600 : FontWeight.w400,
+                          color: color,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
-                const SizedBox(height: 4),
-                Text(
-                  label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: ChampTypography.mono(
-                    fontSize: 10.5,
-                    fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-                    color: color,
-                  ),
-                ),
-              ],
-            ),
-          ],
+              ),
+            ],
+          ),
         ),
       ),
     );
