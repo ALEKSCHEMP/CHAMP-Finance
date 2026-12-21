@@ -155,7 +155,7 @@ class ChampHeader extends ConsumerWidget {
               children: <Widget>[
                 Text(
                   'CHAMP',
-                  style: TextStyle(
+                  style: ChampTypography.brand(
                     fontSize: isCompact ? 15.5 : 17,
                     fontWeight: FontWeight.w800,
                     letterSpacing: -0.4,

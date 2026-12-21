@@ -96,6 +96,14 @@ extension ChampColorsContext on BuildContext {
 class ChampTypography {
   const ChampTypography._();
 
+  static const List<String> sansFallback = <String>[
+    'Inter',
+    'SF Pro Display',
+    'Roboto',
+    'Helvetica Neue',
+    'sans-serif',
+  ];
+
   static const List<String> monoFallback = <String>[
     'JetBrains Mono',
     'SF Mono',
@@ -103,6 +111,25 @@ class ChampTypography {
     'Roboto Mono',
     'monospace',
   ];
+
+  /// Единая геометрическая типографика бренда (`CHAMP`, `CHAMP FINANCE`)
+  /// без засечек для иконки, шапки дашборда и кинетической анимации разблокировки.
+  static TextStyle brand({
+    double fontSize = 26,
+    FontWeight fontWeight = FontWeight.w800,
+    Color? color,
+    double letterSpacing = 1.5,
+    double? height,
+  }) {
+    return TextStyle(
+      fontFamilyFallback: sansFallback,
+      fontSize: fontSize,
+      fontWeight: fontWeight,
+      color: color,
+      letterSpacing: letterSpacing,
+      height: height,
+    );
+  }
 
   static TextStyle mono({
     double fontSize = 12,

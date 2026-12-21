@@ -164,7 +164,7 @@ class _BiometricLockScreenState extends ConsumerState<BiometricLockScreen>
   }
 
   TextStyle _brandWordmarkStyle() {
-    return const TextStyle(
+    return ChampTypography.brand(
       fontSize: 26,
       fontWeight: FontWeight.w800,
       letterSpacing: 1.5,
