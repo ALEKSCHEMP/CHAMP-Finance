@@ -105,6 +105,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
 
     return Scaffold(
       backgroundColor: c.bgPrimary,
+      extendBody: isMobileNav,
       body: SafeArea(
         bottom: !isMobileNav,
         child: Column(
@@ -130,7 +131,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
             ),
             Expanded(
               child: SingleChildScrollView(
-                padding: const EdgeInsets.symmetric(vertical: 20),
+                padding: EdgeInsets.only(
+                  top: 20,
+                  bottom: isMobileNav ? 52 : 20,
+                ),
                 child: Center(
                   child: ConstrainedBox(
                     constraints: const BoxConstraints(maxWidth: 1280),
@@ -353,7 +357,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
 }
 
 /// Ультракомпактный монохромный док-бар для мобильных экранов (`width < 768`).
-/// Высота контента — 42 px, иконка и подпись в одну строку, плотное прижатие к нижнему краю.
+/// Без SafeArea снизу: общая высота 44 px, прижатие к физическому нижнему краю экрана iPhone.
 class _ChampBottomNavBar extends StatelessWidget {
   const _ChampBottomNavBar({
     required this.currentIndex,
@@ -371,40 +375,37 @@ class _ChampBottomNavBar extends StatelessWidget {
     final topBorderColor = isDark ? const Color(0xFF1F1F1F) : c.border;
 
     return Container(
+      height: 44,
       decoration: BoxDecoration(
         color: bgColor,
         border: Border(top: BorderSide(color: topBorderColor, width: 1)),
       ),
-      child: SafeArea(
-        top: false,
-        minimum: const EdgeInsets.only(bottom: 2),
-        child: SizedBox(
-          height: 42,
-          child: Row(
-            children: <Widget>[
-              _BottomNavItem(
-                label: 'Обзор',
-                icon: Icons.dashboard_outlined,
-                activeIcon: Icons.dashboard_rounded,
-                selected: currentIndex == 0,
-                onTap: () => onTap(0),
-              ),
-              _BottomNavItem(
-                label: 'Кошельки',
-                icon: Icons.account_balance_wallet_outlined,
-                activeIcon: Icons.account_balance_wallet_rounded,
-                selected: currentIndex == 1,
-                onTap: () => onTap(1),
-              ),
-              _BottomNavItem(
-                label: 'Аналитика',
-                icon: Icons.pie_chart_outline_rounded,
-                activeIcon: Icons.pie_chart_rounded,
-                selected: currentIndex == 2,
-                onTap: () => onTap(2),
-              ),
-            ],
-          ),
+      child: Padding(
+        padding: const EdgeInsets.only(bottom: 6),
+        child: Row(
+          children: <Widget>[
+            _BottomNavItem(
+              label: 'Обзор',
+              icon: Icons.dashboard_outlined,
+              activeIcon: Icons.dashboard_rounded,
+              selected: currentIndex == 0,
+              onTap: () => onTap(0),
+            ),
+            _BottomNavItem(
+              label: 'Кошельки',
+              icon: Icons.account_balance_wallet_outlined,
+              activeIcon: Icons.account_balance_wallet_rounded,
+              selected: currentIndex == 1,
+              onTap: () => onTap(1),
+            ),
+            _BottomNavItem(
+              label: 'Аналитика',
+              icon: Icons.pie_chart_outline_rounded,
+              activeIcon: Icons.pie_chart_rounded,
+              selected: currentIndex == 2,
+              onTap: () => onTap(2),
+            ),
+          ],
         ),
       ),
     );
@@ -434,24 +435,24 @@ class _BottomNavItem extends StatelessWidget {
     return Expanded(
       child: InkWell(
         onTap: onTap,
-        child: SizedBox(
-          height: 42,
-          child: Stack(
-            alignment: Alignment.center,
-            children: <Widget>[
-              // Тонкий индикатор 2 px сверху над активной вкладкой.
-              Positioned(
-                top: 0,
-                left: 16,
-                right: 16,
-                child: AnimatedContainer(
-                  duration: const Duration(milliseconds: 160),
-                  curve: Curves.easeOutCubic,
-                  height: selected ? 2 : 0,
-                  color: c.textPrimary,
-                ),
+        child: Stack(
+          fit: StackFit.expand,
+          alignment: Alignment.center,
+          children: <Widget>[
+            // Тонкий индикатор 2 px сверху над активной вкладкой.
+            Positioned(
+              top: 0,
+              left: 16,
+              right: 16,
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 160),
+                curve: Curves.easeOutCubic,
+                height: selected ? 2 : 0,
+                color: c.textPrimary,
               ),
-              Padding(
+            ),
+            Center(
+              child: Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 6),
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
@@ -479,8 +480,8 @@ class _BottomNavItem extends StatelessWidget {
                   ],
                 ),
               ),
-            ],
-          ),
+            ),
+          ],
         ),
       ),
     );
