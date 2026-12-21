@@ -218,16 +218,20 @@ void main() {
         ),
       ),
     );
-    // Первый кадр + запуск postFrameCallback (автозапуск Face ID).
+    // 1-й кадр: буква `C` видна мгновенно ещё до 250-мс задержки автозапуска, кнопок нет.
     await tester.pump();
-    await tester.pump(const Duration(milliseconds: 50));
-
-    // Пока идёт проверка Face ID — на экране только C, никаких кнопок нет.
     expect(find.byType(BiometricLockScreen), findsOneWidget);
-    expect(find.text('C'), findsAtLeastNWidgets(1));
-    expect(find.text('Повторить Face ID'), findsNothing);
+    expect(find.descendant(of: find.byType(BiometricLockScreen), matching: find.text('C')), findsOneWidget);
+    expect(find.text('Войти с Face ID'), findsNothing);
     expect(find.text('Войти по PIN-коду'), findsNothing);
+    expect(fakeAuth.calls, 0);
+
+    // Через 250 мс автоматически запускается проверка Face ID, `C` остаётся видимой, кнопок нет.
+    await tester.pump(const Duration(milliseconds: 260));
     expect(fakeAuth.calls, 1);
+    expect(find.descendant(of: find.byType(BiometricLockScreen), matching: find.text('C')), findsOneWidget);
+    expect(find.text('Войти с Face ID'), findsNothing);
+    expect(find.text('Войти по PIN-коду'), findsNothing);
 
     // Face ID пройден -> начинается кинетическая анимация раскрытия `C` + `HAMP` (w800) + ` FINANCE` (w300).
     authCompleter.complete((ok: true, errorMessage: null));
@@ -258,7 +262,7 @@ void main() {
     expect(textSpans[0].style?.fontWeight, FontWeight.w800);
     expect(textSpans[1].text, ' FINANCE');
     expect(textSpans[1].style?.fontWeight, FontWeight.w300);
-    expect(find.text('Повторить Face ID'), findsNothing);
+    expect(find.text('Войти с Face ID'), findsNothing);
 
     // После завершения анимации (800 мс) экран блокировки бесшовно исчезает -> открыт дашборд.
     await tester.pumpAndSettle();
@@ -268,7 +272,7 @@ void main() {
   });
 
   testWidgets(
-      'BiometricLockScreen: при отмене Face ID показывает 2 компактные кнопки и разблокирует через PIN с анимацией',
+      'BiometricLockScreen: при отмене/ошибке биометрии показывает кнопки входа, клик по C повторяет Face ID, PIN разблокирует с анимацией',
       (WidgetTester tester) async {
     SharedPreferences.setMockInitialValues(<String, Object>{
       StorageService.securityLockEnabledKey: true,
@@ -302,11 +306,27 @@ void main() {
         ),
       ),
     );
+    await tester.pump();
+    // Буква C видна сразу на 1-м кадре.
+    final centerCFinder = find.descendant(
+      of: find.byType(BiometricLockScreen),
+      matching: find.text('C'),
+    );
+    expect(centerCFinder, findsOneWidget);
+
+    // Ждём 250 мс автозапуска + завершение отклоненной проверки.
+    await tester.pump(const Duration(milliseconds: 300));
     await tester.pumpAndSettle();
 
-    // После отмены Face ID появляются только 2 минималистичные кнопки внизу.
-    expect(find.text('Повторить Face ID'), findsOneWidget);
+    // После отмены/ошибки Face ID появляются 2 компактные кнопки внизу.
+    expect(fakeAuth.calls, 1);
+    expect(find.text('Войти с Face ID'), findsOneWidget);
     expect(find.text('Войти по PIN-коду'), findsOneWidget);
+
+    // Нажатие на центральную букву `C` повторно запускает Face ID с user-gesture.
+    await tester.tap(centerCFinder);
+    await tester.pumpAndSettle();
+    expect(fakeAuth.calls, 2);
 
     // Открываем монохромную PIN-клавиатуру и вводим 2580.
     await tester.tap(find.text('Войти по PIN-коду'));
@@ -320,7 +340,7 @@ void main() {
 
     // Во время кинетической анимации кнопки скрыты, раскрывается HAMP FINANCE.
     expect(find.text('HAMP FINANCE', findRichText: true), findsOneWidget);
-    expect(find.text('Повторить Face ID'), findsNothing);
+    expect(find.text('Войти с Face ID'), findsNothing);
 
     await tester.pumpAndSettle();
     expect(find.byType(BiometricLockScreen), findsNothing);
@@ -341,6 +361,7 @@ class _FakeBiometricAuthService extends BiometricAuthService {
   Future<({bool ok, String? errorMessage})> authenticate({
     String? passkeyCredentialId,
     String reason = 'Подтвердите вход в CHAMP Finance',
+    Duration timeout = const Duration(seconds: 4),
   }) {
     calls++;
     return onAuthenticate();

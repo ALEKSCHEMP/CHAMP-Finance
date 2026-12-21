@@ -68,42 +68,58 @@ class BiometricAuthService {
     return _webAuthn.registerPasskey(userLabel);
   }
 
-  /// Запускает системную проверку Face ID / Touch ID / WebAuthn Passkey.
+  /// Запускает системную проверку Face ID / Touch ID / WebAuthn Passkey
+  /// с безопасным таймаутом (4 сек.), чтобы iOS PWA не зависал без user-gesture.
   Future<({bool ok, String? errorMessage})> authenticate({
     String? passkeyCredentialId,
     String reason = 'Подтвердите вход в CHAMP Finance',
+    Duration timeout = const Duration(seconds: 4),
   }) async {
     if (kIsWeb) {
       final credId = (passkeyCredentialId ?? '').trim();
       if (credId.isEmpty) {
         return (
           ok: false,
-          errorMessage: 'Passkey не привязан — введите 4-значный PIN-код',
+          errorMessage: 'Нажмите «Войти с Face ID» или введите PIN-код',
         );
       }
-      final ok = await _webAuthn.authenticatePasskey(credId);
+      try {
+        final ok = await _webAuthn.authenticatePasskey(credId).timeout(
+              timeout,
+              onTimeout: () => false,
+            );
+        return ok
+            ? (ok: true, errorMessage: null)
+            : (
+                ok: false,
+                errorMessage:
+                    'Коснитесь «C» или кнопки ниже для входа по Face ID / PIN',
+              );
+      } catch (_) {
+        return (
+          ok: false,
+          errorMessage:
+              'Коснитесь «C» или кнопки ниже для входа по Face ID / PIN',
+        );
+      }
+    }
+
+    try {
+      final ok = await _localAuth
+          .authenticate(
+            localizedReason: reason,
+            options: const AuthenticationOptions(
+              biometricOnly: false,
+              stickyAuth: true,
+            ),
+          )
+          .timeout(timeout, onTimeout: () => false);
       return ok
           ? (ok: true, errorMessage: null)
           : (
               ok: false,
               errorMessage:
-                  'Проверка Face ID / Passkey отменена. Повторите или введите PIN.',
-            );
-    }
-
-    try {
-      final ok = await _localAuth.authenticate(
-        localizedReason: reason,
-        options: const AuthenticationOptions(
-          biometricOnly: false,
-          stickyAuth: true,
-        ),
-      );
-      return ok
-          ? (ok: true, errorMessage: null)
-          : (
-              ok: false,
-              errorMessage: 'Биометрическая проверка не пройдена. Попробуйте снова.',
+                  'Биометрическая проверка не пройдена. Повторите или введите PIN.',
             );
     } catch (_) {
       return (
@@ -277,29 +293,51 @@ class SecurityLockNotifier extends Notifier<SecurityLockState> {
 
   /// Выполняет проверку Face ID / Touch ID / WebAuthn Passkey без мгновенного
   /// снятия `isLocked`, чтобы экран блокировки успел проиграть анимацию `C -> CHAMP FINANCE`.
-  Future<bool> verifyBiometricsOnly() async {
+  /// Оборачивает вызов в 4-секундный таймаут и `try/catch`, чтобы на iOS PWA
+  /// никогда не возникало зависание на чёрном экране.
+  Future<bool> verifyBiometricsOnly({
+    Duration timeout = const Duration(seconds: 4),
+  }) async {
     if (state.isAuthenticating) return false;
     state = state.copyWith(isAuthenticating: true, clearError: true);
 
-    final storage = ref.read(storageServiceProvider);
-    final authService = ref.read(biometricAuthServiceProvider);
-    final res = await authService.authenticate(
-      passkeyCredentialId: storage.loadPasskeyCredentialId(),
-    );
+    try {
+      final storage = ref.read(storageServiceProvider);
+      final authService = ref.read(biometricAuthServiceProvider);
+      final res = await authService
+          .authenticate(
+            passkeyCredentialId: storage.loadPasskeyCredentialId(),
+            timeout: timeout,
+          )
+          .timeout(
+            timeout,
+            onTimeout: () => (
+              ok: false,
+              errorMessage:
+                  'Коснитесь «C» или кнопки ниже для входа по Face ID / PIN',
+            ),
+          );
 
-    if (res.ok) {
+      if (res.ok) {
+        state = state.copyWith(
+          isAuthenticating: false,
+          clearError: true,
+        );
+        return true;
+      }
+
       state = state.copyWith(
         isAuthenticating: false,
-        clearError: true,
+        errorMessage: res.errorMessage,
       );
-      return true;
+      return false;
+    } catch (_) {
+      state = state.copyWith(
+        isAuthenticating: false,
+        errorMessage: 'Коснитесь «C» или кнопки ниже для входа по Face ID / PIN',
+      );
+      return false;
     }
-
-    state = state.copyWith(
-      isAuthenticating: false,
-      errorMessage: res.errorMessage,
-    );
-    return false;
   }
 
   /// Проверяет введённый 4-значный PIN-код без мгновенного снятия `isLocked`

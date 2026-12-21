@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -7,22 +9,23 @@ import '../../services/biometric_auth_service.dart';
 
 /// Минималистичный OLED-экран блокировки CHAMP Finance в стиле Monobank.
 ///
-/// - На старте: строгий OLED-чёрный фон (`#000000`), по центру — только чистая
-///   белая заглавная буква `C` без рамок и кнопок, сразу запускается Face ID / Touch ID / Passkey.
-/// - При успешной разблокировке (биометрия или PIN):
-///   - Фаза 1 (0–480 мс): `C` плавно сдвигается влево, а справа с горизонтальным раскрытием
-///     выезжает `HAMP FINANCE`, собирая логотип `CHAMP FINANCE` строго в одну строку.
-///   - Фаза 2 (480–800 мс): короткая фиксация полного логотипа и плавное растворение
-///     (`Opacity 1.0 -> 0.0`) с лёгким приближением (`Scale 1.0 -> 1.04`).
-/// - При отмене или недоступности биометрии внизу плавно появляются только две компактные кнопки:
-///   «Повторить Face ID» и «Войти по PIN-коду».
+/// - С первого кадра на строгом OLED-чёрном фоне (`#000000`) по центру отображается
+///   чистая белая заглавная буква `C` (всегда видима, никогда не скрывается спиннером).
+/// - Через 250 мс после первого кадра безопасно (с таймаутом 4 сек. и `try/catch`)
+///   запускается проверка Face ID / Touch ID / Passkey.
+/// - Если iOS PWA блокирует автовызов WebAuthn без касания (`NotAllowedError`), срабатывает
+///   таймаут или пользователь отменил Face ID — экран не зависает, а показывает внизу
+///   компактные кнопки «Войти с Face ID» и «Войти по PIN-коду». Сама буква `C` также
+///   кликабельна для повторного запуска Face ID / Passkey с user-gesture.
+/// - При успешной проверке проигрывается 2-фазная кинетическая анимация (800 мс):
+///   `C` -> `CHAMP` (w800) + `FINANCE` (w300) в одну строку -> плавное растворение с масштабом 1.04.
 class BiometricLockScreen extends ConsumerStatefulWidget {
   const BiometricLockScreen({
     super.key,
     this.autoPromptBiometrics = true,
   });
 
-  /// Автоматически запускать проверку Face ID / Touch ID / Passkey при открытии экрана.
+  /// Автоматически запускать проверку Face ID / Touch ID / Passkey через 250 мс после первого кадра.
   final bool autoPromptBiometrics;
 
   @override
@@ -34,6 +37,7 @@ class _BiometricLockScreenState extends ConsumerState<BiometricLockScreen>
     with SingleTickerProviderStateMixin {
   static const Color _oledBlack = Color(0xFF000000);
   static const Color _pureWhite = Color(0xFFFFFFFF);
+  static const Color _platinumWhite = Color(0xFFF4F4F5);
   static const Color _mutedGray = Color(0xFF9A9A9A);
   static const Color _surfaceDark = Color(0xFF0D0D0D);
   static const Color _borderDark = Color(0xFF262626);
@@ -44,6 +48,7 @@ class _BiometricLockScreenState extends ConsumerState<BiometricLockScreen>
   late final Animation<double> _dismissOpacity;
   late final Animation<double> _dismissScale;
 
+  Timer? _autoPromptTimer;
   bool _isUnlocking = false;
   bool _showFallbackControls = false;
   bool _showPinPad = false;
@@ -70,7 +75,7 @@ class _BiometricLockScreenState extends ConsumerState<BiometricLockScreen>
       curve: const Interval(0.06, 0.56, curve: Curves.easeOutCubic),
     );
 
-    // Фаза 2 (480–800 мс): короткая фиксация (480–536 мс), затем растворение + масштаб 1.0 -> 1.04
+    // Фаза 2 (480–800 мс): короткая фиксация, затем растворение + масштаб 1.0 -> 1.04
     _dismissOpacity = Tween<double>(begin: 1.0, end: 0.0).animate(
       CurvedAnimation(
         parent: _unlockController,
@@ -92,29 +97,51 @@ class _BiometricLockScreenState extends ConsumerState<BiometricLockScreen>
     });
 
     if (widget.autoPromptBiometrics) {
+      // Сначала гарантированно отрисовываем первый кадр с буквой `C`,
+      // затем через 250 мс безопасно запускаем проверку биометрии.
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!mounted) return;
-        _triggerBiometrics();
+        _autoPromptTimer = Timer(const Duration(milliseconds: 250), () {
+          if (!mounted) return;
+          _triggerBiometrics();
+        });
       });
+    } else {
+      _showFallbackControls = true;
     }
   }
 
   @override
   void dispose() {
+    _autoPromptTimer?.cancel();
     _unlockController.dispose();
     super.dispose();
   }
 
   Future<void> _triggerBiometrics() async {
+    _autoPromptTimer?.cancel();
     if (_isUnlocking) return;
+    if (ref.read(securityLockProvider).isAuthenticating) return;
+
     setState(() {
       _showFallbackControls = false;
       _showPinPad = false;
       _pinInput = '';
     });
 
-    final ok =
-        await ref.read(securityLockProvider.notifier).verifyBiometricsOnly();
+    bool ok = false;
+    try {
+      ok = await ref
+          .read(securityLockProvider.notifier)
+          .verifyBiometricsOnly(timeout: const Duration(seconds: 4))
+          .timeout(
+            const Duration(seconds: 4),
+            onTimeout: () => false,
+          );
+    } catch (_) {
+      ok = false;
+    }
+
     if (!mounted) return;
 
     if (ok) {
@@ -127,6 +154,7 @@ class _BiometricLockScreenState extends ConsumerState<BiometricLockScreen>
   }
 
   void _startKineticUnlock() {
+    _autoPromptTimer?.cancel();
     if (_isUnlocking) return;
     HapticFeedback.mediumImpact();
     setState(() {
@@ -179,7 +207,7 @@ class _BiometricLockScreenState extends ConsumerState<BiometricLockScreen>
       fontWeight: FontWeight.w300,
       letterSpacing: 1.5,
       height: 1.0,
-      color: const Color(0xFFF4F4F5),
+      color: _platinumWhite,
     );
   }
 
@@ -199,61 +227,69 @@ class _BiometricLockScreenState extends ConsumerState<BiometricLockScreen>
             child: Stack(
               fit: StackFit.expand,
               children: <Widget>[
-                // Центр экрана: чистая белая `C`, раскрывающаяся в `CHAMP FINANCE` в одну строку
-                // (`CHAMP` — w800 #FFFFFF, `FINANCE` — w300 #F4F4F5 в тон иконке приложения).
+                // Центр экрана: чистая белая `C` всегда рендерится с 1-го кадра,
+                // кликабельна для запуска Face ID / Passkey с user-gesture на iOS PWA,
+                // и раскрывается в `CHAMP FINANCE` (w800 + w300) строго в одну строку.
                 AnimatedAlign(
                   duration: const Duration(milliseconds: 240),
                   curve: Curves.easeOutCubic,
                   alignment: _showPinPad
                       ? const Alignment(0.0, -0.72)
                       : Alignment.center,
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 24),
-                    child: FittedBox(
-                      fit: BoxFit.scaleDown,
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.center,
-                        children: <Widget>[
-                          Text(
-                            'C',
-                            maxLines: 1,
-                            softWrap: false,
-                            style: _brandBoldStyle(),
-                          ),
-                          ClipRect(
-                            child: SizeTransition(
-                              axis: Axis.horizontal,
-                              axisAlignment: -1.0,
-                              sizeFactor: _revealFactor,
-                              child: FadeTransition(
-                                opacity: _revealOpacity,
-                                child: Text.rich(
-                                  TextSpan(
-                                    children: <InlineSpan>[
-                                      TextSpan(
-                                        text: 'HAMP',
-                                        style: _brandBoldStyle(),
-                                      ),
-                                      TextSpan(
-                                        text: ' FINANCE',
-                                        style: _brandLightStyle(),
-                                      ),
-                                    ],
+                  child: GestureDetector(
+                    behavior: HitTestBehavior.opaque,
+                    onTap: _isUnlocking ? null : _triggerBiometrics,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 24,
+                        vertical: 20,
+                      ),
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.center,
+                          children: <Widget>[
+                            Text(
+                              'C',
+                              maxLines: 1,
+                              softWrap: false,
+                              style: _brandBoldStyle(),
+                            ),
+                            ClipRect(
+                              child: SizeTransition(
+                                axis: Axis.horizontal,
+                                axisAlignment: -1.0,
+                                sizeFactor: _revealFactor,
+                                child: FadeTransition(
+                                  opacity: _revealOpacity,
+                                  child: Text.rich(
+                                    TextSpan(
+                                      children: <InlineSpan>[
+                                        TextSpan(
+                                          text: 'HAMP',
+                                          style: _brandBoldStyle(),
+                                        ),
+                                        TextSpan(
+                                          text: ' FINANCE',
+                                          style: _brandLightStyle(),
+                                        ),
+                                      ],
+                                    ),
+                                    maxLines: 1,
+                                    softWrap: false,
                                   ),
-                                  maxLines: 1,
-                                  softWrap: false,
                                 ),
                               ),
                             ),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
                     ),
                   ),
                 ),
 
-                // Нижняя зона: появляется только при отмене или ошибке биометрии
+                // Нижняя зона: появляется при отмене, таймауте или ожидании user-gesture в iOS PWA
                 if (!_isUnlocking)
                   Align(
                     alignment: Alignment.bottomCenter,
@@ -304,7 +340,7 @@ class _BiometricLockScreenState extends ConsumerState<BiometricLockScreen>
               children: <Widget>[
                 Expanded(
                   child: _CompactLockButton(
-                    label: 'Повторить Face ID',
+                    label: 'Войти с Face ID',
                     inverted: true,
                     onPressed: _triggerBiometrics,
                   ),
@@ -387,7 +423,7 @@ class _BiometricLockScreenState extends ConsumerState<BiometricLockScreen>
             _buildKeypad(),
             const SizedBox(height: 14),
             _CompactLockButton(
-              label: 'Повторить Face ID',
+              label: 'Войти с Face ID',
               inverted: false,
               onPressed: _triggerBiometrics,
             ),

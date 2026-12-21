@@ -14,7 +14,7 @@
   <!-- Монохромная OLED-тема системной строки состояния -->
   <meta name="theme-color" content="#000000">
 
-  <!-- Мета-теги и иконка для полноэкранного режима PWA на iOS -->
+  <!-- Мета-теги и иконки для полноэкранного режима PWA на iOS (относительные пути для /CHAMP-Finance/) -->
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -28,7 +28,7 @@
   <link rel="manifest" href="manifest.json">
 
   <style>
-    /* Исключаем белую вспышку при запуске PWA на OLED-экранах iPhone */
+    /* Строгий OLED-чёрный фон без вспышек при запуске PWA на iPhone */
     html, body {
       background-color: #000000;
       margin: 0;
@@ -37,11 +37,134 @@
       height: 100%;
       overflow: hidden;
     }
+
+    /* Мгновенный сплеш с чистой буквой C до первого кадра Flutter,
+       чтобы на iOS PWA никогда не висел пустой чёрный экран */
+    #champ-splash {
+      position: fixed;
+      inset: 0;
+      z-index: 9999;
+      background-color: #000000;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      pointer-events: none;
+      transition: opacity 180ms ease-out;
+    }
+
+    #champ-splash span {
+      color: #FFFFFF;
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "SF Pro Display", "Roboto", sans-serif;
+      font-size: 26px;
+      font-weight: 800;
+      letter-spacing: 1.5px;
+      line-height: 1;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    #champ-splash.champ-hidden {
+      opacity: 0;
+    }
   </style>
 </head>
 <body>
+  <div id="champ-splash" aria-hidden="true"><span>C</span></div>
+
   <script>
-    // Легкий мост WebAuthn / Passkey для нативной разблокировки Face ID / Touch ID в Safari PWA на iPhone
+    // 1. Убираем HTML-сплеш сразу после отрисовки первого кадра Flutter
+    (function () {
+      var flutterReady = false;
+
+      function hideSplash() {
+        if (flutterReady) return;
+        flutterReady = true;
+        var el = document.getElementById('champ-splash');
+        if (!el) return;
+        el.classList.add('champ-hidden');
+        setTimeout(function () {
+          if (el && el.parentNode) el.parentNode.removeChild(el);
+        }, 200);
+      }
+
+      window.addEventListener('flutter-first-frame', hideSplash, { once: true });
+
+      // Запасное определение появления Flutter canvas/view в iOS WebView
+      var observer = new MutationObserver(function () {
+        if (document.querySelector('flutter-view, flt-glass-pane')) {
+          observer.disconnect();
+          setTimeout(hideSplash, 80);
+        }
+      });
+      observer.observe(document.body, { childList: true, subtree: true });
+
+      // 2. Принудительное обновление Service Worker при загрузке и возврате PWA из фона,
+      // чтобы iOS PWA не держал устаревший кэш main.dart.js
+      function checkServiceWorkerUpdates() {
+        if (!('serviceWorker' in navigator)) return;
+        navigator.serviceWorker.getRegistrations().then(function (regs) {
+          for (var i = 0; i < regs.length; i++) {
+            try {
+              regs[i].update();
+            } catch (_) {}
+          }
+        }).catch(function () {});
+      }
+
+      window.addEventListener('load', checkServiceWorkerUpdates);
+      document.addEventListener('visibilitychange', function () {
+        if (document.visibilityState === 'visible') {
+          checkServiceWorkerUpdates();
+        }
+      });
+
+      if ('serviceWorker' in navigator) {
+        var reloading = false;
+        navigator.serviceWorker.addEventListener('controllerchange', function () {
+          if (reloading) return;
+          try {
+            if (sessionStorage.getItem('champ_sw_reloaded') === '1') return;
+            sessionStorage.setItem('champ_sw_reloaded', '1');
+          } catch (_) {}
+          reloading = true;
+          window.location.reload();
+        });
+      }
+
+      // 3. Аварийное самовосстановление: если старый кэш SW заблокировал старт Flutter > 9 сек,
+      // один раз очищаем старый SW/кэш и перезагружаем свежую сборку
+      setTimeout(function () {
+        if (flutterReady) return;
+        try {
+          if (sessionStorage.getItem('champ_cache_recovered') === '1') return;
+          sessionStorage.setItem('champ_cache_recovered', '1');
+        } catch (_) {}
+
+        var tasks = [];
+        if ('serviceWorker' in navigator) {
+          tasks.push(
+            navigator.serviceWorker.getRegistrations().then(function (regs) {
+              return Promise.all(regs.map(function (r) { return r.unregister(); }));
+            }).catch(function () {})
+          );
+        }
+        if ('caches' in window) {
+          tasks.push(
+            caches.keys().then(function (keys) {
+              return Promise.all(keys.map(function (k) { return caches.delete(k); }));
+            }).catch(function () {})
+          );
+        }
+        Promise.all(tasks).finally(function () {
+          window.location.reload();
+        });
+      }, 9000);
+    })();
+  </script>
+
+  <script>
+    // Лёгкий мост WebAuthn / Passkey для нативной разблокировки Face ID / Touch ID в Safari PWA на iPhone
+    // с защитой от зависаний (таймаут 4 сек. и обработка NotAllowedError)
     window.champWebAuthn = (function () {
       function toBase64Url(buffer) {
         const bytes = new Uint8Array(buffer);
@@ -77,53 +200,71 @@
       }
 
       async function registerPasskey(userLabel) {
-        if (!(await isSupported())) return '';
-        const challenge = new Uint8Array(32);
-        crypto.getRandomValues(challenge);
-        const userId = new Uint8Array(16);
-        crypto.getRandomValues(userId);
-        const label = (userLabel && userLabel.trim()) ? userLabel.trim() : 'CHAMP Finance';
+        try {
+          if (!(await isSupported())) return '';
+          const challenge = new Uint8Array(32);
+          crypto.getRandomValues(challenge);
+          const userId = new Uint8Array(16);
+          crypto.getRandomValues(userId);
+          const label = (userLabel && userLabel.trim()) ? userLabel.trim() : 'CHAMP Finance';
 
-        const cred = await navigator.credentials.create({
-          publicKey: {
-            challenge: challenge,
-            rp: { name: 'CHAMP Finance', id: window.location.hostname },
-            user: { id: userId, name: label, displayName: label },
-            pubKeyCredParams: [
-              { type: 'public-key', alg: -7 },
-              { type: 'public-key', alg: -257 }
-            ],
-            authenticatorSelection: {
-              authenticatorAttachment: 'platform',
-              userVerification: 'required',
-              residentKey: 'preferred'
-            },
-            timeout: 60000,
-            attestation: 'none'
-          }
-        });
-        if (!cred || !cred.rawId) return '';
-        return toBase64Url(cred.rawId);
+          const cred = await navigator.credentials.create({
+            publicKey: {
+              challenge: challenge,
+              rp: { name: 'CHAMP Finance', id: window.location.hostname },
+              user: { id: userId, name: label, displayName: label },
+              pubKeyCredParams: [
+                { type: 'public-key', alg: -7 },
+                { type: 'public-key', alg: -257 }
+              ],
+              authenticatorSelection: {
+                authenticatorAttachment: 'platform',
+                userVerification: 'required',
+                residentKey: 'preferred'
+              },
+              timeout: 30000,
+              attestation: 'none'
+            }
+          });
+          if (!cred || !cred.rawId) return '';
+          return toBase64Url(cred.rawId);
+        } catch (_) {
+          return '';
+        }
       }
 
       async function authenticatePasskey(credentialId) {
-        if (!(await isSupported()) || !credentialId) return false;
-        const challenge = new Uint8Array(32);
-        crypto.getRandomValues(challenge);
-        const assertion = await navigator.credentials.get({
-          publicKey: {
-            challenge: challenge,
-            rpId: window.location.hostname,
-            allowCredentials: [{
-              type: 'public-key',
-              id: fromBase64Url(credentialId),
-              transports: ['internal']
-            }],
-            userVerification: 'required',
-            timeout: 60000
-          }
-        });
-        return Boolean(assertion);
+        try {
+          if (!(await isSupported()) || !credentialId) return false;
+          const challenge = new Uint8Array(32);
+          crypto.getRandomValues(challenge);
+          const authPromise = navigator.credentials.get({
+            publicKey: {
+              challenge: challenge,
+              rpId: window.location.hostname,
+              allowCredentials: [{
+                type: 'public-key',
+                id: fromBase64Url(credentialId),
+                transports: ['internal']
+              }],
+              userVerification: 'required',
+              timeout: 15000
+            }
+          }).then(function (assertion) {
+            return Boolean(assertion);
+          }).catch(function () {
+            // В iOS PWA без user-gesture браузер выбрасывает NotAllowedError — сразу возвращаем false
+            return false;
+          });
+
+          const timeoutPromise = new Promise(function (resolve) {
+            setTimeout(function () { resolve(false); }, 4000);
+          });
+
+          return await Promise.race([authPromise, timeoutPromise]);
+        } catch (_) {
+          return false;
+        }
       }
 
       return { isSupported, registerPasskey, authenticatePasskey };
