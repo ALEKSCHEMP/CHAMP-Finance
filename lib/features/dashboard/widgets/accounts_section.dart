@@ -7,23 +7,32 @@ import '../../../core/utils/money_formatter.dart';
 import '../../../models/models.dart';
 import '../../../services/champ_state_provider.dart';
 
-/// Displays the 7 pre-populated UA accounts.
-/// Automatically renders a horizontal swipeable carousel on compact mobile screens
-/// (with an optional grid toggle) and a crisp 2- or 4-column grid on tablets & macOS.
+/// Отображает 7 предзаполненных счетов UA-портфеля.
+/// На мобильной вкладке «Кошельки» (`defaultVerticalOnMobile: true`) сразу выводит
+/// удобный вертикальный список карт для быстрого редактирования, с переключателем в ленту.
+/// На планшетах и macOS строит адаптивную сетку из 2 или 4 колонок.
 class AccountsSection extends ConsumerStatefulWidget {
   const AccountsSection({
     super.key,
     required this.onEditAccount,
+    this.defaultVerticalOnMobile = false,
   });
 
   final ValueChanged<Account> onEditAccount;
+  final bool defaultVerticalOnMobile;
 
   @override
   ConsumerState<AccountsSection> createState() => _AccountsSectionState();
 }
 
 class _AccountsSectionState extends ConsumerState<AccountsSection> {
-  bool _mobileHorizontalMode = true;
+  late bool _mobileHorizontalMode;
+
+  @override
+  void initState() {
+    super.initState();
+    _mobileHorizontalMode = !widget.defaultVerticalOnMobile;
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -68,13 +77,13 @@ class _AccountsSectionState extends ConsumerState<AccountsSection> {
                       children: <Widget>[
                         Icon(
                           _mobileHorizontalMode
-                              ? Icons.grid_view_rounded
+                              ? Icons.view_agenda_outlined
                               : Icons.view_carousel_outlined,
                           size: 14,
                         ),
                         const SizedBox(width: 5),
                         Text(
-                          _mobileHorizontalMode ? 'Сетка' : 'Лента',
+                          _mobileHorizontalMode ? 'Список' : 'Лента',
                           style: ChampTypography.mono(
                             fontSize: 10.5,
                             color: c.textPrimary,
@@ -85,7 +94,7 @@ class _AccountsSectionState extends ConsumerState<AccountsSection> {
                   )
                 else
                   Text(
-                    'Нажмите на счет для редактирования баланса',
+                    'Нажмите на счет для редактирования баланса и лимита',
                     style: ChampTypography.mono(
                       fontSize: 11,
                       color: c.textSecondary,
@@ -100,17 +109,17 @@ class _AccountsSectionState extends ConsumerState<AccountsSection> {
           builder: (context, constraints) {
             final width = constraints.maxWidth;
 
-            // Mobile horizontal swipe strip for effortless one-hand browsing
+            // Горизонтальная свайп-лента на мобильном при выбранном режиме «Лента».
             if (width < 640 && _mobileHorizontalMode) {
               return SizedBox(
-                height: 162,
+                height: 184,
                 child: ListView.separated(
                   scrollDirection: Axis.horizontal,
                   itemCount: accounts.length,
                   separatorBuilder: (_, __) => const SizedBox(width: 12),
                   itemBuilder: (context, index) {
                     return SizedBox(
-                      width: 248,
+                      width: 262,
                       child: _AccountCard(
                         account: accounts[index],
                         state: state,
@@ -180,7 +189,19 @@ class _AccountCard extends StatelessWidget {
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: <Widget>[
-                  ChampBadge(label: account.bank.toUpperCase()),
+                  Flexible(
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        ChampBadge(label: account.bank.toUpperCase()),
+                        if (account.isCredit) ...[
+                          const SizedBox(width: 6),
+                          const ChampBadge(label: 'КРЕДИТКА'),
+                        ],
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 6),
                   Text(
                     account.currency.code,
                     style: ChampTypography.mono(
@@ -203,7 +224,17 @@ class _AccountCard extends StatelessWidget {
                   color: c.textPrimary,
                 ),
               ),
-              const SizedBox(height: 6),
+              if (account.isCredit) ...[
+                const SizedBox(height: 4),
+                Text(
+                  'Доступный остаток',
+                  style: ChampTypography.mono(
+                    fontSize: 10,
+                    color: c.textSecondary,
+                  ),
+                ),
+              ],
+              const SizedBox(height: 4),
               FittedBox(
                 fit: BoxFit.scaleDown,
                 alignment: Alignment.centerLeft,
@@ -229,10 +260,18 @@ class _AccountCard extends StatelessWidget {
   Widget _buildFooter(BuildContext context) {
     final c = context.champColors;
 
-    if (account.type == AccountType.credit) {
-      final limit = account.creditLimit ?? 50000;
+    if (account.isCredit) {
+      final limit = account.creditLimit ?? 0;
       final used = account.usedCredit;
+      final own = account.ownFunds;
       final pct = account.creditUtilizationPercent;
+
+      final leftLabel = used > 0
+          ? 'Долг: ${MoneyFormatter.format(used, account.currency, showSymbol: false)} ${account.currency.symbol}'
+          : own > 0
+              ? 'Личные: +${MoneyFormatter.format(own, account.currency, showSymbol: false)} ${account.currency.symbol}'
+              : 'Долг: 0,00 ${account.currency.symbol}';
+
       return Container(
         padding: const EdgeInsets.only(top: 10),
         decoration: BoxDecoration(
@@ -245,18 +284,19 @@ class _AccountCard extends StatelessWidget {
               children: <Widget>[
                 Flexible(
                   child: Text(
-                    'Исп: ${MoneyFormatter.format(used, ChampCurrency.uah, showSymbol: false)} ₴',
+                    leftLabel,
                     overflow: TextOverflow.ellipsis,
                     style: ChampTypography.mono(
                       fontSize: 10,
-                      color: c.textSecondary,
+                      color: used > 0 ? c.textPrimary : c.textSecondary,
+                      fontWeight: used > 0 ? FontWeight.w600 : FontWeight.w500,
                     ),
                   ),
                 ),
                 const SizedBox(width: 6),
                 Flexible(
                   child: Text(
-                    'Лимит: ${MoneyFormatter.format(limit, ChampCurrency.uah, showSymbol: false)} ₴',
+                    'Лимит: ${MoneyFormatter.format(limit, account.currency, showSymbol: false)} ${account.currency.symbol}',
                     overflow: TextOverflow.ellipsis,
                     style: ChampTypography.mono(
                       fontSize: 10,
@@ -267,7 +307,19 @@ class _AccountCard extends StatelessWidget {
               ],
             ),
             const SizedBox(height: 6),
-            _ThinMonochromeBar(percent: pct),
+            Row(
+              children: <Widget>[
+                Expanded(child: _ThinMonochromeBar(percent: pct)),
+                const SizedBox(width: 8),
+                Text(
+                  '$pct%',
+                  style: ChampTypography.mono(
+                    fontSize: 10,
+                    color: c.textSecondary,
+                  ),
+                ),
+              ],
+            ),
           ],
         ),
       );

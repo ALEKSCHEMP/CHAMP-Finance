@@ -568,7 +568,7 @@ class _EditAccountFormState extends ConsumerState<_EditAccountForm> {
       text: widget.account.balance.toStringAsFixed(2),
     );
     _limitCtrl = TextEditingController(
-      text: (widget.account.creditLimit ?? 50000).toStringAsFixed(0),
+      text: (widget.account.creditLimit ?? 0).toStringAsFixed(0),
     );
     _goalCtrl = TextEditingController(
       text: (widget.account.goal ?? 50000).toStringAsFixed(0),
@@ -584,38 +584,194 @@ class _EditAccountFormState extends ConsumerState<_EditAccountForm> {
     super.dispose();
   }
 
+  double _parseNum(TextEditingController ctrl, double fallback) {
+    final cleaned = ctrl.text.trim().replaceAll(' ', '').replaceAll(',', '.');
+    return double.tryParse(cleaned) ?? fallback;
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = context.champColors;
     final acc = widget.account;
 
+    // Живой предварительный расчет параметров кредитной карты.
+    final previewLimit = acc.isCredit
+        ? _parseNum(_limitCtrl, acc.creditLimit ?? 0).clamp(0.0, 1e12).toDouble()
+        : 0.0;
+    final previewAvailable =
+        acc.isCredit ? _parseNum(_balanceCtrl, acc.balance) : acc.balance;
+    final previewUsed =
+        previewLimit > previewAvailable ? (previewLimit - previewAvailable) : 0.0;
+    final previewOwn =
+        previewAvailable > previewLimit ? (previewAvailable - previewLimit) : 0.0;
+    final previewPct = previewLimit > 0
+        ? ((previewUsed / previewLimit) * 100).round().clamp(0, 100)
+        : 0;
+    final initialLimit = acc.creditLimit ?? 0.0;
+    final limitDelta = previewLimit - initialLimit;
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
-        const _ModalHeader(title: 'Редактирование счета'),
+        _ModalHeader(
+          title: acc.isCredit
+              ? 'Настройка кредитной карты'
+              : 'Редактирование счета',
+        ),
         const SizedBox(height: 16),
         const _FieldLabel('Название счета'),
         TextField(
           controller: _nameCtrl,
           style: TextStyle(fontSize: 14, color: c.textPrimary),
         ),
-        const SizedBox(height: 14),
-        _FieldLabel('Текущий баланс (${acc.currency.code})'),
-        TextField(
-          controller: _balanceCtrl,
-          keyboardType: const TextInputType.numberWithOptions(
-            decimal: true,
-            signed: true,
-          ),
-          style: ChampTypography.mono(fontSize: 14, color: c.textPrimary),
-        ),
-        if (acc.type == AccountType.credit) ...[
+        if (acc.isCredit) ...[
           const SizedBox(height: 14),
-          const _FieldLabel('Кредитный лимит (UAH)'),
+          _FieldLabel('Кредитный лимит (тело кредита, ${acc.currency.symbol})'),
           TextField(
             controller: _limitCtrl,
+            onChanged: (_) => setState(() {}),
             keyboardType: const TextInputType.numberWithOptions(decimal: true),
+            style: ChampTypography.mono(fontSize: 14, color: c.textPrimary),
+            decoration: const InputDecoration(
+              hintText: 'Например: 70000 или 150000',
+            ),
+          ),
+          if (limitDelta != 0 && initialLimit > 0) ...[
+            const SizedBox(height: 6),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: InkWell(
+                onTap: () {
+                  final shifted = acc.balance + limitDelta;
+                  setState(() {
+                    _balanceCtrl.text = shifted.toStringAsFixed(2);
+                  });
+                },
+                borderRadius: BorderRadius.circular(4),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 2),
+                  child: Text(
+                    '↻ Сдвинуть доступный остаток на ${limitDelta > 0 ? '+' : ''}${MoneyFormatter.format(limitDelta, acc.currency)} (сохранить долг)',
+                    style: ChampTypography.mono(
+                      fontSize: 10.5,
+                      color: c.textSecondary,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+          const SizedBox(height: 14),
+          _FieldLabel('Доступный остаток на карте (${acc.currency.symbol})'),
+          TextField(
+            controller: _balanceCtrl,
+            onChanged: (_) => setState(() {}),
+            keyboardType: const TextInputType.numberWithOptions(
+              decimal: true,
+              signed: true,
+            ),
+            style: ChampTypography.mono(fontSize: 14, color: c.textPrimary),
+            decoration: const InputDecoration(
+              hintText: 'Сумма, которую вы видите в банке сейчас',
+            ),
+          ),
+          const SizedBox(height: 14),
+          Container(
+            padding: const EdgeInsets.all(12),
+            decoration: BoxDecoration(
+              color: c.bgSecondary,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: c.border),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: <Widget>[
+                    Expanded(
+                      child: Text(
+                        'Использовано (долг):',
+                        overflow: TextOverflow.ellipsis,
+                        style: ChampTypography.mono(
+                          fontSize: 11,
+                          color: c.textSecondary,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Flexible(
+                      child: Text(
+                        '${MoneyFormatter.format(previewUsed, acc.currency)} ($previewPct%)',
+                        overflow: TextOverflow.ellipsis,
+                        textAlign: TextAlign.right,
+                        style: ChampTypography.mono(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w700,
+                          color: c.textPrimary,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: <Widget>[
+                    Expanded(
+                      child: Text(
+                        'Личные средства:',
+                        overflow: TextOverflow.ellipsis,
+                        style: ChampTypography.mono(
+                          fontSize: 11,
+                          color: c.textSecondary,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Flexible(
+                      child: Text(
+                        previewOwn > 0
+                            ? '+${MoneyFormatter.format(previewOwn, acc.currency)}'
+                            : MoneyFormatter.format(0, acc.currency),
+                        overflow: TextOverflow.ellipsis,
+                        textAlign: TextAlign.right,
+                        style: ChampTypography.mono(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w700,
+                          color: c.textPrimary,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(999),
+                  child: Container(
+                    height: 5,
+                    width: double.infinity,
+                    color: c.border,
+                    alignment: Alignment.centerLeft,
+                    child: FractionallySizedBox(
+                      widthFactor: (previewPct / 100).clamp(0.0, 1.0),
+                      child: Container(color: c.textPrimary),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ] else ...[
+          const SizedBox(height: 14),
+          _FieldLabel('Текущий баланс (${acc.currency.code})'),
+          TextField(
+            controller: _balanceCtrl,
+            keyboardType: const TextInputType.numberWithOptions(
+              decimal: true,
+              signed: true,
+            ),
             style: ChampTypography.mono(fontSize: 14, color: c.textPrimary),
           ),
         ],
@@ -643,16 +799,17 @@ class _EditAccountFormState extends ConsumerState<_EditAccountForm> {
             const SizedBox(width: 8),
             ChampPrimaryButton(
               onPressed: () {
-                final balance = double.tryParse(
-                      _balanceCtrl.text.trim().replaceAll(',', '.'),
-                    ) ??
-                    acc.balance;
-                final limit = double.tryParse(
-                  _limitCtrl.text.trim().replaceAll(',', '.'),
-                );
-                final goal = double.tryParse(
-                  _goalCtrl.text.trim().replaceAll(',', '.'),
-                );
+                final balance = _parseNum(_balanceCtrl, acc.balance);
+                final limit = acc.isCredit
+                    ? _parseNum(_limitCtrl, acc.creditLimit ?? 0)
+                        .clamp(0.0, 1e12)
+                        .toDouble()
+                    : null;
+                final goal = acc.type == AccountType.envelope
+                    ? _parseNum(_goalCtrl, acc.goal ?? 50000)
+                        .clamp(100.0, 1e12)
+                        .toDouble()
+                    : null;
                 ref.read(champStateProvider.notifier).updateAccount(
                       accountId: acc.id,
                       name: _nameCtrl.text,

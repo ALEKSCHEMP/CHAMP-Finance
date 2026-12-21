@@ -504,12 +504,28 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
 
   /// Формирует динамический инсайт финансового AI-советника по текущему портфелю.
   String buildAiAdvisorInsight() {
-    final privat = state.accountById('privat_credit');
-    if (privat != null && privat.usedCredit > 0) {
-      return 'Кредитный лимит ПриватБанка использован на '
-          '${privat.creditUtilizationPercent}% '
-          '(${MoneyFormatter.format(privat.usedCredit, ChampCurrency.uah)}). '
-          'Рекомендуется погасить задолженность до 25 числа для сохранения льготного периода.';
+    final creditCardsWithDebt = state.accounts
+        .where((a) => a.isCredit && a.usedCredit > 0)
+        .toList()
+      ..sort((a, b) => b.usedCredit.compareTo(a.usedCredit));
+
+    if (creditCardsWithDebt.isNotEmpty) {
+      final topCard = creditCardsWithDebt.first;
+      final totalUsedUah = creditCardsWithDebt.fold<double>(
+        0.0,
+        (sum, acc) =>
+            sum + state.rates.convert(acc.usedCredit, acc.currency, ChampCurrency.uah),
+      );
+      if (creditCardsWithDebt.length == 1) {
+        return 'Кредитный лимит «${topCard.name}» использован на '
+            '${topCard.creditUtilizationPercent}% '
+            '(${MoneyFormatter.format(topCard.usedCredit, topCard.currency)}). '
+            'Рекомендуется погасить задолженность до 25 числа для сохранения льготного периода.';
+      }
+      return 'Суммарный кредитный долг по ${creditCardsWithDebt.length} картам составляет '
+          '${MoneyFormatter.format(totalUsedUah, ChampCurrency.uah)} '
+          '(наибольшая нагрузка — ${topCard.name}: ${topCard.creditUtilizationPercent}%). '
+          'Контролируйте льготный период.';
     }
 
     final usdtAcc = state.accountById('whitebit_usdt');

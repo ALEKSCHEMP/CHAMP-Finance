@@ -34,24 +34,31 @@ class Account {
   final AccountType type;
   final ChampCurrency currency;
 
-  /// For regular accounts: current balance.
-  /// For credit cards (`type == AccountType.credit`): available funds (`creditLimit - used + ownFunds`).
+  /// Для обычных счетов: текущий баланс.
+  /// Для кредитных карт (`type == AccountType.credit`): доступный остаток на карте
+  /// (сумма, видимая в банке: `creditLimit - creditUsed + ownFunds`).
   final double balance;
   final double? creditLimit;
   final double? goal;
   final String? subtitle;
 
-  /// Used credit debt for credit accounts: `max(0, creditLimit - balance)`.
+  /// Признак кредитной карты (`Monobank Black`, `ПриватБанк Универсальная` и т.п.).
+  bool get isCredit => type == AccountType.credit;
+
+  /// Использованный кредитный лимит (долг): `max(0, creditLimit - balance)`.
   double get usedCredit {
-    if (type != AccountType.credit) return 0;
+    if (!isCredit) return 0;
     final limit = creditLimit ?? 0;
     final diff = limit - balance;
     return diff > 0 ? diff : 0;
   }
 
-  /// Own funds above the credit limit for credit accounts, or full balance for asset accounts.
+  /// Алиас для использованного кредитного лимита (`usedCredit`).
+  double get creditUsed => usedCredit;
+
+  /// Личные средства сверх кредитного лимита (для кредиток) или весь баланс (для активов).
   double get ownFunds {
-    if (type == AccountType.credit) {
+    if (isCredit) {
       final limit = creditLimit ?? 0;
       final diff = balance - limit;
       return diff > 0 ? diff : 0;
@@ -59,14 +66,14 @@ class Account {
     return balance;
   }
 
-  /// Credit limit utilization percentage `[0..100]`.
+  /// Процент использования кредитного лимита `[0..100]`.
   int get creditUtilizationPercent {
     final limit = creditLimit ?? 0;
-    if (type != AccountType.credit || limit <= 0) return 0;
+    if (!isCredit || limit <= 0) return 0;
     return ((usedCredit / limit) * 100).round().clamp(0, 100);
   }
 
-  /// Savings goal progress percentage `[0..100]`.
+  /// Процент выполнения цели накопления в Конверте `[0..100]`.
   int get goalProgressPercent {
     final target = goal ?? 0;
     if (type != AccountType.envelope || target <= 0) return 0;

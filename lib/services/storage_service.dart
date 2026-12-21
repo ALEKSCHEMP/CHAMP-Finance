@@ -48,9 +48,10 @@ class StorageService {
           id: 'mono_black',
           name: 'Monobank Black',
           bank: 'monobank',
-          type: AccountType.card,
+          type: AccountType.credit,
           currency: ChampCurrency.uah,
-          balance: 48650.00,
+          creditLimit: 70000.00,
+          balance: 118650.00, // Доступно 118 650 ₴ (48 650 ₴ личных + 70 000 ₴ лимит, долг 0 ₴)
           subtitle: 'Кредитная карта',
         ),
         Account(
@@ -70,6 +71,7 @@ class StorageService {
           currency: ChampCurrency.uah,
           creditLimit: 50000.00,
           balance: 41500.00, // Доступные средства (использовано 8 500 ₴)
+          subtitle: 'Кредитная карта',
         ),
         Account(
           id: 'privat_envelope',
@@ -173,6 +175,27 @@ class StorageService {
     );
   }
 
+  /// Гарантирует, что Monobank Black и ПриватБанк Универсальная имеют тип кредитной карты,
+  /// сохраняя ранее введенные пользователем балансы без искажения долга при миграции.
+  static ChampAppState _migrateCreditCards(ChampAppState state) {
+    var changed = false;
+    final migratedAccounts = state.accounts.map((acc) {
+      final isCoreCreditCard =
+          acc.id == 'mono_black' || acc.id == 'privat_credit';
+      if (isCoreCreditCard && acc.type != AccountType.credit) {
+        changed = true;
+        return acc.copyWith(
+          type: AccountType.credit,
+          creditLimit: acc.creditLimit ?? 0.0,
+          subtitle: acc.subtitle ?? 'Кредитная карта',
+        );
+      }
+      return acc;
+    }).toList();
+
+    return changed ? state.copyWith(accounts: migratedAccounts) : state;
+  }
+
   /// Загружает состояние приложения, подставляя последний успешный кэш курсов,
   /// чтобы расчет Net Worth работал мгновенно даже без интернета.
   ChampAppState loadState() {
@@ -183,7 +206,7 @@ class StorageService {
       try {
         final decoded = jsonDecode(raw);
         if (decoded is Map<String, dynamic>) {
-          final loaded = ChampAppState.fromJson(decoded);
+          final loaded = _migrateCreditCards(ChampAppState.fromJson(decoded));
           if (loaded.accounts.isNotEmpty) {
             if (cachedRates != null &&
                 _isNewerOrMissing(cachedRates, loaded.rates)) {
@@ -297,7 +320,7 @@ class StorageService {
         'Ожидается JSON-объект состояния CHAMP Finance',
       );
     }
-    final parsed = ChampAppState.fromJson(decoded);
+    final parsed = _migrateCreditCards(ChampAppState.fromJson(decoded));
     if (parsed.accounts.isEmpty) {
       throw const FormatException(
         'В резервной копии не найдено ни одного счета',

@@ -755,4 +755,128 @@ void main() {
       expect(check.message, contains('Не удалось подключиться'));
     });
   });
+
+  group('Кредитные карты (Monobank Black и ПриватБанк Универсальная)', () {
+    test('обе карты имеют тип кредитной карты по умолчанию и при миграции',
+        () async {
+      final prefs = await SharedPreferences.getInstance();
+      final storage = StorageService(prefs);
+      final defaults = storage.loadState();
+
+      final monoBlack = defaults.accountById('mono_black')!;
+      final privat = defaults.accountById('privat_credit')!;
+      expect(monoBlack.isCredit, isTrue);
+      expect(privat.isCredit, isTrue);
+      expect(monoBlack.creditLimit, 70000.0);
+      expect(monoBlack.ownFunds, 48650.0);
+      expect(monoBlack.creditUsed, 0.0);
+
+      // Имитируем старое сохраненное состояние, где mono_black был обычной картой (type: 'card').
+      final legacyJson = defaults.toJson();
+      final legacyAccounts = (legacyJson['accounts'] as List<dynamic>)
+          .map((e) => Map<String, dynamic>.from(e as Map))
+          .toList();
+      legacyAccounts[0]['type'] = 'card';
+      legacyAccounts[0]['balance'] = 12345.0;
+      legacyAccounts[0].remove('creditLimit');
+      legacyJson['accounts'] = legacyAccounts;
+      await prefs.setString(StorageService.storageKey, jsonEncode(legacyJson));
+
+      final migrated = storage.loadState();
+      final migratedMono = migrated.accountById('mono_black')!;
+      expect(migratedMono.isCredit, isTrue);
+      expect(migratedMono.creditLimit, 0.0);
+      expect(migratedMono.balance, 12345.0);
+      expect(migratedMono.ownFunds, 12345.0);
+      expect(migratedMono.creditUsed, 0.0);
+    });
+
+    test(
+        'точно рассчитывает долг, личные средства, повышение лимита с 70 000 до 150 000 и влияние на Net Worth',
+        () async {
+      final prefs = await SharedPreferences.getInstance();
+      final container = ProviderContainer(
+        overrides: [
+          storageServiceProvider.overrideWithValue(StorageService(prefs)),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      // Начинаем с чистого листа (все балансы и лимиты 0).
+      final notifier = container.read(champStateProvider.notifier);
+      await notifier.resetToCleanSlate();
+      expect(container.read(champStateProvider).netWorthInBase, 0.0);
+
+      // 1. Первичный ввод Monobank Black: лимит 70 000, доступно 58 500 -> долг 11 500, личных 0.
+      notifier.updateAccount(
+        accountId: 'mono_black',
+        name: 'Monobank Black',
+        creditLimit: 70000.0,
+        balance: 58500.0,
+      );
+
+      var state = container.read(champStateProvider);
+      var mono = state.accountById('mono_black')!;
+      expect(mono.creditUsed, 11500.0);
+      expect(mono.ownFunds, 0.0);
+      expect(mono.creditUtilizationPercent, 16);
+      expect(state.totalDebtInBase, 11500.0);
+      expect(state.totalAssetsInBase, 0.0);
+      expect(state.netWorthInBase, -11500.0);
+
+      // 2. Повышение лимита банком с 70 000 до 150 000 при том же долге 11 500
+      // (в банке теперь доступно 138 500 ₴).
+      notifier.updateAccount(
+        accountId: 'mono_black',
+        name: 'Monobank Black',
+        creditLimit: 150000.0,
+        balance: 138500.0,
+      );
+
+      state = container.read(champStateProvider);
+      mono = state.accountById('mono_black')!;
+      expect(mono.creditLimit, 150000.0);
+      expect(mono.creditUsed, 11500.0);
+      expect(mono.ownFunds, 0.0);
+      expect(mono.creditUtilizationPercent, 8);
+      expect(state.totalDebtInBase, 11500.0);
+      expect(state.netWorthInBase, -11500.0);
+
+      // 3. Доступный остаток выше лимита на ПриватБанке: лимит 70 000, доступно 75 000 -> +5 000 личных, долг 0.
+      notifier.updateAccount(
+        accountId: 'privat_credit',
+        name: 'ПриватБанк Универсальная',
+        creditLimit: 70000.0,
+        balance: 75000.0,
+      );
+
+      state = container.read(champStateProvider);
+      final privat = state.accountById('privat_credit')!;
+      expect(privat.creditUsed, 0.0);
+      expect(privat.ownFunds, 5000.0);
+      expect(privat.creditUtilizationPercent, 0);
+      expect(state.totalAssetsInBase, 5000.0);
+      expect(state.totalDebtInBase, 11500.0);
+      expect(state.netWorthInBase, -6500.0);
+
+      // 4. Новый расход 500 ₴ с Monobank Black (отключим округление для чистого расчёта).
+      notifier.updateSavingsRule(
+        state.savingsRule.copyWith(roundUpEnabled: false),
+      );
+      notifier.addTransaction(
+        type: TransactionType.expense,
+        accountId: 'mono_black',
+        amount: 500.0,
+        category: 'Продукты',
+        description: 'Покупка в супермаркете',
+      );
+
+      state = container.read(champStateProvider);
+      mono = state.accountById('mono_black')!;
+      expect(mono.balance, 138000.0);
+      expect(mono.creditUsed, 12000.0);
+      expect(state.totalDebtInBase, 12000.0);
+      expect(state.netWorthInBase, -7000.0);
+    });
+  });
 }

@@ -44,6 +44,9 @@ void main() {
     expect(find.byIcon(Icons.auto_awesome_outlined), findsOneWidget);
     expect(find.text('LOCAL'), findsOneWidget);
 
+    // На десктопе (>= 768) нижняя панель навигации не отображается.
+    expect(find.text('Кошельки'), findsNothing);
+
     // Проверка переключения OLED Dark -> Crisp Light без перезапуска.
     expect(find.byIcon(Icons.light_mode_outlined), findsOneWidget);
     await tester.tap(find.byIcon(Icons.light_mode_outlined));
@@ -52,7 +55,7 @@ void main() {
   });
 
   testWidgets(
-      'CHAMP Finance рендерит мобильный лейаут (375x812) без переполнений и не обрезает иконку {}',
+      'CHAMP Finance рендерит мобильный лейаут (375x812) с 3 вкладками нижней навигации и без переполнений',
       (WidgetTester tester) async {
     SharedPreferences.setMockInitialValues(<String, Object>{});
     final prefs = await SharedPreferences.getInstance();
@@ -74,21 +77,49 @@ void main() {
     );
     await tester.pumpAndSettle();
 
+    // Вкладка 1: Обзор
     expect(find.text('CHAMP'), findsOneWidget);
     expect(find.text('− Расход'), findsOneWidget);
     expect(find.text('+ Доход'), findsOneWidget);
     expect(find.text('⇄ Перевод'), findsOneWidget);
     expect(find.textContaining('Курсы:'), findsOneWidget);
+    expect(find.text('Начать с чистого листа'), findsOneWidget);
 
-    // Иконка `{}` должна полностью помещаться внутри ширины 375px без обрезания справа.
+    // Иконка `{}` полностью помещается внутри ширины 375px без обрезания справа.
     final dataBtnFinder = find.byIcon(Icons.data_object_rounded);
     expect(dataBtnFinder, findsOneWidget);
     final dataBtnRect = tester.getRect(dataBtnFinder);
     expect(dataBtnRect.right, lessThanOrEqualTo(375.0));
     expect(dataBtnRect.left, greaterThanOrEqualTo(0.0));
 
-    // Кнопка «Начать с чистого листа» присутствует в нижнем футере.
-    expect(find.text('Начать с чистого листа'), findsOneWidget);
+    // Нижняя панель навигации содержит 3 вкладки.
+    expect(find.text('Обзор'), findsOneWidget);
+    expect(find.text('Кошельки'), findsOneWidget);
+    expect(find.text('Аналитика'), findsOneWidget);
+
+    // Переключаемся на вкладку «Кошельки»: видим 7 счетов и обе кредитные карты.
+    await tester.tap(find.text('Кошельки'));
+    await tester.pumpAndSettle();
+    expect(find.text('СЧЕТА И КОШЕЛЬКИ (7)'), findsOneWidget);
+    expect(find.text('Monobank Black'), findsOneWidget);
+    expect(find.text('ПриватБанк Универсальная'), findsOneWidget);
+    expect(find.text('КРЕДИТКА'), findsNWidgets(2));
+
+    // Нажимаем на Monobank Black -> открывается модалка с полями кредитной карты.
+    await tester.tap(find.text('Monobank Black'));
+    await tester.pumpAndSettle();
+    expect(find.text('НАСТРОЙКА КРЕДИТНОЙ КАРТЫ'), findsOneWidget);
+    expect(find.textContaining('Кредитный лимит'), findsOneWidget);
+    expect(find.textContaining('Доступный остаток на карте'), findsOneWidget);
+
+    // Закрываем модалку и переходим на вкладку «Аналитика».
+    await tester.tap(find.text('Отмена'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Аналитика'));
+    await tester.pumpAndSettle();
+    expect(find.text('АВТОНАКОПЛЕНИЯ И КОНВЕРТ'), findsOneWidget);
+    expect(find.text('АНАЛИТИКА И СТРУКТУРА КАПИТАЛА'), findsOneWidget);
+    expect(find.text('ИСТОРИЯ ТРАНЗАКЦИЙ'), findsOneWidget);
   });
 
   test('SwitchThemeData строго монохромен в OLED Dark и Crisp Light', () {
