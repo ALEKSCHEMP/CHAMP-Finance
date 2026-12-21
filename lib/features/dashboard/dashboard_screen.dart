@@ -6,7 +6,7 @@ import '../../core/theme/champ_widgets.dart';
 import '../../models/models.dart';
 import '../../services/champ_state_provider.dart';
 import '../savings_analytics/analytics_panel.dart';
-import '../savings_analytics/savings_panel.dart';
+import '../savings_analytics/goals_panel.dart';
 import '../smart_input/smart_input_card.dart';
 import 'widgets/accounts_section.dart';
 import 'widgets/champ_header.dart';
@@ -16,8 +16,8 @@ import 'widgets/transactions_section.dart';
 
 /// Главный экран CHAMP Finance.
 ///
-/// - На мобильных экранах (`width < 768`) отображает фиксированную нижнюю панель
-///   навигации в строгом монохроме с 3 вкладками: Обзор, Кошельки, Аналитика.
+/// - На мобильных экранах (`width < 768`) отображает ультратонкий нижний док-бар
+///   с 4 горизонтальными вкладками: Обзор, Кошельки, Цели, Аналитика.
 /// - На планшетах и macOS/Web (`width >= 768`) показывает единый адаптивный дашборд.
 class DashboardScreen extends ConsumerStatefulWidget {
   const DashboardScreen({super.key});
@@ -56,6 +56,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     final screenWidth = MediaQuery.of(context).size.width;
     final isMobileNav = screenWidth < 768;
 
+    final incomePromptBanner = IncomeGoalPromptBanner(
+      onNotify: (m) => _notify(context, m),
+    );
+
     final netWorthCard = NetWorthCard(
       onAddExpense: () => showAddTransactionModal(
         context,
@@ -91,7 +95,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
       ),
     );
 
-    final savingsPanel = SavingsPanel(
+    final goalsPanel = GoalsPanel(
       onNotify: (m) => _notify(context, m),
     );
 
@@ -140,25 +144,33 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                     constraints: const BoxConstraints(maxWidth: 1280),
                     child: Padding(
                       padding: const EdgeInsets.symmetric(horizontal: 16),
-                      child: isMobileNav
-                          ? _buildMobileTabContent(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: <Widget>[
+                          // Интерактивный баннер предложения отложить % с нового дохода
+                          incomePromptBanner,
+                          if (isMobileNav)
+                            _buildMobileTabContent(
                               netWorthCard: netWorthCard,
                               smartInputCard: smartInputCard,
                               accountsSection: accountsSection,
-                              savingsPanel: savingsPanel,
+                              goalsPanel: goalsPanel,
                               analyticsPanel: analyticsPanel,
                               transactionsSection: transactionsSection,
                               footer: footer,
                             )
-                          : _buildDesktopDashboard(
+                          else
+                            _buildDesktopDashboard(
                               netWorthCard: netWorthCard,
                               smartInputCard: smartInputCard,
                               accountsSection: accountsSection,
-                              savingsPanel: savingsPanel,
+                              goalsPanel: goalsPanel,
                               analyticsPanel: analyticsPanel,
                               transactionsSection: transactionsSection,
                               footer: footer,
                             ),
+                        ],
+                      ),
                     ),
                   ),
                 ),
@@ -180,7 +192,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     required Widget netWorthCard,
     required Widget smartInputCard,
     required Widget accountsSection,
-    required Widget savingsPanel,
+    required Widget goalsPanel,
     required Widget analyticsPanel,
     required Widget transactionsSection,
     required Widget footer,
@@ -207,13 +219,19 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
           ],
         );
       case 2:
-      default:
-        // Вкладка 3: Аналитика (Автонакопления, Структура капитала, История)
+        // Вкладка 3: Цели (гибкие финансовые цели и ручное пополнение)
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: <Widget>[
-            savingsPanel,
-            const SizedBox(height: 16),
+            goalsPanel,
+          ],
+        );
+      case 3:
+      default:
+        // Вкладка 4: Аналитика (Структура капитала и История транзакций)
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
             analyticsPanel,
             const SizedBox(height: 16),
             transactionsSection,
@@ -226,7 +244,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     required Widget netWorthCard,
     required Widget smartInputCard,
     required Widget accountsSection,
-    required Widget savingsPanel,
+    required Widget goalsPanel,
     required Widget analyticsPanel,
     required Widget transactionsSection,
     required Widget footer,
@@ -259,18 +277,18 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
             accountsSection,
             const SizedBox(height: 22),
 
-            // Строка 3: Автонакопления (4 колонки) + Аналитика (8 колонок)
+            // Строка 3: Цели (4 колонки) + Аналитика (8 колонок)
             if (isDesktop)
               Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[
-                  Expanded(flex: 4, child: savingsPanel),
+                  Expanded(flex: 4, child: goalsPanel),
                   const SizedBox(width: 20),
                   Expanded(flex: 8, child: analyticsPanel),
                 ],
               )
             else ...[
-              savingsPanel,
+              goalsPanel,
               const SizedBox(height: 16),
               analyticsPanel,
             ],
@@ -356,8 +374,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
   }
 }
 
-/// Ультракомпактный монохромный док-бар для мобильных экранов (`width < 768`).
-/// Без SafeArea снизу: общая высота 44 px, прижатие к физическому нижнему краю экрана iPhone.
+/// Ультратонкий монохромный док-бар для мобильных экранов (`width < 768`).
+/// 4 компактные горизонтальные вкладки (Обзор, Кошельки, Цели, Аналитика),
+/// без SafeArea снизу, высота 44 px, прижатие к физическому нижнему краю iPhone.
 class _ChampBottomNavBar extends StatelessWidget {
   const _ChampBottomNavBar({
     required this.currentIndex,
@@ -399,11 +418,18 @@ class _ChampBottomNavBar extends StatelessWidget {
               onTap: () => onTap(1),
             ),
             _BottomNavItem(
+              label: 'Цели',
+              icon: Icons.flag_outlined,
+              activeIcon: Icons.flag_rounded,
+              selected: currentIndex == 2,
+              onTap: () => onTap(2),
+            ),
+            _BottomNavItem(
               label: 'Аналитика',
               icon: Icons.pie_chart_outline_rounded,
               activeIcon: Icons.pie_chart_rounded,
-              selected: currentIndex == 2,
-              onTap: () => onTap(2),
+              selected: currentIndex == 3,
+              onTap: () => onTap(3),
             ),
           ],
         ),
@@ -442,8 +468,8 @@ class _BottomNavItem extends StatelessWidget {
             // Тонкий индикатор 2 px сверху над активной вкладкой.
             Positioned(
               top: 0,
-              left: 16,
-              right: 16,
+              left: 10,
+              right: 10,
               child: AnimatedContainer(
                 duration: const Duration(milliseconds: 160),
                 curve: Curves.easeOutCubic,
@@ -453,24 +479,24 @@ class _BottomNavItem extends StatelessWidget {
             ),
             Center(
               child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 6),
+                padding: const EdgeInsets.symmetric(horizontal: 4),
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: <Widget>[
                     Icon(
                       selected ? activeIcon : icon,
-                      size: 16,
+                      size: 15,
                       color: color,
                     ),
-                    const SizedBox(width: 5),
+                    const SizedBox(width: 4),
                     Flexible(
                       child: Text(
                         label,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: ChampTypography.mono(
-                          fontSize: 11,
+                          fontSize: 10.5,
                           fontWeight:
                               selected ? FontWeight.w600 : FontWeight.w400,
                           color: color,

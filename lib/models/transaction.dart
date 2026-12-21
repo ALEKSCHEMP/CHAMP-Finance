@@ -36,8 +36,8 @@ const List<String> kIncomeCategories = <String>[
 List<String> get kAllFilterCategories => <String>{
       ...kExpenseCategories,
       ...kIncomeCategories,
+      'Цели',
       'Накопления',
-      'Автонакопление',
       'Перевод',
     }.toList();
 

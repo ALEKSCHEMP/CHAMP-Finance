@@ -160,8 +160,8 @@ class _AddTransactionFormState extends ConsumerState<_AddTransactionForm> {
     final baseMsg = widget.type == TransactionType.expense
         ? 'Расход добавлен'
         : 'Доход зачислен';
-    final extra = feedback?.autoSaveMessage != null
-        ? ' • ${feedback!.autoSaveMessage}'
+    final extra = feedback?.hasPendingGoalSuggestion == true
+        ? ' • Можно отложить по целям'
         : '';
     widget.onNotify('$baseMsg$extra');
   }
@@ -1100,7 +1100,7 @@ Future<bool> showCleanSlateConfirmModal(
             const _ModalHeader(title: 'Начать с чистого листа'),
             const SizedBox(height: 10),
             Text(
-              'Все 7 счетов останутся в портфеле, но их балансы и кредитный долг станут 0, история транзакций и счётчик автонакоплений будут очищены. Это действие сохранится локально.',
+              'Все 7 счетов останутся в портфеле, но их балансы и кредитный долг станут 0, история транзакций будет очищена, а в целях останется базовый «Резервный фонд» с 0. Это действие сохранится локально.',
               style: TextStyle(
                 fontSize: 12.5,
                 height: 1.45,
@@ -1561,4 +1561,586 @@ class _AiSettingsFormState extends ConsumerState<_AiSettingsForm> {
       ],
     );
   }
+}
+
+/// 8. Модальное окно создания / редактирования финансовой цели.
+Future<void> showGoalFormModal(
+  BuildContext context, {
+  SavingsGoal? existing,
+  required ValueChanged<String> onNotify,
+}) {
+  return _showChampModal<void>(
+    context,
+    _GoalForm(existing: existing, onNotify: onNotify),
+  );
+}
+
+class _GoalForm extends ConsumerStatefulWidget {
+  const _GoalForm({
+    required this.existing,
+    required this.onNotify,
+  });
+
+  final SavingsGoal? existing;
+  final ValueChanged<String> onNotify;
+
+  @override
+  ConsumerState<_GoalForm> createState() => _GoalFormState();
+}
+
+class _GoalFormState extends ConsumerState<_GoalForm> {
+  final _formKey = GlobalKey<FormState>();
+  late final TextEditingController _titleCtrl;
+  late final TextEditingController _targetCtrl;
+  late final TextEditingController _currentCtrl;
+  late final TextEditingController _percentCtrl;
+
+  late ChampCurrency _currency;
+  late String _linkedAccountId;
+
+  static const List<double> _quickPercents = <double>[0, 5, 10, 15, 20];
+
+  @override
+  void initState() {
+    super.initState();
+    final existing = widget.existing;
+    final accounts = ref.read(champStateProvider).accounts;
+
+    _titleCtrl = TextEditingController(text: existing?.title ?? '');
+    _targetCtrl = TextEditingController(
+      text: existing != null ? existing.targetAmount.toStringAsFixed(0) : '',
+    );
+    _currentCtrl = TextEditingController(
+      text: existing != null ? existing.currentAmount.toStringAsFixed(2) : '0',
+    );
+    _percentCtrl = TextEditingController(
+      text: existing != null
+          ? (existing.incomePercent % 1 == 0
+              ? existing.incomePercent.toStringAsFixed(0)
+              : existing.incomePercent.toStringAsFixed(1))
+          : '10',
+    );
+
+    _currency = existing?.currency ?? ChampCurrency.uah;
+    if (existing != null &&
+        accounts.any((a) => a.id == existing.linkedAccountId)) {
+      _linkedAccountId = existing.linkedAccountId;
+    } else if (accounts.any((a) => a.id == 'privat_envelope')) {
+      _linkedAccountId = 'privat_envelope';
+    } else {
+      _linkedAccountId =
+          accounts.isNotEmpty ? accounts.first.id : 'privat_envelope';
+    }
+  }
+
+  @override
+  void dispose() {
+    _titleCtrl.dispose();
+    _targetCtrl.dispose();
+    _currentCtrl.dispose();
+    _percentCtrl.dispose();
+    super.dispose();
+  }
+
+  double _parseNum(String raw, double fallback) {
+    final cleaned = raw.trim().replaceAll(' ', '').replaceAll(',', '.');
+    return double.tryParse(cleaned) ?? fallback;
+  }
+
+  void _submit() {
+    if (!_formKey.currentState!.validate()) return;
+    final title = _titleCtrl.text.trim();
+    final target = _parseNum(_targetCtrl.text, 0);
+    final current = _parseNum(_currentCtrl.text, 0).clamp(0.0, 1e12).toDouble();
+    final percent =
+        _parseNum(_percentCtrl.text, 0).clamp(0.0, 100.0).toDouble();
+
+    final notifier = ref.read(champStateProvider.notifier);
+    if (widget.existing == null) {
+      notifier.addGoal(
+        title: title,
+        targetAmount: target,
+        currentAmount: current,
+        currency: _currency,
+        incomePercent: percent,
+        linkedAccountId: _linkedAccountId,
+      );
+      Navigator.of(context).pop();
+      widget.onNotify('Цель «$title» создана');
+    } else {
+      notifier.updateGoal(
+        widget.existing!.copyWith(
+          title: title,
+          targetAmount: target,
+          currentAmount: current,
+          currency: _currency,
+          incomePercent: percent,
+          linkedAccountId: _linkedAccountId,
+        ),
+      );
+      Navigator.of(context).pop();
+      widget.onNotify('Цель «$title» обновлена');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.champColors;
+    final accounts = ref.watch(champStateProvider).accounts;
+    final isEditing = widget.existing != null;
+    final currentPct = _parseNum(_percentCtrl.text, 0);
+
+    return Form(
+      key: _formKey,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          _ModalHeader(title: isEditing ? 'Редактировать цель' : 'Новая цель'),
+          const SizedBox(height: 16),
+          const _FieldLabel('Название цели'),
+          TextFormField(
+            controller: _titleCtrl,
+            style: TextStyle(fontSize: 14, color: c.textPrimary),
+            decoration: const InputDecoration(
+              hintText: 'Например: Резервный фонд, MacBook, Отпуск',
+            ),
+            validator: (v) =>
+                (v == null || v.trim().isEmpty) ? 'Введите название цели' : null,
+          ),
+          const SizedBox(height: 14),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Expanded(
+                flex: 3,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    const _FieldLabel('Целевая сумма'),
+                    TextFormField(
+                      controller: _targetCtrl,
+                      keyboardType:
+                          const TextInputType.numberWithOptions(decimal: true),
+                      style: ChampTypography.mono(
+                        fontSize: 14,
+                        color: c.textPrimary,
+                      ),
+                      decoration: const InputDecoration(hintText: '50000'),
+                      validator: (v) {
+                        final n = _parseNum(v ?? '', 0);
+                        if (n <= 0) return 'Укажите сумму';
+                        return null;
+                      },
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                flex: 2,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    const _FieldLabel('Валюта'),
+                    DropdownButtonFormField<ChampCurrency>(
+                      value: _currency,
+                      isExpanded: true,
+                      dropdownColor: c.bgPrimary,
+                      style: ChampTypography.mono(
+                        fontSize: 13,
+                        color: c.textPrimary,
+                      ),
+                      items: ChampCurrency.values
+                          .map(
+                            (curr) => DropdownMenuItem<ChampCurrency>(
+                              value: curr,
+                              child: Text('${curr.code} (${curr.symbol})'),
+                            ),
+                          )
+                          .toList(),
+                      onChanged: (v) {
+                        if (v != null) setState(() => _currency = v);
+                      },
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          if (isEditing) ...[
+            const SizedBox(height: 14),
+            _FieldLabel('Уже накоплено (${_currency.symbol})'),
+            TextFormField(
+              controller: _currentCtrl,
+              keyboardType:
+                  const TextInputType.numberWithOptions(decimal: true),
+              style: ChampTypography.mono(fontSize: 14, color: c.textPrimary),
+            ),
+          ],
+          const SizedBox(height: 14),
+          const _FieldLabel('Счёт хранения'),
+          DropdownButtonFormField<String>(
+            value: _linkedAccountId,
+            isExpanded: true,
+            dropdownColor: c.bgPrimary,
+            style: ChampTypography.mono(fontSize: 12.5, color: c.textPrimary),
+            items: accounts
+                .map(
+                  (a) => DropdownMenuItem<String>(
+                    value: a.id,
+                    child: Text(
+                      '${a.name} (${a.currency.code})',
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                )
+                .toList(),
+            onChanged: (v) {
+              if (v != null) setState(() => _linkedAccountId = v);
+            },
+          ),
+          const SizedBox(height: 14),
+          const _FieldLabel('Процент от дохода (0% — только ручное накопление)'),
+          TextFormField(
+            controller: _percentCtrl,
+            onChanged: (_) => setState(() {}),
+            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+            style: ChampTypography.mono(fontSize: 14, color: c.textPrimary),
+            decoration: const InputDecoration(
+              hintText: 'Например: 10 (или 0 для ручного режима)',
+              suffixText: '%',
+            ),
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: _quickPercents.map((pct) {
+              final active = (currentPct - pct).abs() < 0.01;
+              return GestureDetector(
+                onTap: () {
+                  setState(() {
+                    _percentCtrl.text = pct.toStringAsFixed(0);
+                  });
+                },
+                child: ChampBadge(
+                  label: pct == 0 ? '0% (ручное)' : '${pct.toStringAsFixed(0)}%',
+                  inverted: active,
+                ),
+              );
+            }).toList(),
+          ),
+          const SizedBox(height: 20),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.end,
+            children: <Widget>[
+              ChampOutlineButton(
+                onPressed: () => Navigator.of(context).pop(),
+                minHeight: 40,
+                child: Text(
+                  'Отмена',
+                  style: ChampTypography.mono(
+                    fontSize: 12,
+                    color: c.textPrimary,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              ChampPrimaryButton(
+                onPressed: _submit,
+                minHeight: 40,
+                child: Text(
+                  isEditing ? 'Сохранить' : 'Создать цель',
+                  style: ChampTypography.mono(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: c.accentText,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 9. Модальное окно ручного пополнения цели с выбранного счёта.
+Future<void> showContributeGoalModal(
+  BuildContext context, {
+  required SavingsGoal goal,
+  required ValueChanged<String> onNotify,
+}) {
+  return _showChampModal<void>(
+    context,
+    _ContributeGoalForm(goal: goal, onNotify: onNotify),
+  );
+}
+
+class _ContributeGoalForm extends ConsumerStatefulWidget {
+  const _ContributeGoalForm({
+    required this.goal,
+    required this.onNotify,
+  });
+
+  final SavingsGoal goal;
+  final ValueChanged<String> onNotify;
+
+  @override
+  ConsumerState<_ContributeGoalForm> createState() =>
+      _ContributeGoalFormState();
+}
+
+class _ContributeGoalFormState extends ConsumerState<_ContributeGoalForm> {
+  final _amountCtrl = TextEditingController();
+  late String _fromAccountId;
+
+  @override
+  void initState() {
+    super.initState();
+    final accounts = ref.read(champStateProvider).accounts;
+    // По умолчанию предлагаем счет, отличный от счета хранения цели (например Monobank Black).
+    final preferred = accounts.firstWhere(
+      (a) => a.id != widget.goal.linkedAccountId,
+      orElse: () => accounts.first,
+    );
+    _fromAccountId = preferred.id;
+  }
+
+  @override
+  void dispose() {
+    _amountCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.champColors;
+    final state = ref.watch(champStateProvider);
+    final goal = widget.goal;
+    final fromAcc = state.accountById(_fromAccountId) ?? state.accounts.first;
+    final linkedAcc = state.accountById(goal.linkedAccountId);
+    final amount = double.tryParse(
+          _amountCtrl.text.trim().replaceAll(' ', '').replaceAll(',', '.'),
+        ) ??
+        0.0;
+    final converted = state.rates.convert(
+      amount,
+      fromAcc.currency,
+      goal.currency,
+    );
+    final newCurrent = goal.currentAmount + converted;
+    final newPct = goal.targetAmount > 0
+        ? ((newCurrent / goal.targetAmount) * 100).round().clamp(0, 100)
+        : 0;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: <Widget>[
+        _ModalHeader(title: 'Пополнить цель «${goal.title}»'),
+        const SizedBox(height: 6),
+        Text(
+          'Счёт хранения: ${linkedAcc?.name ?? goal.linkedAccountId}',
+          style: ChampTypography.mono(fontSize: 10.5, color: c.textSecondary),
+        ),
+        const SizedBox(height: 14),
+        const _FieldLabel('Списать со счёта'),
+        DropdownButtonFormField<String>(
+          value: _fromAccountId,
+          isExpanded: true,
+          dropdownColor: c.bgPrimary,
+          style: ChampTypography.mono(fontSize: 12.5, color: c.textPrimary),
+          items: state.accounts
+              .map(
+                (a) => DropdownMenuItem<String>(
+                  value: a.id,
+                  child: Text(
+                    '${a.name} (${MoneyFormatter.format(a.balance, a.currency)})',
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              )
+              .toList(),
+          onChanged: (v) {
+            if (v != null) setState(() => _fromAccountId = v);
+          },
+        ),
+        const SizedBox(height: 14),
+        _FieldLabel('Сумма пополнения (${fromAcc.currency.code})'),
+        TextField(
+          controller: _amountCtrl,
+          onChanged: (_) => setState(() {}),
+          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+          style: ChampTypography.mono(fontSize: 14, color: c.textPrimary),
+          decoration: const InputDecoration(hintText: '0.00'),
+        ),
+        const SizedBox(height: 14),
+        Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: c.bgSecondary,
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: c.border),
+          ),
+          child: Column(
+            children: <Widget>[
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: <Widget>[
+                  Expanded(
+                    child: Text(
+                      'В цель зачислится:',
+                      overflow: TextOverflow.ellipsis,
+                      style: ChampTypography.mono(
+                        fontSize: 11,
+                        color: c.textSecondary,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    '+${MoneyFormatter.format(converted, goal.currency)}',
+                    style: ChampTypography.mono(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                      color: c.textPrimary,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 4),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: <Widget>[
+                  Expanded(
+                    child: Text(
+                      'Новый прогресс:',
+                      overflow: TextOverflow.ellipsis,
+                      style: ChampTypography.mono(
+                        fontSize: 11,
+                        color: c.textSecondary,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    '$newPct% (${MoneyFormatter.format(newCurrent, goal.currency)})',
+                    style: ChampTypography.mono(
+                      fontSize: 11,
+                      color: c.textPrimary,
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 20),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.end,
+          children: <Widget>[
+            ChampOutlineButton(
+              onPressed: () => Navigator.of(context).pop(),
+              minHeight: 40,
+              child: Text(
+                'Отмена',
+                style: ChampTypography.mono(fontSize: 12, color: c.textPrimary),
+              ),
+            ),
+            const SizedBox(width: 8),
+            ChampPrimaryButton(
+              onPressed: () {
+                if (amount <= 0) {
+                  widget.onNotify('Введите сумму пополнения');
+                  return;
+                }
+                ref.read(champStateProvider.notifier).contributeToGoal(
+                      goalId: goal.id,
+                      fromAccountId: _fromAccountId,
+                      amountFromAccount: amount,
+                    );
+                Navigator.of(context).pop();
+                widget.onNotify(
+                  'Цель «${goal.title}» пополнена (+${MoneyFormatter.format(converted, goal.currency)})',
+                );
+              },
+              minHeight: 40,
+              child: Text(
+                'Пополнить',
+                style: ChampTypography.mono(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color: c.accentText,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
+/// 10. Модальное окно подтверждения удаления цели.
+Future<bool?> showDeleteGoalConfirmModal(
+  BuildContext context, {
+  required SavingsGoal goal,
+}) {
+  return _showChampModal<bool>(
+    context,
+    Builder(
+      builder: (dialogContext) {
+        final c = dialogContext.champColors;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            const _ModalHeader(title: 'Удалить цель'),
+            const SizedBox(height: 10),
+            Text(
+              'Удалить цель «${goal.title}»? Средства на привязанном счёте сохранятся без изменений.',
+              style: TextStyle(
+                fontSize: 12.5,
+                height: 1.45,
+                color: c.textSecondary,
+              ),
+            ),
+            const SizedBox(height: 20),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: <Widget>[
+                ChampOutlineButton(
+                  onPressed: () => Navigator.of(dialogContext).pop(false),
+                  minHeight: 40,
+                  child: Text(
+                    'Отмена',
+                    style: ChampTypography.mono(
+                      fontSize: 12,
+                      color: c.textPrimary,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                ChampPrimaryButton(
+                  onPressed: () => Navigator.of(dialogContext).pop(true),
+                  minHeight: 40,
+                  child: Text(
+                    'Удалить',
+                    style: ChampTypography.mono(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      color: c.accentText,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        );
+      },
+    ),
+  );
 }

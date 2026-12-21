@@ -68,9 +68,11 @@ void main() {
       expect(restored.accounts.length, original.accounts.length);
       expect(restored.transactions.length, original.transactions.length);
       expect(restored.rates.usd, original.rates.usd);
+      expect(restored.goals.length, original.goals.length);
+      expect(restored.goals.first.title, original.goals.first.title);
       expect(
-        restored.savingsRule.roundUpStep,
-        original.savingsRule.roundUpStep,
+        restored.goals.first.incomePercent,
+        original.goals.first.incomePercent,
       );
     });
   });
@@ -326,45 +328,8 @@ void main() {
     });
   });
 
-  group('ChampStateNotifier: автонакопления, откат и анти-спам обновления', () {
-    test('применяет округление трат в ПриватБанк Конверт', () async {
-      final prefs = await SharedPreferences.getInstance();
-      final container = ProviderContainer(
-        overrides: [
-          storageServiceProvider.overrideWithValue(StorageService(prefs)),
-        ],
-      );
-      addTearDown(container.dispose);
-
-      final beforeMono =
-          container.read(champStateProvider).accountById('mono_black')!.balance;
-      final beforeEnv = container
-          .read(champStateProvider)
-          .accountById('privat_envelope')!
-          .balance;
-
-      // Шаг округления по умолчанию — 50 ₴: 125 ₴ -> сдача 25 ₴ уходит в Конверт.
-      final feedback = container.read(champStateProvider.notifier).addTransaction(
-            type: TransactionType.expense,
-            accountId: 'mono_black',
-            amount: 125.0,
-            category: 'Кафе и рестораны',
-            description: 'Кофе',
-          );
-
-      expect(feedback?.autoSaveMessage, isNotNull);
-      final afterMono =
-          container.read(champStateProvider).accountById('mono_black')!.balance;
-      final afterEnv = container
-          .read(champStateProvider)
-          .accountById('privat_envelope')!
-          .balance;
-
-      expect(afterMono, closeTo(beforeMono - 150.0, 0.01));
-      expect(afterEnv, closeTo(beforeEnv + 25.0, 0.01));
-    });
-
-    test('применяет отчисление % с дохода и откатывает балансы при удалении',
+  group('ChampStateNotifier: цели, отсутствие скрытых списаний и откат', () {
+    test('списывает расход строго со счёта траты без скрытого округления и переводов',
         () async {
       final prefs = await SharedPreferences.getInstance();
       final container = ProviderContainer(
@@ -374,48 +339,179 @@ void main() {
       );
       addTearDown(container.dispose);
 
+      final beforeState = container.read(champStateProvider);
+      final beforeMono = beforeState.accountById('mono_black')!.balance;
+      final beforeEnv = beforeState.accountById('privat_envelope')!.balance;
+      final beforeTxCount = beforeState.transactions.length;
+
+      final feedback = container.read(champStateProvider.notifier).addTransaction(
+            type: TransactionType.expense,
+            accountId: 'mono_black',
+            amount: 125.0,
+            category: 'Кафе и рестораны',
+            description: 'Кофе',
+          );
+
+      expect(feedback, isNotNull);
+      expect(feedback!.hasPendingGoalSuggestion, isFalse);
+
+      final afterState = container.read(champStateProvider);
+      // Строгое списание ровно 125 ₴: никакого округления и никаких переводов в Конверт.
+      expect(
+        afterState.accountById('mono_black')!.balance,
+        closeTo(beforeMono - 125.0, 0.01),
+      );
+      expect(
+        afterState.accountById('privat_envelope')!.balance,
+        closeTo(beforeEnv, 0.01),
+      );
+      expect(afterState.transactions.length, beforeTxCount + 1);
+      expect(container.read(pendingIncomeAllocationProvider), isNull);
+    });
+
+    test(
+        'доход не списывается автоматически, а формирует предложение отложить по целям с подтверждением в 1 клик',
+        () async {
+      final prefs = await SharedPreferences.getInstance();
+      final container = ProviderContainer(
+        overrides: [
+          storageServiceProvider.overrideWithValue(StorageService(prefs)),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      final notifier = container.read(champStateProvider.notifier);
       final beforeWhite =
           container.read(champStateProvider).accountById('mono_white')!.balance;
       final beforeEnv = container
           .read(champStateProvider)
           .accountById('privat_envelope')!
           .balance;
+      final beforeGoal =
+          container.read(champStateProvider).goalById('goal_reserve')!.currentAmount;
 
-      // По умолчанию 10% от дохода 1000 ₴ -> +900 ₴ на White, +100 ₴ в Конверт.
-      container.read(champStateProvider.notifier).addTransaction(
-            type: TransactionType.income,
-            accountId: 'mono_white',
-            amount: 1000.0,
-            category: 'Зарплата / Фриланс',
-            description: 'Фриланс',
-          );
+      // 1. Добавляем доход 1000 ₴: деньги полностью зачисляются без скрытого списания.
+      final feedback = notifier.addTransaction(
+        type: TransactionType.income,
+        accountId: 'mono_white',
+        amount: 1000.0,
+        category: 'Зарплата / Фриланс',
+        description: 'Фриланс',
+      );
+      expect(feedback?.hasPendingGoalSuggestion, isTrue);
 
-      final midWhite =
-          container.read(champStateProvider).accountById('mono_white')!.balance;
-      final midEnv = container
-          .read(champStateProvider)
-          .accountById('privat_envelope')!
-          .balance;
-      expect(midWhite, closeTo(beforeWhite + 900.0, 0.01));
-      expect(midEnv, closeTo(beforeEnv + 100.0, 0.01));
+      var state = container.read(champStateProvider);
+      expect(
+        state.accountById('mono_white')!.balance,
+        closeTo(beforeWhite + 1000.0, 0.01),
+      );
+      expect(
+        state.accountById('privat_envelope')!.balance,
+        closeTo(beforeEnv, 0.01),
+      );
 
-      // Откат двух последних транзакций (автоперевод + доход).
-      final txList = container.read(champStateProvider).transactions;
-      container
-          .read(champStateProvider.notifier)
-          .deleteTransaction(txList[0].id);
-      container
-          .read(champStateProvider.notifier)
-          .deleteTransaction(txList[1].id);
+      // Проверяем сформированное предложение (10% от 1000 ₴ = 100 ₴).
+      final pending = container.read(pendingIncomeAllocationProvider);
+      expect(pending, isNotNull);
+      expect(pending!.totalSuggestedInUah, closeTo(100.0, 0.01));
+      expect(pending.items.length, 1);
+      expect(pending.items.first.goalId, 'goal_reserve');
 
-      final endWhite =
-          container.read(champStateProvider).accountById('mono_white')!.balance;
-      final endEnv = container
-          .read(champStateProvider)
-          .accountById('privat_envelope')!
-          .balance;
-      expect(endWhite, closeTo(beforeWhite, 0.01));
-      expect(endEnv, closeTo(beforeEnv, 0.01));
+      // 2. Подтверждаем предложение в один клик.
+      final applied = notifier.applyPendingIncomeAllocation();
+      expect(applied, 1);
+      expect(container.read(pendingIncomeAllocationProvider), isNull);
+
+      state = container.read(champStateProvider);
+      expect(
+        state.accountById('mono_white')!.balance,
+        closeTo(beforeWhite + 900.0, 0.01),
+      );
+      expect(
+        state.accountById('privat_envelope')!.balance,
+        closeTo(beforeEnv + 100.0, 0.01),
+      );
+      expect(
+        state.goalById('goal_reserve')!.currentAmount,
+        closeTo(beforeGoal + 100.0, 0.01),
+      );
+
+      // 3. Откат последних двух транзакций (перевод на цель + доход) восстанавливает балансы счетов.
+      final txList = state.transactions;
+      notifier.deleteTransaction(txList[0].id);
+      notifier.deleteTransaction(txList[1].id);
+      state = container.read(champStateProvider);
+      expect(
+        state.accountById('mono_white')!.balance,
+        closeTo(beforeWhite, 0.01),
+      );
+      expect(
+        state.accountById('privat_envelope')!.balance,
+        closeTo(beforeEnv, 0.01),
+      );
+    });
+
+    test('поддерживает создание, редактирование, ручное пополнение и удаление целей',
+        () async {
+      final prefs = await SharedPreferences.getInstance();
+      final container = ProviderContainer(
+        overrides: [
+          storageServiceProvider.overrideWithValue(StorageService(prefs)),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      final notifier = container.read(champStateProvider.notifier);
+
+      // Создаем цель в EUR с 0% (ручное накопление).
+      notifier.addGoal(
+        title: 'Отпуск в Европе',
+        targetAmount: 2000.0,
+        currency: ChampCurrency.eur,
+        incomePercent: 0.0,
+        linkedAccountId: 'cash_eur',
+      );
+
+      var state = container.read(champStateProvider);
+      expect(state.goals.length, 2);
+      final created = state.goals.last;
+      expect(created.title, 'Отпуск в Европе');
+      expect(created.currency, ChampCurrency.eur);
+      expect(created.incomePercent, 0.0);
+
+      // Редактируем цель: задаем 5% от дохода и цель 2500 EUR.
+      notifier.updateGoal(
+        created.copyWith(targetAmount: 2500.0, incomePercent: 5.0),
+      );
+      state = container.read(champStateProvider);
+      final edited = state.goalById(created.id)!;
+      expect(edited.targetAmount, 2500.0);
+      expect(edited.incomePercent, 5.0);
+
+      // Пополняем цель с Monobank White на 4480 UAH (курс EUR = 44.80 -> +100 EUR).
+      final beforeWhite = state.accountById('mono_white')!.balance;
+      final beforeEur = state.accountById('cash_eur')!.balance;
+      final ok = notifier.contributeToGoal(
+        goalId: edited.id,
+        fromAccountId: 'mono_white',
+        amountFromAccount: 4480.0,
+      );
+      expect(ok, isTrue);
+
+      state = container.read(champStateProvider);
+      expect(
+        state.accountById('mono_white')!.balance,
+        closeTo(beforeWhite - 4480.0, 0.01),
+      );
+      expect(
+        state.accountById('cash_eur')!.balance,
+        closeTo(beforeEur + 100.0, 0.01),
+      );
+      expect(state.goalById(edited.id)!.currentAmount, closeTo(100.0, 0.01));
+
+      // Удаляем созданную цель.
+      notifier.deleteGoal(edited.id);
+      expect(container.read(champStateProvider).goals.length, 1);
     });
 
     test('защищает ручное обновление курсов от спама кликами (cooldown)',
@@ -459,7 +555,7 @@ void main() {
     });
 
     test(
-        'resetToCleanSlate обнуляет балансы 7 счетов, кредитный долг, историю и сохраняет чистое состояние после перезапуска',
+        'resetToCleanSlate обнуляет балансы 7 счетов, кредитный долг, историю и оставляет базовую цель «Резервный фонд» с 0.0',
         () async {
       final prefs = await SharedPreferences.getInstance();
       final storage = StorageService(prefs);
@@ -474,7 +570,7 @@ void main() {
       final before = container.read(champStateProvider);
       expect(before.accounts.length, 7);
       expect(before.transactions, isNotEmpty);
-      expect(before.savingsRule.totalAutoSavedUah, greaterThan(0));
+      expect(before.goals.first.currentAmount, greaterThan(0));
       expect(before.totalDebtInBase, greaterThan(0));
 
       // Выполняем очистку к чистому листу.
@@ -482,24 +578,14 @@ void main() {
 
       final clean = container.read(champStateProvider);
       expect(clean.accounts.length, 7);
-      expect(
-        clean.accounts.map((a) => a.id).toList(),
-        <String>[
-          'mono_black',
-          'mono_white',
-          'privat_credit',
-          'privat_envelope',
-          'cash_uah',
-          'cash_eur',
-          'whitebit_usdt',
-        ],
-      );
       for (final acc in clean.accounts) {
         expect(acc.balance, 0.0, reason: 'Баланс счета ${acc.name} должен быть 0');
         expect(acc.usedCredit, 0.0, reason: 'Кредитный долг ${acc.name} должен быть 0');
       }
       expect(clean.transactions, isEmpty);
-      expect(clean.savingsRule.totalAutoSavedUah, 0.0);
+      expect(clean.goals.length, 1);
+      expect(clean.goals.first.title, 'Резервный фонд');
+      expect(clean.goals.first.currentAmount, 0.0);
       expect(clean.netWorthInBase, 0.0);
       expect(clean.totalAssetsInBase, 0.0);
       expect(clean.totalDebtInBase, 0.0);
@@ -519,7 +605,9 @@ void main() {
         expect(acc.usedCredit, 0.0);
       }
       expect(reloaded.transactions, isEmpty);
-      expect(reloaded.savingsRule.totalAutoSavedUah, 0.0);
+      expect(reloaded.goals.length, 1);
+      expect(reloaded.goals.first.title, 'Резервный фонд');
+      expect(reloaded.goals.first.currentAmount, 0.0);
       expect(reloaded.netWorthInBase, 0.0);
     });
 
@@ -859,10 +947,7 @@ void main() {
       expect(state.totalDebtInBase, 11500.0);
       expect(state.netWorthInBase, -6500.0);
 
-      // 4. Новый расход 500 ₴ с Monobank Black (отключим округление для чистого расчёта).
-      notifier.updateSavingsRule(
-        state.savingsRule.copyWith(roundUpEnabled: false),
-      );
+      // 4. Новый расход 500 ₴ с Monobank Black списывается строго на 500 ₴ без побочных правил.
       notifier.addTransaction(
         type: TransactionType.expense,
         accountId: 'mono_black',

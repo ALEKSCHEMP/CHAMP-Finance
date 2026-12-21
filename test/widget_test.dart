@@ -44,8 +44,10 @@ void main() {
     expect(find.byIcon(Icons.auto_awesome_outlined), findsOneWidget);
     expect(find.text('LOCAL'), findsOneWidget);
 
-    // На десктопе (>= 768) нижняя панель навигации не отображается.
+    // На десктопе (>= 768) нижняя панель навигации не отображается, а раздел «ЦЕЛИ» виден сразу.
     expect(find.text('Кошельки'), findsNothing);
+    expect(find.text('ЦЕЛИ (1)'), findsOneWidget);
+    expect(find.text('+ Новая цель'), findsOneWidget);
 
     // Проверка переключения OLED Dark -> Crisp Light без перезапуска.
     expect(find.byIcon(Icons.light_mode_outlined), findsOneWidget);
@@ -55,7 +57,7 @@ void main() {
   });
 
   testWidgets(
-      'CHAMP Finance рендерит мобильный лейаут (375x812) с 3 вкладками нижней навигации и без переполнений',
+      'CHAMP Finance рендерит мобильный лейаут (375x812) с 4 вкладками нижней навигации и без переполнений',
       (WidgetTester tester) async {
     SharedPreferences.setMockInitialValues(<String, Object>{});
     final prefs = await SharedPreferences.getInstance();
@@ -92,9 +94,10 @@ void main() {
     expect(dataBtnRect.right, lessThanOrEqualTo(375.0));
     expect(dataBtnRect.left, greaterThanOrEqualTo(0.0));
 
-    // Нижняя панель навигации содержит 3 вкладки.
+    // Нижняя панель навигации содержит 4 компактные вкладки.
     expect(find.text('Обзор'), findsOneWidget);
     expect(find.text('Кошельки'), findsOneWidget);
+    expect(find.text('Цели'), findsOneWidget);
     expect(find.text('Аналитика'), findsOneWidget);
 
     // Переключаемся на вкладку «Кошельки»: видим 7 счетов и обе кредитные карты.
@@ -111,13 +114,20 @@ void main() {
     expect(find.text('НАСТРОЙКА КРЕДИТНОЙ КАРТЫ'), findsOneWidget);
     expect(find.textContaining('Кредитный лимит'), findsOneWidget);
     expect(find.textContaining('Доступный остаток на карте'), findsOneWidget);
-
-    // Закрываем модалку и переходим на вкладку «Аналитика».
     await tester.tap(find.text('Отмена'));
     await tester.pumpAndSettle();
+
+    // Переходим на вкладку «Цели»: видим раздел ЦЕЛИ, базовую цель и кнопку «+ Новая цель».
+    await tester.tap(find.text('Цели'));
+    await tester.pumpAndSettle();
+    expect(find.text('ЦЕЛИ (1)'), findsOneWidget);
+    expect(find.text('Резервный фонд'), findsOneWidget);
+    expect(find.text('+ Новая цель'), findsOneWidget);
+    expect(find.text('+ Пополнить'), findsOneWidget);
+
+    // Переходим на вкладку «Аналитика».
     await tester.tap(find.text('Аналитика'));
     await tester.pumpAndSettle();
-    expect(find.text('АВТОНАКОПЛЕНИЯ И КОНВЕРТ'), findsOneWidget);
     expect(find.text('АНАЛИТИКА И СТРУКТУРА КАПИТАЛА'), findsOneWidget);
     expect(find.text('ИСТОРИЯ ТРАНЗАКЦИЙ'), findsOneWidget);
   });

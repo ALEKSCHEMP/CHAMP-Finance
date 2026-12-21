@@ -1,7 +1,7 @@
 import 'account.dart';
 import 'currency.dart';
 import 'currency_rate.dart';
-import 'savings_rule.dart';
+import 'savings_goal.dart';
 import 'transaction.dart';
 
 enum AnalyticsTab {
@@ -27,7 +27,7 @@ class ChampAppState {
     required this.baseCurrency,
     required this.analyticsTab,
     required this.rates,
-    required this.savingsRule,
+    required this.goals,
     required this.accounts,
     required this.transactions,
   });
@@ -36,7 +36,7 @@ class ChampAppState {
   final ChampCurrency baseCurrency;
   final AnalyticsTab analyticsTab;
   final CurrencyRatesSnapshot rates;
-  final SavingsRule savingsRule;
+  final List<SavingsGoal> goals;
   final List<Account> accounts;
   final List<Transaction> transactions;
 
@@ -67,12 +67,19 @@ class ChampAppState {
     return null;
   }
 
+  SavingsGoal? goalById(String id) {
+    for (final g in goals) {
+      if (g.id == id) return g;
+    }
+    return null;
+  }
+
   ChampAppState copyWith({
     bool? isDark,
     ChampCurrency? baseCurrency,
     AnalyticsTab? analyticsTab,
     CurrencyRatesSnapshot? rates,
-    SavingsRule? savingsRule,
+    List<SavingsGoal>? goals,
     List<Account>? accounts,
     List<Transaction>? transactions,
   }) {
@@ -81,7 +88,7 @@ class ChampAppState {
       baseCurrency: baseCurrency ?? this.baseCurrency,
       analyticsTab: analyticsTab ?? this.analyticsTab,
       rates: rates ?? this.rates,
-      savingsRule: savingsRule ?? this.savingsRule,
+      goals: goals ?? this.goals,
       accounts: accounts ?? this.accounts,
       transactions: transactions ?? this.transactions,
     );
@@ -92,7 +99,7 @@ class ChampAppState {
         'baseCurrency': baseCurrency.code,
         'analyticsTab': analyticsTab.name,
         'rates': rates.toJson(),
-        'savingsRules': savingsRule.toJson(),
+        'goals': goals.map((g) => g.toJson()).toList(),
         'accounts': accounts.map((a) => a.toJson()).toList(),
         'transactions': transactions.map((t) => t.toJson()).toList(),
       };
@@ -101,6 +108,39 @@ class ChampAppState {
     final rawAccounts = json['accounts'] as List<dynamic>? ?? const <dynamic>[];
     final rawTransactions =
         json['transactions'] as List<dynamic>? ?? const <dynamic>[];
+
+    final parsedAccounts = rawAccounts
+        .whereType<Map<String, dynamic>>()
+        .map(Account.fromJson)
+        .toList();
+
+    // Поддержка обратной совместимости со старыми снимками без поля `goals`.
+    List<SavingsGoal> parsedGoals;
+    if (json.containsKey('goals') && json['goals'] is List<dynamic>) {
+      parsedGoals = (json['goals'] as List<dynamic>)
+          .whereType<Map<String, dynamic>>()
+          .map(SavingsGoal.fromJson)
+          .toList();
+    } else {
+      Account? envelope;
+      for (final acc in parsedAccounts) {
+        if (acc.id == 'privat_envelope') {
+          envelope = acc;
+          break;
+        }
+      }
+      parsedGoals = <SavingsGoal>[
+        SavingsGoal(
+          id: 'goal_reserve',
+          title: 'Резервный фонд',
+          targetAmount: envelope?.goal ?? 50000.0,
+          currentAmount: envelope?.balance ?? 0.0,
+          currency: ChampCurrency.uah,
+          incomePercent: 10.0,
+          linkedAccountId: 'privat_envelope',
+        ),
+      ];
+    }
 
     return ChampAppState(
       isDark: (json['theme'] as String? ?? 'dark') == 'dark',
@@ -111,13 +151,8 @@ class ChampAppState {
               json['rates'] as Map<String, dynamic>,
             )
           : const CurrencyRatesSnapshot(),
-      savingsRule: json['savingsRules'] is Map<String, dynamic>
-          ? SavingsRule.fromJson(json['savingsRules'] as Map<String, dynamic>)
-          : const SavingsRule(),
-      accounts: rawAccounts
-          .whereType<Map<String, dynamic>>()
-          .map(Account.fromJson)
-          .toList(),
+      goals: parsedGoals,
+      accounts: parsedAccounts,
       transactions: rawTransactions
           .whereType<Map<String, dynamic>>()
           .map(Transaction.fromJson)

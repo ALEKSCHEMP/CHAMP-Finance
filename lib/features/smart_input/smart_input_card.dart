@@ -59,7 +59,7 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard> {
   }) {
     final notifier = ref.read(champStateProvider.notifier);
     final messages = <String>[];
-    final autoSaves = <String>[];
+    var hasGoalSuggestion = false;
 
     for (final tx in items) {
       final feedback = notifier.addTransaction(
@@ -73,25 +73,22 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard> {
       );
       if (feedback != null) {
         messages.add(feedback.primaryMessage);
-        if (feedback.autoSaveMessage != null) {
-          autoSaves.add(feedback.autoSaveMessage!);
+        if (feedback.hasPendingGoalSuggestion) {
+          hasGoalSuggestion = true;
         }
       }
     }
 
     if (messages.isEmpty) return;
 
+    final goalHint = hasGoalSuggestion ? ' • Доступно отложение по целям' : '';
     if (messages.length == 1) {
-      final extra = autoSaves.isNotEmpty ? ' • ${autoSaves.first}' : '';
       widget.onNotify(
-        '$engineLabel: ${messages.first} (${items.first.category})$extra',
+        '$engineLabel: ${messages.first} (${items.first.category})$goalHint',
       );
     } else {
-      final autoSuffix = autoSaves.isNotEmpty
-          ? ' • Автонакоплений: ${autoSaves.length}'
-          : '';
       widget.onNotify(
-        '$engineLabel: добавлено операций (${messages.length})$autoSuffix',
+        '$engineLabel: добавлено операций (${messages.length})$goalHint',
       );
     }
   }

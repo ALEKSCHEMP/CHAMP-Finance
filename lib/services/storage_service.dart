@@ -36,13 +36,17 @@ class StorageService {
       baseCurrency: ChampCurrency.uah,
       analyticsTab: AnalyticsTab.categories,
       rates: RatesService.defaultRates,
-      savingsRule: const SavingsRule(
-        roundUpEnabled: true,
-        roundUpStep: 50,
-        incomeSaveEnabled: true,
-        incomeSavePercent: 10,
-        totalAutoSavedUah: 1420.00,
-      ),
+      goals: const <SavingsGoal>[
+        SavingsGoal(
+          id: 'goal_reserve',
+          title: 'Резервный фонд',
+          targetAmount: 50000.00,
+          currentAmount: 26400.00,
+          currency: ChampCurrency.uah,
+          incomePercent: 10.0,
+          linkedAccountId: 'privat_envelope',
+        ),
+      ],
       accounts: const <Account>[
         Account(
           id: 'mono_black',

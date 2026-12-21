@@ -54,6 +54,67 @@ final geminiAiServiceProvider = Provider<GeminiAiService>((ref) {
   return service;
 });
 
+/// Элемент предложения отложить процент с нового дохода на конкретную цель.
+class GoalAllocationItem {
+  const GoalAllocationItem({
+    required this.goalId,
+    required this.goalTitle,
+    required this.percent,
+    required this.debitAmountFromSource,
+    required this.creditAmountInGoalCurrency,
+    required this.goalCurrency,
+    required this.linkedAccountId,
+  });
+
+  final String goalId;
+  final String goalTitle;
+  final double percent;
+  final double debitAmountFromSource;
+  final double creditAmountInGoalCurrency;
+  final ChampCurrency goalCurrency;
+  final String linkedAccountId;
+}
+
+/// Интерактивное предложение отложить часть поступившего дохода по целям
+/// (отображается в баннере и применяется только после явного подтверждения пользователя).
+class PendingIncomeAllocation {
+  const PendingIncomeAllocation({
+    required this.sourceAccountId,
+    required this.sourceAccountName,
+    required this.incomeAmount,
+    required this.incomeCurrency,
+    required this.totalDebitInSourceCurrency,
+    required this.totalSuggestedInUah,
+    required this.items,
+  });
+
+  final String sourceAccountId;
+  final String sourceAccountName;
+  final double incomeAmount;
+  final ChampCurrency incomeCurrency;
+  final double totalDebitInSourceCurrency;
+  final double totalSuggestedInUah;
+  final List<GoalAllocationItem> items;
+}
+
+class PendingIncomeAllocationNotifier
+    extends Notifier<PendingIncomeAllocation?> {
+  @override
+  PendingIncomeAllocation? build() => null;
+
+  void setPrompt(PendingIncomeAllocation? prompt) {
+    state = prompt;
+  }
+
+  void clear() {
+    state = null;
+  }
+}
+
+final pendingIncomeAllocationProvider = NotifierProvider<
+    PendingIncomeAllocationNotifier,
+    PendingIncomeAllocation?>(PendingIncomeAllocationNotifier.new);
+
 /// Состояние синхронизации курсов для индикатора загрузки и защиты от спама кликами.
 class RatesSyncState {
   const RatesSyncState({
@@ -108,11 +169,11 @@ final champStateProvider =
 class TransactionActionFeedback {
   const TransactionActionFeedback({
     required this.primaryMessage,
-    this.autoSaveMessage,
+    this.hasPendingGoalSuggestion = false,
   });
 
   final String primaryMessage;
-  final String? autoSaveMessage;
+  final bool hasPendingGoalSuggestion;
 }
 
 class RatesRefreshOutcome {
@@ -218,10 +279,6 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
     }
   }
 
-  void updateSavingsRule(SavingsRule rule) {
-    _commit(state.copyWith(savingsRule: rule));
-  }
-
   void updateAccount({
     required String accountId,
     required String name,
@@ -243,7 +300,177 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
     _commit(state.copyWith(accounts: updatedAccounts));
   }
 
-  /// Добавляет расход, доход или перевод и применяет правила автонакоплений CHAMP.
+  // ===========================================================================
+  // Управление финансовыми целями (раздел «ЦЕЛИ»)
+  // ===========================================================================
+
+  /// Создает новую финансовую цель и сохраняет состояние.
+  void addGoal({
+    required String title,
+    required double targetAmount,
+    required ChampCurrency currency,
+    required double incomePercent,
+    required String linkedAccountId,
+    double currentAmount = 0.0,
+  }) {
+    final trimmed = title.trim();
+    if (trimmed.isEmpty || targetAmount <= 0) return;
+
+    final newGoal = SavingsGoal(
+      id: _nextId('goal'),
+      title: trimmed,
+      targetAmount: double.parse(targetAmount.toStringAsFixed(2)),
+      currentAmount:
+          double.parse(currentAmount.clamp(0.0, 1e12).toStringAsFixed(2)),
+      currency: currency,
+      incomePercent: double.parse(incomePercent.clamp(0.0, 100.0).toStringAsFixed(1)),
+      linkedAccountId: linkedAccountId,
+    );
+
+    _commit(state.copyWith(goals: <SavingsGoal>[...state.goals, newGoal]));
+  }
+
+  /// Обновляет параметры существующей цели.
+  void updateGoal(SavingsGoal updated) {
+    final normalized = updated.copyWith(
+      title: updated.title.trim().isEmpty ? 'Цель' : updated.title.trim(),
+      targetAmount:
+          double.parse(updated.targetAmount.clamp(1.0, 1e12).toStringAsFixed(2)),
+      currentAmount:
+          double.parse(updated.currentAmount.clamp(0.0, 1e12).toStringAsFixed(2)),
+      incomePercent: double.parse(
+        updated.incomePercent.clamp(0.0, 100.0).toStringAsFixed(1),
+      ),
+    );
+
+    final nextGoals = state.goals.map((g) {
+      return g.id == normalized.id ? normalized : g;
+    }).toList();
+
+    _commit(state.copyWith(goals: nextGoals));
+  }
+
+  /// Удаляет финансовую цель по ID (счета при этом не затрагиваются).
+  void deleteGoal(String goalId) {
+    final nextGoals = state.goals.where((g) => g.id != goalId).toList();
+    _commit(state.copyWith(goals: nextGoals));
+  }
+
+  /// Пополняет финансовую цель переводом средств с выбранного счёта.
+  /// Если счёт списания отличается от счёта хранения цели — переводит средства между ними
+  /// с учётом актуального кросс-курса и записывает операцию в историю.
+  bool contributeToGoal({
+    required String goalId,
+    required String fromAccountId,
+    required double amountFromAccount,
+    String? note,
+  }) {
+    if (amountFromAccount <= 0) return false;
+
+    final goalIndex = state.goals.indexWhere((g) => g.id == goalId);
+    final fromIndex = state.accounts.indexWhere((a) => a.id == fromAccountId);
+    if (goalIndex == -1 || fromIndex == -1) return false;
+
+    final goal = state.goals[goalIndex];
+    final fromAccount = state.accounts[fromIndex];
+    final accounts = List<Account>.from(state.accounts);
+    final goals = List<SavingsGoal>.from(state.goals);
+    final transactions = List<Transaction>.from(state.transactions);
+
+    final amountInGoalCurrency = double.parse(
+      state.rates
+          .convert(amountFromAccount, fromAccount.currency, goal.currency)
+          .toStringAsFixed(2),
+    );
+    if (amountInGoalCurrency <= 0) return false;
+
+    final linkedIndex =
+        accounts.indexWhere((a) => a.id == goal.linkedAccountId);
+    final txDate = MoneyFormatter.formatIsoDate(DateTime.now());
+    final description = (note != null && note.trim().isNotEmpty)
+        ? note.trim()
+        : 'Пополнение цели «${goal.title}»';
+
+    if (linkedIndex != -1 && fromAccount.id != accounts[linkedIndex].id) {
+      final linkedAcc = accounts[linkedIndex];
+      final amountInLinkedCurrency = double.parse(
+        state.rates
+            .convert(amountFromAccount, fromAccount.currency, linkedAcc.currency)
+            .toStringAsFixed(2),
+      );
+      accounts[fromIndex] =
+          fromAccount.copyWith(balance: fromAccount.balance - amountFromAccount);
+      accounts[linkedIndex] =
+          linkedAcc.copyWith(balance: linkedAcc.balance + amountInLinkedCurrency);
+
+      transactions.insert(
+        0,
+        Transaction(
+          id: _nextId('tx_goal'),
+          date: txDate,
+          type: TransactionType.transfer,
+          accountId: fromAccount.id,
+          toAccountId: linkedAcc.id,
+          amount: double.parse(amountFromAccount.toStringAsFixed(2)),
+          convertedAmount: amountInLinkedCurrency,
+          currency: fromAccount.currency,
+          toCurrency: linkedAcc.currency,
+          category: 'Цели',
+          description: description,
+        ),
+      );
+    }
+
+    goals[goalIndex] = goal.copyWith(
+      currentAmount: double.parse(
+        (goal.currentAmount + amountInGoalCurrency).toStringAsFixed(2),
+      ),
+    );
+
+    _commit(
+      state.copyWith(
+        accounts: accounts,
+        goals: goals,
+        transactions: transactions,
+      ),
+    );
+    return true;
+  }
+
+  /// Применяет интерактивное предложение отложить процент с последнего дохода по целям
+  /// (вызывается исключительно по клику пользователя на кнопку подтверждения в баннере).
+  int applyPendingIncomeAllocation() {
+    final pending = ref.read(pendingIncomeAllocationProvider);
+    if (pending == null || pending.items.isEmpty) return 0;
+
+    var appliedCount = 0;
+    for (final item in pending.items) {
+      final ok = contributeToGoal(
+        goalId: item.goalId,
+        fromAccountId: pending.sourceAccountId,
+        amountFromAccount: item.debitAmountFromSource,
+        note: 'Отложение ${item.percent.toStringAsFixed(item.percent % 1 == 0 ? 0 : 1)}% с дохода → «${item.goalTitle}»',
+      );
+      if (ok) appliedCount++;
+    }
+
+    ref.read(pendingIncomeAllocationProvider.notifier).clear();
+    return appliedCount;
+  }
+
+  /// Скрывает баннер предложения без каких-либо списаний.
+  void dismissPendingIncomeAllocation() {
+    ref.read(pendingIncomeAllocationProvider.notifier).clear();
+  }
+
+  // ===========================================================================
+  // Операции: строгий учёт без скрытых автосписаний и округления трат
+  // ===========================================================================
+
+  /// Добавляет расход, доход или перевод.
+  /// Расходы списываются строго со счёта траты без побочных переводов и округления.
+  /// При доходе деньги НЕ списываются автоматически: если есть цели с `incomePercent > 0`,
+  /// формируется интерактивное предложение в `pendingIncomeAllocationProvider`.
   TransactionActionFeedback? addTransaction({
     required TransactionType type,
     required String accountId,
@@ -257,16 +484,16 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
 
     final accounts = List<Account>.from(state.accounts);
     final transactions = List<Transaction>.from(state.transactions);
-    var savingsRule = state.savingsRule;
 
     final accIndex = accounts.indexWhere((a) => a.id == accountId);
     if (accIndex == -1) return null;
     final account = accounts[accIndex];
 
     final txDate = date ?? MoneyFormatter.formatIsoDate(DateTime.now());
-    String? autoSaveMsg;
+    var hasSuggestion = false;
 
     if (type == TransactionType.expense) {
+      // Строгое списание только суммы расхода со счёта траты, без скрытых переводов.
       accounts[accIndex] = account.copyWith(balance: account.balance - amount);
       transactions.insert(
         0,
@@ -281,47 +508,8 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
           description: description,
         ),
       );
-
-      // Правило автонакопления 1: округление карточных трат в UAH.
-      final isEligibleCard = account.currency == ChampCurrency.uah &&
-          account.id != 'privat_envelope' &&
-          (account.type == AccountType.card ||
-              account.type == AccountType.credit);
-      if (isEligibleCard && savingsRule.roundUpEnabled) {
-        final roundUpDiff = savingsRule.calculateRoundUpDelta(amount);
-        final envIndex = accounts.indexWhere((a) => a.id == 'privat_envelope');
-        if (roundUpDiff > 0 && envIndex != -1) {
-          accounts[accIndex] = accounts[accIndex].copyWith(
-            balance: accounts[accIndex].balance - roundUpDiff,
-          );
-          accounts[envIndex] = accounts[envIndex].copyWith(
-            balance: accounts[envIndex].balance + roundUpDiff,
-          );
-          savingsRule = savingsRule.copyWith(
-            totalAutoSavedUah: savingsRule.totalAutoSavedUah + roundUpDiff,
-          );
-          transactions.insert(
-            0,
-            Transaction(
-              id: _nextId('tx_auto'),
-              date: txDate,
-              type: TransactionType.transfer,
-              accountId: account.id,
-              toAccountId: accounts[envIndex].id,
-              amount: roundUpDiff,
-              convertedAmount: roundUpDiff,
-              currency: ChampCurrency.uah,
-              toCurrency: ChampCurrency.uah,
-              category: 'Автонакопление',
-              description:
-                  'Округление до ${savingsRule.roundUpStep} ₴ ($description)',
-            ),
-          );
-          autoSaveMsg =
-              'Автонакопление: +${MoneyFormatter.format(roundUpDiff, ChampCurrency.uah)} в Конверт';
-        }
-      }
     } else if (type == TransactionType.income) {
+      // Строгое зачисление всей суммы дохода на счёт без скрытых автосписаний.
       accounts[accIndex] = account.copyWith(balance: account.balance + amount);
       transactions.insert(
         0,
@@ -337,45 +525,14 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
         ),
       );
 
-      // Правило автонакопления 2: отчисление % от доходов в «ПриватБанк Конверт».
-      if (savingsRule.incomeSaveEnabled && account.id != 'privat_envelope') {
-        final saveOriginal = savingsRule.calculateIncomeSaveAmount(amount);
-        final saveUah = double.parse(
-          state.rates
-              .convert(saveOriginal, account.currency, ChampCurrency.uah)
-              .toStringAsFixed(2),
-        );
-        final envIndex = accounts.indexWhere((a) => a.id == 'privat_envelope');
-        if (saveUah > 0 && envIndex != -1) {
-          accounts[accIndex] = accounts[accIndex].copyWith(
-            balance: accounts[accIndex].balance - saveOriginal,
-          );
-          accounts[envIndex] = accounts[envIndex].copyWith(
-            balance: accounts[envIndex].balance + saveUah,
-          );
-          savingsRule = savingsRule.copyWith(
-            totalAutoSavedUah: savingsRule.totalAutoSavedUah + saveUah,
-          );
-          transactions.insert(
-            0,
-            Transaction(
-              id: _nextId('tx_auto_inc'),
-              date: txDate,
-              type: TransactionType.transfer,
-              accountId: account.id,
-              toAccountId: accounts[envIndex].id,
-              amount: saveOriginal,
-              convertedAmount: saveUah,
-              currency: account.currency,
-              toCurrency: ChampCurrency.uah,
-              category: 'Автонакопление',
-              description:
-                  'Авто-отчисление ${savingsRule.incomeSavePercent}% с дохода',
-            ),
-          );
-          autoSaveMsg =
-              'Отложено ${savingsRule.incomeSavePercent}% в Конверт (+${MoneyFormatter.format(saveUah, ChampCurrency.uah)})';
-        }
+      // Формируем добровольное предложение отложить % по целям, если у них задан incomePercent > 0.
+      final prompt = _buildIncomeAllocationPrompt(
+        sourceAccount: account,
+        incomeAmount: amount,
+      );
+      if (prompt != null) {
+        ref.read(pendingIncomeAllocationProvider.notifier).setPrompt(prompt);
+        hasSuggestion = true;
       }
     } else if (type == TransactionType.transfer) {
       if (toAccountId == null || toAccountId == account.id) return null;
@@ -416,7 +573,6 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
       state.copyWith(
         accounts: accounts,
         transactions: transactions,
-        savingsRule: savingsRule,
       ),
     );
 
@@ -428,7 +584,62 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
     return TransactionActionFeedback(
       primaryMessage:
           '$prefix${MoneyFormatter.format(amount, account.currency)} (${account.name})',
-      autoSaveMessage: autoSaveMsg,
+      hasPendingGoalSuggestion: hasSuggestion,
+    );
+  }
+
+  PendingIncomeAllocation? _buildIncomeAllocationPrompt({
+    required Account sourceAccount,
+    required double incomeAmount,
+  }) {
+    final eligibleGoals =
+        state.goals.where((g) => g.incomePercent > 0).toList();
+    if (eligibleGoals.isEmpty) return null;
+
+    final items = <GoalAllocationItem>[];
+    var totalDebitInSource = 0.0;
+    var totalInUah = 0.0;
+
+    for (final goal in eligibleGoals) {
+      final debit = goal.calculateSuggestedAmount(incomeAmount);
+      if (debit <= 0) continue;
+      final creditInGoal = double.parse(
+        state.rates
+            .convert(debit, sourceAccount.currency, goal.currency)
+            .toStringAsFixed(2),
+      );
+      final inUah = double.parse(
+        state.rates
+            .convert(debit, sourceAccount.currency, ChampCurrency.uah)
+            .toStringAsFixed(2),
+      );
+      totalDebitInSource += debit;
+      totalInUah += inUah;
+
+      items.add(
+        GoalAllocationItem(
+          goalId: goal.id,
+          goalTitle: goal.title,
+          percent: goal.incomePercent,
+          debitAmountFromSource: debit,
+          creditAmountInGoalCurrency: creditInGoal,
+          goalCurrency: goal.currency,
+          linkedAccountId: goal.linkedAccountId,
+        ),
+      );
+    }
+
+    if (items.isEmpty) return null;
+
+    return PendingIncomeAllocation(
+      sourceAccountId: sourceAccount.id,
+      sourceAccountName: sourceAccount.name,
+      incomeAmount: incomeAmount,
+      incomeCurrency: sourceAccount.currency,
+      totalDebitInSourceCurrency:
+          double.parse(totalDebitInSource.toStringAsFixed(2)),
+      totalSuggestedInUah: double.parse(totalInUah.toStringAsFixed(2)),
+      items: items,
     );
   }
 
@@ -468,14 +679,17 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
   }
 
   Future<void> resetToDefaults() async {
+    ref.read(pendingIncomeAllocationProvider.notifier).clear();
     await ref.read(storageServiceProvider).clearState();
     _commit(StorageService.createDefaultState());
   }
 
   /// Переводит приложение в режим «с чистого листа»: сохраняет структуру всех счетов,
-  /// обнуляет их балансы (и кредитный долг), очищает историю транзакций и счётчик автонакоплений,
-  /// а затем немедленно сохраняет состояние в StorageService, чтобы демо-данные не возвращались.
+  /// обнуляет их балансы (и кредитный долг), очищает историю транзакций,
+  /// оставляет базовую цель «Резервный фонд» с 0.0 и сохраняет в StorageService.
   Future<void> resetToCleanSlate() async {
+    ref.read(pendingIncomeAllocationProvider.notifier).clear();
+
     final zeroAccounts = state.accounts.map((acc) {
       if (acc.type == AccountType.credit) {
         return acc.copyWith(balance: 0.0, creditLimit: 0.0);
@@ -486,7 +700,17 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
     final cleanState = state.copyWith(
       accounts: zeroAccounts,
       transactions: const <Transaction>[],
-      savingsRule: state.savingsRule.copyWith(totalAutoSavedUah: 0.0),
+      goals: const <SavingsGoal>[
+        SavingsGoal(
+          id: 'goal_reserve',
+          title: 'Резервный фонд',
+          targetAmount: 50000.0,
+          currentAmount: 0.0,
+          currency: ChampCurrency.uah,
+          incomePercent: 10.0,
+          linkedAccountId: 'privat_envelope',
+        ),
+      ],
     );
 
     state = cleanState;
@@ -498,6 +722,7 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
   }
 
   void importBackupJson(String rawJson) {
+    ref.read(pendingIncomeAllocationProvider.notifier).clear();
     final imported = ref.read(storageServiceProvider).importJson(rawJson);
     _commit(imported);
   }
@@ -514,7 +739,8 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
       final totalUsedUah = creditCardsWithDebt.fold<double>(
         0.0,
         (sum, acc) =>
-            sum + state.rates.convert(acc.usedCredit, acc.currency, ChampCurrency.uah),
+            sum +
+            state.rates.convert(acc.usedCredit, acc.currency, ChampCurrency.uah),
       );
       if (creditCardsWithDebt.length == 1) {
         return 'Кредитный лимит «${topCard.name}» использован на '
@@ -530,34 +756,31 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
 
     final usdtAcc = state.accountById('whitebit_usdt');
     final eurAcc = state.accountById('cash_eur');
-    final hardCurrencyUah =
+    final hardCurrencyUah = state.rates.convert(
+          usdtAcc?.balance ?? 0,
+          ChampCurrency.usdt,
+          ChampCurrency.uah,
+        ) +
         state.rates.convert(
-              usdtAcc?.balance ?? 0,
-              ChampCurrency.usdt,
-              ChampCurrency.uah,
-            ) +
-            state.rates.convert(
-              eurAcc?.balance ?? 0,
-              ChampCurrency.eur,
-              ChampCurrency.uah,
-            );
+          eurAcc?.balance ?? 0,
+          ChampCurrency.eur,
+          ChampCurrency.uah,
+        );
     if (hardCurrencyUah > 50000) {
       return 'Валютная подушка (USDT + EUR) эквивалентна '
           '${MoneyFormatter.format(hardCurrencyUah, ChampCurrency.uah)}. '
           'Отличная защита капитала от инфляционных колебаний.';
     }
 
-    final envelope = state.accountById('privat_envelope');
-    if (envelope != null) {
-      final goal = envelope.goal ?? 50000;
-      final left = goal - envelope.balance;
-      if (left > 0) {
-        return 'До цели в «ПриватБанк Конверт» осталось накопить '
-            '${MoneyFormatter.format(left, ChampCurrency.uah)}. '
-            'Правило округления трат помогает закрыть цель быстрее.';
+    if (state.goals.isNotEmpty) {
+      final activeGoal = state.goals.first;
+      if (activeGoal.remainingAmount > 0) {
+        return 'До цели «${activeGoal.title}» осталось накопить '
+            '${MoneyFormatter.format(activeGoal.remainingAmount, activeGoal.currency)} '
+            '(прогресс ${activeGoal.progressPercent}%).';
       }
-      return 'Цель в «ПриватБанк Конверт» достигнута на 100%! '
-          'Рекомендуем повысить целевой ориентир или перевести часть в USDT.';
+      return 'Цель «${activeGoal.title}» достигнута на 100%! '
+          'Можно повысить ориентир или создать новую цель в разделе «Цели».';
     }
 
     return 'Финансовый баланс стабилен. Используйте умный ввод для быстрого учета ежедневных операций.';
