@@ -154,6 +154,9 @@ class RemoteVaultService {
   RemoteVaultService({http.Client? httpClient})
       : _client = httpClient ?? http.Client();
 
+  /// Основной сервер CHAMP Finance на DigitalOcean (SSL + WebAuthn challenge).
+  static const String defaultServerUrl = 'https://46-101-145-20.sslip.io';
+
   final http.Client _client;
 
   /// Нормализует URL сервера: убирает хвостовой `/` и подставляет `https://` при отсутствии схемы.
@@ -457,6 +460,90 @@ class RemoteVaultService {
         ok: false,
         message: 'Нет связи с сервером: данные сохранены локально',
       );
+    }
+  }
+
+  /// Запрашивает одноразовый криптографический challenge у сервера DigitalOcean
+  /// для WebAuthn / Passkey (возвращает `null` в оффлайне без выброса исключений).
+  Future<String?> requestPasskeyChallenge({
+    String? serverUrl,
+    Duration timeout = const Duration(seconds: 4),
+  }) async {
+    final target = normalizeServerUrl(
+      (serverUrl != null && serverUrl.trim().isNotEmpty)
+          ? serverUrl
+          : defaultServerUrl,
+    );
+    if (target.isEmpty) return null;
+    try {
+      final uri = Uri.parse('$target/auth/passkey/challenge');
+      final response = await _client
+          .post(
+            uri,
+            headers: const <String, String>{
+              'Content-Type': 'application/json',
+            },
+          )
+          .timeout(timeout);
+      if (response.statusCode == 200 || response.statusCode == 201) {
+        final body = utf8.decode(response.bodyBytes, allowMalformed: true);
+        final decoded = _tryDecodeMap(body);
+        final challenge = (decoded?['challenge'] as String?)?.trim();
+        if (challenge != null && challenge.isNotEmpty) {
+          return challenge;
+        }
+      }
+    } catch (_) {
+      return null;
+    }
+    return null;
+  }
+
+  /// Регистрирует привязанный WebAuthn credential_id в профиле пользователя на сервере.
+  Future<({bool ok, String message})> registerPasskeyOnServer({
+    required RemoteVaultConfig config,
+    required String credentialId,
+    required String rpId,
+    String? challenge,
+    Duration timeout = const Duration(seconds: 6),
+  }) async {
+    if (!config.isConnected) {
+      return (ok: false, message: 'Локальный режим без облачного профиля');
+    }
+    try {
+      final baseUrl = normalizeServerUrl(config.serverUrl);
+      final uri = Uri.parse('$baseUrl/api/v1/passkey/register');
+      final response = await _client
+          .post(
+            uri,
+            headers: <String, String>{
+              'Content-Type': 'application/json',
+              'Authorization': 'Bearer ${config.jwtToken}',
+            },
+            body: jsonEncode(<String, dynamic>{
+              'credential_id': credentialId,
+              'rp_id': rpId,
+              if (challenge != null && challenge.isNotEmpty)
+                'challenge': challenge,
+            }),
+          )
+          .timeout(timeout);
+      final body = utf8.decode(response.bodyBytes, allowMalformed: true);
+      final decoded = _tryDecodeMap(body);
+      if (response.statusCode == 200 || response.statusCode == 201) {
+        return (
+          ok: true,
+          message: (decoded?['message'] as String?) ??
+              'Passkey синхронизирован с сервером',
+        );
+      }
+      return (
+        ok: false,
+        message: _extractErrorDetail(decoded) ??
+            'Сервер вернул HTTP ${response.statusCode}',
+      );
+    } catch (_) {
+      return (ok: false, message: 'Нет связи с сервером (ключ сохранён локально)');
     }
   }
 

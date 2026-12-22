@@ -8,15 +8,17 @@ import '../../core/theme/champ_theme.dart';
 import '../../services/biometric_auth_service.dart';
 import 'glass_brand_widgets.dart';
 
-/// Синематическая стартовая заставка CHAMP Finance из матового стекла (`C` -> `CHAMP FINANCE`)
-/// со встроенным квадратным значком Face ID в нижней трети экрана и поддержкой PIN-входа.
-///
+/// Стартовый экран и экран блокировки CHAMP Finance в стиле Monobank:
+/// - На первоначальном кадре — **только глухой OLED-чёрный фон (`#000000`) и строго по центру буква `C`**
+///   (никакой нижней иконки Face ID).
 /// - Все текстовые элементы обёрнуты в `Material(type: MaterialType.transparency)` и
-///   `DefaultTextStyle` с `decoration: TextDecoration.none` (исключает жёлтое подчёркивание).
-/// - Посимвольное (staggered) появление букв (`~1750 мс`):
-///   `C -> H -> A -> M -> P` (верхняя строка), затем `F -> I -> N -> A -> N -> C -> E` (нижняя).
-/// - После полного сбора логотип выдерживается `500 мс`, затем плавно растворяется в дашборд
-///   (если биометрия выключена или Face ID / PIN успешно пройден).
+///   `DefaultTextStyle` с `decoration: TextDecoration.none`.
+/// - Анимация раскрытия (`1200 мс`, `Curves.easeOutCubic`):
+///   - Фаза 1 (`0–250 мс`): по центру стоит только `C`.
+///   - Фаза 2 (`250–950 мс`): `C` плавно сдвигается влево, справа выезжают `HAMP FINANCE` в одну строку.
+///   - Фаза 3 (`950–1200 мс`): фиксация отцентрованного `CHAMP FINANCE`, затем `FadeTransition` в дашборд.
+/// - При `requireAuth: true` буква `C` остаётся по центру кликабельной (тап вызывает системный Face ID / Passkey),
+///   а кнопка «Войти по PIN» появляется минималистично снизу только после отмены системного диалога Face ID.
 class ChampLaunchSplash extends ConsumerStatefulWidget {
   const ChampLaunchSplash({
     super.key,
@@ -30,7 +32,7 @@ class ChampLaunchSplash extends ConsumerStatefulWidget {
   /// Требуется ли подтверждение Face ID / Touch ID / PIN перед открытием дашборда.
   final bool requireAuth;
 
-  /// Автоматически запускать проверку Face ID сразу после старта заставки.
+  /// Автоматически запускать проверку Face ID сразу после первого кадра.
   final bool autoPromptBiometrics;
 
   @override
@@ -46,18 +48,15 @@ class _ChampLaunchSplashState extends ConsumerState<ChampLaunchSplash>
   static const Color _borderDark = Color(0xFF262626);
 
   late final AnimationController _revealController;
-  late final AnimationController _pulseController;
   late final AnimationController _exitController;
   late final Animation<double> _exitOpacity;
-  late final Animation<double> _exitScale;
 
-  Timer? _holdTimer;
   Timer? _autoAuthTimer;
 
-  bool _revealAndHoldDone = false;
   bool _authPassed = false;
+  bool _isRevealing = false;
   bool _isExiting = false;
-  bool _showFallbackControls = false;
+  bool _showPinFallback = false;
   bool _showPinPad = false;
   String _pinInput = '';
 
@@ -65,44 +64,28 @@ class _ChampLaunchSplashState extends ConsumerState<ChampLaunchSplash>
   void initState() {
     super.initState();
 
-    // Если защита входа отключена, считаем авторизацию пройденной сразу.
     _authPassed = !widget.requireAuth;
 
-    // 1. Посимвольная сборка стеклянного логотипа (~1650 мс)
+    // 1. Точная анимация раздвижения C -> CHAMP FINANCE (1200 мс)
     _revealController = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 1650),
+      duration: const Duration(milliseconds: 1200),
     );
 
-    // 2. Мягкое пульсирующее свечение значка Face ID во время активной проверки/загрузки
-    _pulseController = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 1100),
-    );
-
-    // 3. Плавное растворение экрана в дашборд (360 мс)
+    // 2. Плавный FadeTransition на главный экран (280 мс)
     _exitController = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 360),
+      duration: const Duration(milliseconds: 280),
     );
 
     _exitOpacity = Tween<double>(begin: 1.0, end: 0.0).animate(
       CurvedAnimation(parent: _exitController, curve: Curves.easeOutCubic),
     );
 
-    _exitScale = Tween<double>(begin: 1.0, end: 1.03).animate(
-      CurvedAnimation(parent: _exitController, curve: Curves.easeOutCubic),
-    );
-
     _revealController.addStatusListener((status) {
-      if (status == AnimationStatus.completed && mounted) {
-        // Фиксация собранного логотипа на экране ~500 мс перед растворением
-        _holdTimer?.cancel();
-        _holdTimer = Timer(const Duration(milliseconds: 500), () {
-          if (!mounted) return;
-          _revealAndHoldDone = true;
-          _maybeStartExit();
-        });
+      if (status == AnimationStatus.completed && mounted && !_isExiting) {
+        _isExiting = true;
+        _exitController.forward();
       }
     });
 
@@ -117,19 +100,19 @@ class _ChampLaunchSplashState extends ConsumerState<ChampLaunchSplash>
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      _pulseController.repeat(reverse: true);
-      _revealController.forward();
+      if (!widget.requireAuth) {
+        _startRevealAndExit();
+      } else {
+        // Предзагружаем серверный challenge, чтобы тап по C открывал Safari Face ID мгновенно.
+        ref.read(securityLockProvider.notifier).prefetchPasskeyChallenge();
 
-      if (widget.requireAuth) {
         if (widget.autoPromptBiometrics) {
-          // Небольшая задержка 250 мс, чтобы первый кадр с буквой C гарантированно отрисовался
           _autoAuthTimer = Timer(const Duration(milliseconds: 250), () {
             if (!mounted) return;
-            _triggerBiometrics();
+            _triggerBiometrics(userInitiated: false);
           });
         } else {
-          _pulseController.stop();
-          setState(() => _showFallbackControls = true);
+          setState(() => _showPinFallback = true);
         }
       }
     });
@@ -137,37 +120,47 @@ class _ChampLaunchSplashState extends ConsumerState<ChampLaunchSplash>
 
   @override
   void dispose() {
-    _holdTimer?.cancel();
     _autoAuthTimer?.cancel();
     _revealController.dispose();
-    _pulseController.dispose();
     _exitController.dispose();
     super.dispose();
   }
 
-  Future<void> _triggerBiometrics() async {
+  void _startRevealAndExit() {
+    if (_isRevealing || _isExiting) return;
+    _isRevealing = true;
     _autoAuthTimer?.cancel();
-    if (_isExiting || _authPassed) return;
+    setState(() {
+      _showPinFallback = false;
+      _showPinPad = false;
+    });
+    _revealController.forward();
+  }
+
+  Future<void> _triggerBiometrics({required bool userInitiated}) async {
+    _autoAuthTimer?.cancel();
+    if (_isExiting || _isRevealing || _authPassed) return;
     if (ref.read(securityLockProvider).isAuthenticating) return;
 
     setState(() {
-      _showFallbackControls = false;
+      _showPinFallback = false;
       _showPinPad = false;
       _pinInput = '';
     });
-    if (!_pulseController.isAnimating) {
-      _pulseController.repeat(reverse: true);
-    }
+
+    final timeout = userInitiated
+        ? const Duration(seconds: 25)
+        : const Duration(seconds: 4);
 
     var ok = false;
     try {
       ok = await ref
           .read(securityLockProvider.notifier)
-          .verifyBiometricsOnly(timeout: const Duration(seconds: 4))
-          .timeout(
-            const Duration(seconds: 4),
-            onTimeout: () => false,
-          );
+          .verifyBiometricsOnly(
+            userInitiated: userInitiated,
+            timeout: timeout,
+          )
+          .timeout(timeout, onTimeout: () => false);
     } catch (_) {
       ok = false;
     }
@@ -177,32 +170,16 @@ class _ChampLaunchSplashState extends ConsumerState<ChampLaunchSplash>
     if (ok) {
       HapticFeedback.mediumImpact();
       _authPassed = true;
-      _maybeStartExit();
+      _startRevealAndExit();
     } else {
-      _pulseController.stop();
       setState(() {
-        _showFallbackControls = true;
+        _showPinFallback = true;
       });
     }
   }
 
-  void _maybeStartExit() {
-    if (_isExiting) return;
-    if (!_authPassed || !_revealAndHoldDone) return;
-
-    _isExiting = true;
-    _holdTimer?.cancel();
-    _autoAuthTimer?.cancel();
-    _pulseController.stop();
-    setState(() {
-      _showFallbackControls = false;
-      _showPinPad = false;
-    });
-    _exitController.forward();
-  }
-
   void _appendDigit(String digit) {
-    if (_isExiting || _pinInput.length >= 4) return;
+    if (_isExiting || _isRevealing || _pinInput.length >= 4) return;
     final next = '$_pinInput$digit';
     setState(() => _pinInput = next);
 
@@ -211,19 +188,11 @@ class _ChampLaunchSplashState extends ConsumerState<ChampLaunchSplash>
       if (ok) {
         HapticFeedback.mediumImpact();
         _authPassed = true;
-        // Если сборка уже завершена, переходим сразу к плавному растворению
-        if (_revealController.status == AnimationStatus.completed) {
-          _revealAndHoldDone = true;
-        }
-        setState(() {
-          _showPinPad = false;
-          _showFallbackControls = false;
-        });
-        _maybeStartExit();
+        _startRevealAndExit();
       } else {
         HapticFeedback.lightImpact();
         Future<void>.delayed(const Duration(milliseconds: 220), () {
-          if (mounted && !_isExiting) {
+          if (mounted && !_isExiting && !_isRevealing) {
             setState(() => _pinInput = '');
           }
         });
@@ -232,67 +201,71 @@ class _ChampLaunchSplashState extends ConsumerState<ChampLaunchSplash>
   }
 
   void _backspace() {
-    if (_isExiting || _pinInput.isEmpty) return;
+    if (_isExiting || _isRevealing || _pinInput.isEmpty) return;
     setState(() => _pinInput = _pinInput.substring(0, _pinInput.length - 1));
   }
 
   @override
   Widget build(BuildContext context) {
     final lockState = ref.watch(securityLockProvider);
-    final isPulsing =
-        !_isExiting && (!_showFallbackControls || lockState.isAuthenticating);
+    final canTapC =
+        widget.requireAuth && !_isExiting && !_isRevealing && !_authPassed;
 
     return FadeTransition(
       opacity: _exitOpacity,
-      child: ScaleTransition(
-        scale: _exitScale,
-        child: Material(
-          type: MaterialType.transparency,
-          child: DefaultTextStyle(
-            style: const TextStyle(
-              decoration: TextDecoration.none,
-              color: _pureWhite,
-            ),
-            child: ColoredBox(
-              color: _oledBlack,
-              child: SafeArea(
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: <Widget>[
-                    // Центр экрана: посимвольный стеклянный логотип CHAMP / FINANCE
-                    AnimatedAlign(
-                      duration: const Duration(milliseconds: 260),
-                      curve: Curves.easeOutCubic,
-                      alignment: _showPinPad
-                          ? const Alignment(0.0, -0.68)
-                          : const Alignment(0.0, -0.06),
-                      child: GestureDetector(
-                        behavior: HitTestBehavior.opaque,
-                        onTap: (widget.requireAuth && !_isExiting && !_authPassed)
-                            ? _triggerBiometrics
-                            : null,
-                        child: GlassBrandWordmark(animation: _revealController),
-                      ),
-                    ),
-
-                    // Нижняя треть экрана (над Home Indicator): стеклянный значок Face ID и PIN
-                    if (!_isExiting)
-                      Align(
-                        alignment: Alignment.bottomCenter,
-                        child: AnimatedSwitcher(
-                          duration: const Duration(milliseconds: 240),
-                          switchInCurve: Curves.easeOutCubic,
-                          switchOutCurve: Curves.easeOutCubic,
-                          child: _showPinPad
-                              ? _buildPinPanel(lockState)
-                              : _buildBottomFaceIdArea(
-                                  lockState: lockState,
-                                  isPulsing: isPulsing,
-                                ),
+      child: Material(
+        type: MaterialType.transparency,
+        child: DefaultTextStyle(
+          style: const TextStyle(
+            decoration: TextDecoration.none,
+            color: _pureWhite,
+          ),
+          child: ColoredBox(
+            color: _oledBlack,
+            child: SafeArea(
+              child: Stack(
+                fit: StackFit.expand,
+                children: <Widget>[
+                  // Строго по центру: чистая `C`, плавно раздвигающаяся в `CHAMP FINANCE`
+                  AnimatedAlign(
+                    duration: const Duration(milliseconds: 260),
+                    curve: Curves.easeOutCubic,
+                    alignment: _showPinPad
+                        ? const Alignment(0.0, -0.72)
+                        : Alignment.center,
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      onTap: canTapC
+                          ? () => _triggerBiometrics(userInitiated: true)
+                          : null,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 18),
+                        child: MonobankRevealWordmark(
+                          animation: _revealController,
                         ),
                       ),
-                  ],
-                ),
+                    ),
+                  ),
+
+                  // Нижняя область появляется ТОЛЬКО при отмене/ошибке Face ID
+                  // (никакой иконки Face ID на стартовом экране!)
+                  if (widget.requireAuth && !_isRevealing && !_isExiting)
+                    Align(
+                      alignment: Alignment.bottomCenter,
+                      child: AnimatedSwitcher(
+                        duration: const Duration(milliseconds: 220),
+                        switchInCurve: Curves.easeOutCubic,
+                        switchOutCurve: Curves.easeOutCubic,
+                        child: _showPinPad
+                            ? _buildPinPanel(lockState)
+                            : (_showPinFallback && !lockState.isAuthenticating)
+                                ? _buildMinimalPinButton(lockState)
+                                : const SizedBox.shrink(
+                                    key: ValueKey<String>('empty_bottom'),
+                                  ),
+                      ),
+                    ),
+                ],
               ),
             ),
           ),
@@ -301,52 +274,35 @@ class _ChampLaunchSplashState extends ConsumerState<ChampLaunchSplash>
     );
   }
 
-  Widget _buildBottomFaceIdArea({
-    required SecurityLockState lockState,
-    required bool isPulsing,
-  }) {
-    final label = widget.requireAuth ? 'Face ID' : 'Вход';
-
+  Widget _buildMinimalPinButton(SecurityLockState lockState) {
     return Padding(
-      key: const ValueKey<String>('face_id_area'),
+      key: const ValueKey<String>('minimal_pin_fallback'),
       padding: const EdgeInsets.fromLTRB(24, 0, 24, 34),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: <Widget>[
-          GlassFaceIdBadge(
-            pulseAnimation: _pulseController,
-            label: label,
-            isPulsing: isPulsing,
-            onTap: widget.requireAuth ? _triggerBiometrics : null,
-          ),
-          if (widget.requireAuth &&
-              _showFallbackControls &&
-              !lockState.isAuthenticating) ...[
-            if (lockState.errorMessage != null &&
-                lockState.errorMessage!.isNotEmpty) ...[
-              const SizedBox(height: 12),
-              Text(
-                lockState.errorMessage!,
-                textAlign: TextAlign.center,
-                style: ChampTypography.mono(
-                  fontSize: 11,
-                  color: _mutedGray,
-                ).copyWith(decoration: TextDecoration.none),
-              ),
-            ],
-            if (lockState.hasPin) ...[
-              const SizedBox(height: 14),
-              _GlassActionPill(
-                label: 'Войти по PIN',
-                onTap: () {
-                  setState(() {
-                    _showPinPad = true;
-                    _pinInput = '';
-                  });
-                },
-              ),
-            ],
+          if (lockState.errorMessage != null &&
+              lockState.errorMessage!.isNotEmpty) ...[
+            Text(
+              lockState.errorMessage!,
+              textAlign: TextAlign.center,
+              style: ChampTypography.mono(
+                fontSize: 11,
+                color: _mutedGray,
+              ).copyWith(decoration: TextDecoration.none),
+            ),
+            const SizedBox(height: 14),
           ],
+          if (lockState.hasPin)
+            _MinimalActionPill(
+              label: 'Войти по PIN',
+              onTap: () {
+                setState(() {
+                  _showPinPad = true;
+                  _pinInput = '';
+                });
+              },
+            ),
         ],
       ),
     );
@@ -410,9 +366,9 @@ class _ChampLaunchSplashState extends ConsumerState<ChampLaunchSplash>
             _buildKeypad(),
             const SizedBox(height: 14),
             Center(
-              child: _GlassActionPill(
-                label: 'Face ID',
-                onTap: _triggerBiometrics,
+              child: _MinimalActionPill(
+                label: 'Повторить Face ID',
+                onTap: () => _triggerBiometrics(userInitiated: true),
               ),
             ),
           ],
@@ -487,8 +443,8 @@ class _ChampLaunchSplashState extends ConsumerState<ChampLaunchSplash>
   }
 }
 
-class _GlassActionPill extends StatelessWidget {
-  const _GlassActionPill({
+class _MinimalActionPill extends StatelessWidget {
+  const _MinimalActionPill({
     required this.label,
     required this.onTap,
   });

@@ -6,6 +6,7 @@ import '../../core/theme/champ_theme.dart';
 import '../../core/theme/champ_widgets.dart';
 import '../../services/biometric_auth_service.dart';
 import '../../services/champ_state_provider.dart';
+import '../../services/remote_vault_service.dart';
 
 enum _SyncModalTab {
   server('DigitalOcean'),
@@ -70,6 +71,7 @@ class _SyncSecurityBodyState extends ConsumerState<_SyncSecurityBody> {
   bool _isRegisterMode = false;
   bool _busyAuth = false;
   bool _busyHealth = false;
+  bool _busyPasskey = false;
   String? _inlineFeedback;
 
   late final TextEditingController _urlCtrl;
@@ -82,8 +84,19 @@ class _SyncSecurityBodyState extends ConsumerState<_SyncSecurityBody> {
     super.initState();
     _activeTab = widget.initialTab;
     final config = ref.read(vaultSyncStateProvider).config;
-    _urlCtrl = TextEditingController(text: config.serverUrl);
+    _urlCtrl = TextEditingController(
+      text: config.serverUrl.trim().isNotEmpty
+          ? config.serverUrl
+          : RemoteVaultService.defaultServerUrl,
+    );
     _userCtrl = TextEditingController(text: config.username);
+
+    // Предзагружаем challenge с сервера, чтобы вызов Face ID в Safari iOS PWA
+    // происходил синхронно в момент нажатия (без потери user-gesture).
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      ref.read(securityLockProvider.notifier).prefetchPasskeyChallenge();
+    });
   }
 
   @override
@@ -170,12 +183,22 @@ class _SyncSecurityBodyState extends ConsumerState<_SyncSecurityBody> {
   }
 
   Future<void> _toggleLock(bool enabled) async {
+    if (_busyPasskey) return;
+    final username = ref.read(vaultSyncStateProvider).config.username;
+    setState(() {
+      _busyPasskey = true;
+      if (enabled && kIsWeb) {
+        _inlineFeedback = 'Запрос регистрации Face ID / Passkey в Safari...';
+      }
+    });
     final res = await ref.read(securityLockProvider.notifier).setLockEnabled(
           enabled,
           pin: _pinCtrl.text.trim().isNotEmpty ? _pinCtrl.text.trim() : null,
+          userLabel: username.isNotEmpty ? username : 'CHAMP Finance',
         );
     if (!mounted) return;
     setState(() {
+      _busyPasskey = false;
       _inlineFeedback = res.message;
       if (res.ok) _pinCtrl.clear();
     });
@@ -197,12 +220,21 @@ class _SyncSecurityBodyState extends ConsumerState<_SyncSecurityBody> {
   }
 
   Future<void> _bindWebPasskey() async {
+    if (_busyPasskey) return;
     final username = ref.read(vaultSyncStateProvider).config.username;
+    setState(() {
+      _busyPasskey = true;
+      _inlineFeedback = 'Ожидание подтверждения Face ID / Passkey...';
+    });
     final res = await ref.read(securityLockProvider.notifier).setupWebPasskey(
           userLabel: username.isNotEmpty ? username : 'CHAMP Finance',
+          enableLockOnSuccess: true,
         );
     if (!mounted) return;
-    setState(() => _inlineFeedback = res.message);
+    setState(() {
+      _busyPasskey = false;
+      _inlineFeedback = res.message;
+    });
     widget.onNotify(res.message);
   }
 
@@ -563,7 +595,11 @@ class _SyncSecurityBodyState extends ConsumerState<_SyncSecurityBody> {
                     ),
                     const SizedBox(height: 3),
                     Text(
-                      'Запрашивать при запуске и возврате из фона',
+                      kIsWeb
+                          ? (lockState.hasPasskey
+                              ? 'WebAuthn Passkey привязан • запрос при входе'
+                              : 'При включении запустит привязку Face ID (Passkey)')
+                          : 'Запрашивать при запуске и возврате из фона',
                       style: TextStyle(fontSize: 11.5, color: c.textSecondary),
                     ),
                   ],
@@ -572,7 +608,7 @@ class _SyncSecurityBodyState extends ConsumerState<_SyncSecurityBody> {
               const SizedBox(width: 8),
               Switch(
                 value: lockState.isEnabled,
-                onChanged: _toggleLock,
+                onChanged: _busyPasskey ? null : _toggleLock,
               ),
             ],
           ),
@@ -624,18 +660,30 @@ class _SyncSecurityBodyState extends ConsumerState<_SyncSecurityBody> {
         if (kIsWeb) ...[
           const SizedBox(height: 14),
           ChampOutlineButton(
-            onPressed: _bindWebPasskey,
+            onPressed: _busyPasskey ? null : _bindWebPasskey,
             minHeight: 42,
             child: Row(
               mainAxisAlignment: MainAxisAlignment.center,
               children: <Widget>[
-                Icon(Icons.fingerprint_rounded, size: 16, color: c.textPrimary),
+                if (_busyPasskey)
+                  SizedBox(
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 1.8,
+                      color: c.textPrimary,
+                    ),
+                  )
+                else
+                  Icon(Icons.fingerprint_rounded, size: 16, color: c.textPrimary),
                 const SizedBox(width: 8),
                 Flexible(
                   child: Text(
-                    lockState.hasPasskey
-                        ? 'Перепривязать Face ID / Passkey (PWA)'
-                        : 'Привязать Face ID / Passkey (Safari PWA)',
+                    _busyPasskey
+                        ? 'Подтвердите Face ID...'
+                        : (lockState.hasPasskey
+                            ? 'Перепривязать Face ID / Passkey (PWA)'
+                            : 'Привязать Face ID / Passkey (Safari PWA)'),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: ChampTypography.mono(

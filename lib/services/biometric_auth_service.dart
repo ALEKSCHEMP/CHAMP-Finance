@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
@@ -5,11 +6,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:local_auth/local_auth.dart';
 
 import 'champ_state_provider.dart';
+import 'remote_vault_service.dart';
 import 'webauthn_bridge.dart';
 
 /// Сервис биометрической и PIN-аутентификации CHAMP Finance:
 /// - iOS / macOS / Android: `local_auth` (Face ID / Touch ID / системный биометрический датчик);
-/// - Safari PWA (iPhone Web): WebAuthn / Passkey + резервный 4-значный PIN-код.
+/// - Safari PWA (iPhone Web): WebAuthn / Passkey (`navigator.credentials.create/get`) + 4-значный PIN.
 class BiometricAuthService {
   BiometricAuthService({
     LocalAuthentication? localAuth,
@@ -63,15 +65,31 @@ class BiometricAuthService {
   }
 
   /// Регистрирует WebAuthn Passkey (Face ID / Touch ID в Safari PWA на iPhone).
-  Future<String?> registerWebPasskey(String userLabel) async {
-    if (!kIsWeb) return null;
-    return _webAuthn.registerPasskey(userLabel);
+  /// Возвращает структурированный `WebAuthnResult` с `credentialId` или точной ошибкой.
+  Future<WebAuthnResult> registerWebPasskey(
+    String userLabel, {
+    String? challengeBase64Url,
+  }) {
+    if (!kIsWeb) {
+      return Future<WebAuthnResult>.value(
+        const WebAuthnResult(
+          ok: false,
+          errorCode: 'NotWebPlatform',
+          errorMessage: 'WebAuthn Passkey используется только в браузере / PWA.',
+        ),
+      );
+    }
+    // Вызываем сразу без лишних await, чтобы Safari iOS сохранил user-gesture!
+    return _webAuthn.registerPasskey(
+      userLabel,
+      challengeBase64Url: challengeBase64Url,
+    );
   }
 
-  /// Запускает системную проверку Face ID / Touch ID / WebAuthn Passkey
-  /// с безопасным таймаутом (4 сек.), чтобы iOS PWA не зависал без user-gesture.
+  /// Запускает системную проверку Face ID / Touch ID / WebAuthn Passkey.
   Future<({bool ok, String? errorMessage})> authenticate({
     String? passkeyCredentialId,
+    String? challengeBase64Url,
     String reason = 'Подтвердите вход в CHAMP Finance',
     Duration timeout = const Duration(seconds: 4),
   }) async {
@@ -80,26 +98,38 @@ class BiometricAuthService {
       if (credId.isEmpty) {
         return (
           ok: false,
-          errorMessage: 'Нажмите «Войти с Face ID» или введите PIN-код',
+          errorMessage:
+              'Face ID ещё не привязан к Safari PWA. Включите его в меню или введите PIN.',
         );
       }
       try {
-        final ok = await _webAuthn.authenticatePasskey(credId).timeout(
+        final res = await _webAuthn
+            .authenticatePasskey(
+              credId,
+              challengeBase64Url: challengeBase64Url,
+              timeoutMs: timeout.inMilliseconds,
+            )
+            .timeout(
               timeout,
-              onTimeout: () => false,
+              onTimeout: () => const WebAuthnResult(
+                ok: false,
+                errorCode: 'TimeoutError',
+                errorMessage:
+                    'Коснитесь «C» для подтверждения Face ID или введите PIN.',
+              ),
             );
-        return ok
+        return res.ok
             ? (ok: true, errorMessage: null)
             : (
                 ok: false,
-                errorMessage:
-                    'Коснитесь «C» или кнопки ниже для входа по Face ID / PIN',
+                errorMessage: res.errorMessage ??
+                    'Коснитесь «C» для подтверждения Face ID или введите PIN.',
               );
       } catch (_) {
         return (
           ok: false,
           errorMessage:
-              'Коснитесь «C» или кнопки ниже для входа по Face ID / PIN',
+              'Коснитесь «C» для подтверждения Face ID или введите PIN.',
         );
       }
     }
@@ -119,7 +149,7 @@ class BiometricAuthService {
           : (
               ok: false,
               errorMessage:
-                  'Биометрическая проверка не пройдена. Повторите или введите PIN.',
+                  'Проверка Face ID отменена. Коснитесь «C» или введите PIN.',
             );
     } catch (_) {
       return (
@@ -174,6 +204,8 @@ class SecurityLockState {
 }
 
 class SecurityLockNotifier extends Notifier<SecurityLockState> {
+  String? _prefetchedChallenge;
+
   @override
   SecurityLockState build() {
     final storage = ref.read(storageServiceProvider);
@@ -188,10 +220,42 @@ class SecurityLockNotifier extends Notifier<SecurityLockState> {
     );
   }
 
+  /// В фоне предзагружает криптографический challenge с сервера DigitalOcean
+  /// (`https://46-101-145-20.sslip.io` или пользовательского URL), чтобы в момент
+  /// касания пользователя `navigator.credentials.create/get` вызывался синхронно
+  /// без потери user-gesture в Safari iOS PWA.
+  Future<void> prefetchPasskeyChallenge() async {
+    if (!kIsWeb) return;
+    try {
+      final vaultService = ref.read(remoteVaultServiceProvider);
+      final config = ref.read(vaultSyncStateProvider).config;
+      final serverUrl = config.serverUrl.trim().isNotEmpty
+          ? config.serverUrl
+          : RemoteVaultService.defaultServerUrl;
+      final challenge = await vaultService.requestPasskeyChallenge(
+        serverUrl: serverUrl,
+      );
+      if (challenge != null && challenge.isNotEmpty) {
+        _prefetchedChallenge = challenge;
+      }
+    } catch (_) {
+      // В оффлайн-режиме WebAuthn-мост использует локальный крипто-challenge
+    }
+  }
+
+  String? _consumeChallenge() {
+    final value = _prefetchedChallenge;
+    _prefetchedChallenge = null;
+    return value;
+  }
+
   /// Включает или отключает защиту входа при запуске и возврате из фона.
+  /// На Web / iOS PWA при включении без привязанного Passkey сразу запускает
+  /// реальную регистрацию WebAuthn Passkey (`navigator.credentials.create`).
   Future<({bool ok, String message})> setLockEnabled(
     bool enabled, {
     String? pin,
+    String userLabel = 'CHAMP Finance',
   }) async {
     final storage = ref.read(storageServiceProvider);
     final authService = ref.read(biometricAuthServiceProvider);
@@ -206,6 +270,59 @@ class SecurityLockNotifier extends Notifier<SecurityLockState> {
       return (ok: true, message: 'Блокировка входа отключена');
     }
 
+    // ВАЖНО для Safari iOS PWA: если на Web включают Face ID и Passkey ещё не привязан,
+    // запускаем navigator.credentials.create ДО любых await, чтобы не потерять user-gesture!
+    if (kIsWeb && storage.loadPasskeyCredentialId().isEmpty) {
+      final usedChallenge = _consumeChallenge();
+      final regRes = await authService.registerWebPasskey(
+        userLabel,
+        challengeBase64Url: usedChallenge,
+      );
+
+      // Если пользователь передал PIN — сохраним его параллельно как резервный.
+      if (pin != null && pin.trim().isNotEmpty) {
+        if (!BiometricAuthService.isValidPinFormat(pin)) {
+          return (ok: false, message: 'PIN-код должен состоять ровно из 4 цифр');
+        }
+        await storage.saveSecurityPinHash(BiometricAuthService.hashPin(pin));
+      }
+
+      if (regRes.ok &&
+          regRes.credentialId != null &&
+          regRes.credentialId!.isNotEmpty) {
+        await storage.savePasskeyCredentialId(regRes.credentialId!);
+        await storage.saveSecurityLockEnabled(true);
+        final hasPin = storage.loadSecurityPinHash().isNotEmpty;
+        state = state.copyWith(
+          isEnabled: true,
+          isLocked: false,
+          hasPin: hasPin,
+          hasPasskey: true,
+          clearError: true,
+        );
+        unawaited(_syncPasskeyToServer(
+          credentialId: regRes.credentialId!,
+          rpId: regRes.rpId ?? 'alekschemp.github.io',
+          challenge: usedChallenge,
+        ));
+        unawaited(prefetchPasskeyChallenge());
+        final domainHint =
+            (regRes.rpId != null && regRes.rpId!.isNotEmpty)
+                ? ' (${regRes.rpId})'
+                : '';
+        return (
+          ok: true,
+          message: 'Face ID / Passkey успешно активирован$domainHint',
+        );
+      }
+
+      // Если Passkey отклонён или недоступен — сообщаем точную причину ошибки.
+      unawaited(prefetchPasskeyChallenge());
+      final exactReason = regRes.errorMessage ??
+          'Не удалось привязать Face ID / Passkey в Safari PWA.';
+      return (ok: false, message: exactReason);
+    }
+
     // Если передан 4-значный PIN — сохраняем его хеш.
     if (pin != null && pin.trim().isNotEmpty) {
       if (!BiometricAuthService.isValidPinFormat(pin)) {
@@ -216,13 +333,6 @@ class SecurityLockNotifier extends Notifier<SecurityLockState> {
 
     final hasPin = storage.loadSecurityPinHash().isNotEmpty;
     final hasPasskey = storage.loadPasskeyCredentialId().isNotEmpty;
-
-    if (kIsWeb && !hasPin && !hasPasskey) {
-      return (
-        ok: false,
-        message: 'Для iPhone PWA сначала задайте 4-значный резервный PIN-код',
-      );
-    }
 
     // На нативных платформах проверяем доступность биометрии или наличие PIN.
     if (!kIsWeb) {
@@ -258,23 +368,87 @@ class SecurityLockNotifier extends Notifier<SecurityLockState> {
     return (ok: true, message: 'Резервный 4-значный PIN-код сохранён');
   }
 
-  /// Регистрирует WebAuthn Passkey (Face ID на iPhone Safari PWA).
+  /// Регистрирует или перепривязывает WebAuthn Passkey (Face ID на iPhone Safari PWA)
+  /// и синхронизирует привязку с сервером DigitalOcean.
   Future<({bool ok, String message})> setupWebPasskey({
     String userLabel = 'CHAMP Finance',
+    bool enableLockOnSuccess = true,
   }) async {
     final authService = ref.read(biometricAuthServiceProvider);
     final storage = ref.read(storageServiceProvider);
-    final credId = await authService.registerWebPasskey(userLabel);
-    if (credId == null || credId.isEmpty) {
+    final usedChallenge = _consumeChallenge();
+
+    // Вызываем сразу без предварительных сетевых await, чтобы Safari сохранил user-gesture.
+    final regRes = await authService.registerWebPasskey(
+      userLabel,
+      challengeBase64Url: usedChallenge,
+    );
+
+    unawaited(prefetchPasskeyChallenge());
+
+    if (!regRes.ok ||
+        regRes.credentialId == null ||
+        regRes.credentialId!.isEmpty) {
       return (
         ok: false,
-        message:
-            'Passkey недоступен в этом браузере. Используйте резервный 4-значный PIN.',
+        message: regRes.errorMessage ??
+            'Не удалось привязать Face ID / Passkey. Проверьте HTTPS-домен или используйте PIN.',
       );
     }
-    await storage.savePasskeyCredentialId(credId);
-    state = state.copyWith(hasPasskey: true, clearError: true);
-    return (ok: true, message: 'Face ID / Passkey успешно привязан к PWA');
+
+    await storage.savePasskeyCredentialId(regRes.credentialId!);
+    if (enableLockOnSuccess) {
+      await storage.saveSecurityLockEnabled(true);
+    }
+    state = state.copyWith(
+      hasPasskey: true,
+      isEnabled: enableLockOnSuccess ? true : state.isEnabled,
+      isLocked: false,
+      clearError: true,
+    );
+
+    final syncResult = await _syncPasskeyToServer(
+      credentialId: regRes.credentialId!,
+      rpId: regRes.rpId ?? 'alekschemp.github.io',
+      challenge: usedChallenge,
+    );
+
+    final domainText =
+        (regRes.rpId != null && regRes.rpId!.isNotEmpty)
+            ? ' • ${regRes.rpId}'
+            : '';
+    if (syncResult.ok) {
+      return (
+        ok: true,
+        message: 'Face ID / Passkey привязан$domainText и синхронизирован с сервером',
+      );
+    }
+    return (
+      ok: true,
+      message: 'Face ID / Passkey успешно привязан к PWA$domainText',
+    );
+  }
+
+  Future<({bool ok, String message})> _syncPasskeyToServer({
+    required String credentialId,
+    required String rpId,
+    String? challenge,
+  }) async {
+    try {
+      final config = ref.read(vaultSyncStateProvider).config;
+      if (!config.isConnected) {
+        return (ok: false, message: 'Локальный режим');
+      }
+      final vaultService = ref.read(remoteVaultServiceProvider);
+      return await vaultService.registerPasskeyOnServer(
+        config: config,
+        credentialId: credentialId,
+        rpId: rpId,
+        challenge: challenge,
+      );
+    } catch (_) {
+      return (ok: false, message: 'Нет связи с сервером');
+    }
   }
 
   /// Блокирует экран (например, при возврате приложения из фона).
@@ -293,30 +467,40 @@ class SecurityLockNotifier extends Notifier<SecurityLockState> {
 
   /// Выполняет проверку Face ID / Touch ID / WebAuthn Passkey без мгновенного
   /// снятия `isLocked`, чтобы экран блокировки успел проиграть анимацию `C -> CHAMP FINANCE`.
-  /// Оборачивает вызов в 4-секундный таймаут и `try/catch`, чтобы на iOS PWA
-  /// никогда не возникало зависание на чёрном экране.
+  /// - При `userInitiated: true` (тап по `C`) даёт 25 секунд для прохождения системного Face ID.
+  /// - При `userInitiated: false` (авто-триггер) ограничивает ожидание 4 секундами.
   Future<bool> verifyBiometricsOnly({
-    Duration timeout = const Duration(seconds: 4),
+    bool userInitiated = false,
+    Duration? timeout,
   }) async {
     if (state.isAuthenticating) return false;
+    final effectiveTimeout = timeout ??
+        (userInitiated
+            ? const Duration(seconds: 25)
+            : const Duration(seconds: 4));
+
     state = state.copyWith(isAuthenticating: true, clearError: true);
 
     try {
       final storage = ref.read(storageServiceProvider);
       final authService = ref.read(biometricAuthServiceProvider);
+      final usedChallenge = _consumeChallenge();
       final res = await authService
           .authenticate(
             passkeyCredentialId: storage.loadPasskeyCredentialId(),
-            timeout: timeout,
+            challengeBase64Url: usedChallenge,
+            timeout: effectiveTimeout,
           )
           .timeout(
-            timeout,
+            effectiveTimeout,
             onTimeout: () => (
               ok: false,
               errorMessage:
-                  'Коснитесь «C» или кнопки ниже для входа по Face ID / PIN',
+                  'Коснитесь «C» для подтверждения Face ID или введите PIN.',
             ),
           );
+
+      unawaited(prefetchPasskeyChallenge());
 
       if (res.ok) {
         state = state.copyWith(
@@ -334,7 +518,7 @@ class SecurityLockNotifier extends Notifier<SecurityLockState> {
     } catch (_) {
       state = state.copyWith(
         isAuthenticating: false,
-        errorMessage: 'Коснитесь «C» или кнопки ниже для входа по Face ID / PIN',
+        errorMessage: 'Коснитесь «C» для подтверждения Face ID или введите PIN.',
       );
       return false;
     }
@@ -370,8 +554,8 @@ class SecurityLockNotifier extends Notifier<SecurityLockState> {
   }
 
   /// Пытается разблокировать приложение через Face ID / Touch ID / WebAuthn Passkey.
-  Future<bool> unlockWithBiometrics() async {
-    final ok = await verifyBiometricsOnly();
+  Future<bool> unlockWithBiometrics({bool userInitiated = true}) async {
+    final ok = await verifyBiometricsOnly(userInitiated: userInitiated);
     if (ok) {
       completeUnlock();
     }

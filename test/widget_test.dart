@@ -35,7 +35,7 @@ void _expectNoTextUnderlines(WidgetTester tester, Finder scope) {
 
 void main() {
   testWidgets(
-      'CHAMP Finance проигрывает посимвольную стеклянную анимацию CHAMP / FINANCE без подчёркиваний, рендерит единую кнопку меню и переключает тему через меню',
+      'CHAMP Finance показывает чистую букву C по центру без иконки Face ID, раздвигает C -> CHAMP FINANCE в одну строку без подчёркиваний и рендерит единую кнопку меню',
       (WidgetTester tester) async {
     SharedPreferences.setMockInitialValues(<String, Object>{});
     final prefs = await SharedPreferences.getInstance();
@@ -59,18 +59,18 @@ void main() {
       ),
     );
 
-    // 1-й кадр: активна стеклянная заставка `ChampLaunchSplash`, значок входа и нет жёлтых подчёркиваний.
+    // 1-й кадр (Фаза 1, 0–250 мс): чистая буква C строго по центру экрана, никакой нижней иконки Face ID.
     await tester.pump();
     final splashFinder = find.byType(ChampLaunchSplash);
     expect(splashFinder, findsOneWidget);
-    expect(find.byType(GlassBrandWordmark), findsOneWidget);
-    expect(find.byType(GlassFaceIdBadge), findsOneWidget);
-    expect(find.text('Вход'), findsOneWidget);
+    expect(find.byType(MonobankRevealWordmark), findsOneWidget);
+    expect(find.text('Face ID'), findsNothing);
+    expect(find.text('Вход'), findsNothing);
+    expect(find.text('Войти по PIN'), findsNothing);
     _expectNoTextUnderlines(tester, splashFinder);
 
-    // Ранняя стадия (130 мс): буква `C` уже проступает, `P` и `E` ещё скрыты (staggered reveal).
-    await tester.pump(const Duration(milliseconds: 130));
-    final earlyGlyphs = tester
+    final rowFinder = find.byKey(const ValueKey<String>('monobank_wordmark_row'));
+    final phase1Glyphs = tester
         .widgetList<GlassLetterGlyph>(
           find.descendant(
             of: splashFinder,
@@ -78,43 +78,60 @@ void main() {
           ),
         )
         .toList();
-    expect(earlyGlyphs.length, 12);
-    expect(earlyGlyphs.map((g) => g.letter).join(), 'CHAMPFINANCE');
-    expect(earlyGlyphs.first.progress, greaterThan(0.2));
-    expect(earlyGlyphs[4].progress, 0.0); // P
-    expect(earlyGlyphs.last.progress, 0.0); // E
-
-    // Середина сборки (830 мс): верхняя строка CHAMP собрана, нижняя FINANCE раскрывается посимвольно.
-    await tester.pump(const Duration(milliseconds: 700));
-    final midGlyphs = tester
-        .widgetList<GlassLetterGlyph>(
-          find.descendant(
-            of: splashFinder,
-            matching: find.byType(GlassLetterGlyph),
-          ),
-        )
-        .toList();
-    expect(midGlyphs[0].progress, 1.0); // C
-    expect(midGlyphs[4].progress, 1.0); // P
-    expect(midGlyphs[5].progress, greaterThan(0.2)); // F
-    expect(midGlyphs.last.progress, 0.0); // E ещё не дошла очередь
-
-    // Конец сборки (1730 мс): все 12 букв собраны, логотип держится на экране ~500 мс.
-    await tester.pump(const Duration(milliseconds: 900));
-    expect(splashFinder, findsOneWidget);
-    final fullGlyphs = tester
-        .widgetList<GlassLetterGlyph>(
-          find.descendant(
-            of: splashFinder,
-            matching: find.byType(GlassLetterGlyph),
-          ),
-        )
-        .toList();
-    for (final glyph in fullGlyphs) {
-      expect(glyph.progress, 1.0);
+    expect(phase1Glyphs.length, 12);
+    expect(phase1Glyphs.map((g) => g.letter).join(), 'CHAMPFINANCE');
+    expect(phase1Glyphs.first.opacity, 1.0); // C видна с первого кадра
+    for (var i = 1; i < phase1Glyphs.length; i++) {
+      expect(phase1Glyphs[i].opacity, 0.0); // Хвост полностью скрыт на Фазе 1
     }
 
-    // После 500-мс фиксации и плавного растворения открыт дашборд.
+    final cFinder = find
+        .descendant(of: rowFinder, matching: find.byType(GlassLetterGlyph))
+        .first;
+    final hFinder = find
+        .descendant(of: rowFinder, matching: find.byType(GlassLetterGlyph))
+        .at(1);
+    final phase1CRect = tester.getRect(cFinder);
+    // Буква C стоит строго по центру ширины 1280 (640 px).
+    expect((phase1CRect.center.dx - 640.0).abs(), lessThan(1.5));
+
+    // Фаза 2 (середина раздвижения, 550 мс): C сдвигается влево, справа поочерёдно выезжают буквы.
+    await tester.pump(const Duration(milliseconds: 550));
+    final phase2CRect = tester.getRect(cFinder);
+    expect(phase2CRect.left, lessThan(phase1CRect.left));
+    final phase2Glyphs = tester
+        .widgetList<GlassLetterGlyph>(
+          find.descendant(
+            of: splashFinder,
+            matching: find.byType(GlassLetterGlyph),
+          ),
+        )
+        .toList();
+    expect(phase2Glyphs[1].opacity, greaterThan(0.3)); // H уже проявилась
+    expect(phase2Glyphs.last.opacity, lessThan(phase2Glyphs[1].opacity)); // E идёт позже (staggered)
+
+    // Фаза 3 (1050 мс): цельная строка CHAMP FINANCE зафиксирована строго по центру экрана без наложений.
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(splashFinder, findsOneWidget);
+    final phase3Glyphs = tester
+        .widgetList<GlassLetterGlyph>(
+          find.descendant(
+            of: splashFinder,
+            matching: find.byType(GlassLetterGlyph),
+          ),
+        )
+        .toList();
+    for (final glyph in phase3Glyphs) {
+      expect(glyph.opacity, 1.0);
+    }
+    final phase3RowRect = tester.getRect(rowFinder);
+    final phase3CRect = tester.getRect(cFinder);
+    final phase3HRect = tester.getRect(hFinder);
+    expect((phase3RowRect.center.dx - 640.0).abs(), lessThan(1.5));
+    expect(phase3CRect.left, lessThan(phase1CRect.left));
+    expect(phase3HRect.left, greaterThanOrEqualTo(phase3CRect.right - 1.0));
+
+    // После завершения Фазы 3 и FadeTransition открыт дашборд.
     await tester.pumpAndSettle();
     expect(find.byType(ChampLaunchSplash), findsNothing);
 
@@ -292,7 +309,7 @@ void main() {
   });
 
   testWidgets(
-      'ChampLaunchSplash + Face ID: посимвольная сборка, пульсирующий стеклянный значок Face ID и бесшовный вход без подчёркиваний',
+      'ChampLaunchSplash + Face ID: по центру только чистая буква C без иконки Face ID, после Face ID раздвигает C -> CHAMP FINANCE и открывает дашборд',
       (WidgetTester tester) async {
     SharedPreferences.setMockInitialValues(<String, Object>{
       StorageService.securityLockEnabledKey: true,
@@ -326,29 +343,37 @@ void main() {
       ),
     );
 
-    // 1-й кадр: активна стеклянная заставка с квадратным значком Face ID (пульсирует), кнопок fallback нет.
+    // 1-й кадр: строго по центру только буква C, никакой нижней иконки Face ID и кнопок.
     await tester.pump();
     final splashFinder = find.byType(ChampLaunchSplash);
     expect(splashFinder, findsOneWidget);
-    final badge = tester.widget<GlassFaceIdBadge>(find.byType(GlassFaceIdBadge));
-    expect(badge.label, 'Face ID');
-    expect(badge.isPulsing, isTrue);
+    expect(find.byType(MonobankRevealWordmark), findsOneWidget);
+    expect(find.text('Face ID'), findsNothing);
+    expect(find.text('Вход'), findsNothing);
     expect(find.text('Войти по PIN'), findsNothing);
     expect(fakeAuth.calls, 0);
     _expectNoTextUnderlines(tester, splashFinder);
 
-    // Через 260 мс автоматически запускается системная проверка Face ID, значок продолжает пульсировать.
+    final rowFinder = find.byKey(const ValueKey<String>('monobank_wordmark_row'));
+    final cFinder = find
+        .descendant(of: rowFinder, matching: find.byType(GlassLetterGlyph))
+        .first;
+    final initialCRect = tester.getRect(cFinder);
+    expect((initialCRect.center.dx - 187.5).abs(), lessThan(1.5));
+
+    // Через 260 мс автоматически запускается системный Face ID, кнопок всё ещё нет.
     await tester.pump(const Duration(milliseconds: 260));
     expect(fakeAuth.calls, 1);
     expect(find.text('Войти по PIN'), findsNothing);
-    expect(
-      tester.widget<GlassFaceIdBadge>(find.byType(GlassFaceIdBadge)).isPulsing,
-      isTrue,
-    );
 
-    // Face ID пройден -> заставка доигрывает посимвольную сборку + 500-мс выдержку и бесшовно открывает дашборд.
+    // Face ID пройден -> проигрывается раздвижение C -> CHAMP FINANCE в одну строку и переход в дашборд.
     authCompleter.complete((ok: true, errorMessage: null));
     await tester.pump();
+    await tester.pump(const Duration(milliseconds: 1050));
+    expect(splashFinder, findsOneWidget);
+    final expandedRowRect = tester.getRect(rowFinder);
+    expect((expandedRowRect.center.dx - 187.5).abs(), lessThan(1.5));
+
     await tester.pumpAndSettle();
 
     expect(find.byType(ChampLaunchSplash), findsNothing);
@@ -358,7 +383,7 @@ void main() {
   });
 
   testWidgets(
-      'BiometricLockScreen: при отмене Face ID значок становится кнопкой повтора, появляется «Войти по PIN», ввод PIN разблокирует без подчёркиваний',
+      'BiometricLockScreen: по центру только буква C без иконки Face ID, при отмене появляется «Войти по PIN», тап по C повторяет Face ID, PIN разблокирует с анимацией',
       (WidgetTester tester) async {
     SharedPreferences.setMockInitialValues(<String, Object>{
       StorageService.securityLockEnabledKey: true,
@@ -397,23 +422,22 @@ void main() {
     await tester.pump();
     final lockFinder = find.byType(BiometricLockScreen);
     expect(lockFinder, findsOneWidget);
+    expect(find.text('Face ID'), findsNothing);
+    expect(find.text('Войти по PIN'), findsNothing);
     _expectNoTextUnderlines(tester, lockFinder);
 
-    // Ждём 250-мс автозапуск, отмену Face ID и завершение посимвольной сборки.
+    // Ждём 250-мс автозапуск и отмену системного Face ID.
     await tester.pump(const Duration(milliseconds: 300));
     await tester.pumpAndSettle();
 
-    // После отмены Face ID пульсация остановлена, появляется кнопка «Войти по PIN», подчёркиваний нет.
+    // После отмены Face ID снизу минималистично появляется «Войти по PIN», иконки Face ID нет.
     expect(fakeAuth.calls, 1);
-    expect(
-      tester.widget<GlassFaceIdBadge>(find.byType(GlassFaceIdBadge)).isPulsing,
-      isFalse,
-    );
     expect(find.text('Войти по PIN'), findsOneWidget);
+    expect(find.text('Face ID'), findsNothing);
     _expectNoTextUnderlines(tester, lockFinder);
 
-    // Нажатие на стеклянный значок Face ID повторно запускает проверку.
-    await tester.tap(find.byType(GlassFaceIdBadge));
+    // Тап по центральной букве `C` повторно запускает Face ID с user-gesture.
+    await tester.tap(find.byType(MonobankRevealWordmark));
     await tester.pumpAndSettle();
     expect(fakeAuth.calls, 2);
 
@@ -445,6 +469,7 @@ class _FakeBiometricAuthService extends BiometricAuthService {
   @override
   Future<({bool ok, String? errorMessage})> authenticate({
     String? passkeyCredentialId,
+    String? challengeBase64Url,
     String reason = 'Подтвердите вход в CHAMP Finance',
     Duration timeout = const Duration(seconds: 4),
   }) {

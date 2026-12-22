@@ -1,126 +1,114 @@
-import 'dart:ui' as ui;
-
 import 'package:flutter/material.dart';
 
 import '../../core/theme/champ_theme.dart';
 
-/// Объёмный символ из матового стекла («стёклышко») с:
-/// - полупрозрачным белым градиентом и specular-бликом по верхнему краю;
-/// - мягким свечением-ореолом и деликатной объёмной тенью;
-/// - плавным появлением по `progress` (`0.0 -> 1.0`): opacity, scale `0.9 -> 1.0`, blur `4 -> 0`;
-/// - гарантированным `decoration: TextDecoration.none`.
+/// Отдельный символ логотипа `CHAMP FINANCE` в сдержанной стеклянной эстетике:
+/// - сбалансированный размер (`36 px` для `CHAMP`, `36 px` облегчённый для `FINANCE`);
+/// - чистый белый/платиновый градиент (`#FFFFFF -> #D4D4D8`) с деликатным верхним бликом;
+/// - без мутного ореола, без размытия и строго `decoration: TextDecoration.none`.
 class GlassLetterGlyph extends StatelessWidget {
   const GlassLetterGlyph({
     super.key,
     required this.letter,
-    required this.progress,
+    required this.opacity,
     required this.fontSize,
     required this.fontWeight,
-    this.horizontalPadding = 1.5,
+    required this.isSecondaryWord,
+    this.letterSpacing = 0.0,
   });
 
   final String letter;
-  final double progress;
+  final double opacity;
   final double fontSize;
   final FontWeight fontWeight;
-  final double horizontalPadding;
+  final bool isSecondaryWord;
+  final double letterSpacing;
 
   @override
   Widget build(BuildContext context) {
-    final t = progress.clamp(0.0, 1.0);
-    final scale = 0.90 + 0.10 * t;
-    final blurSigma = (1.0 - t) * 4.0;
+    final clampedOpacity = opacity.clamp(0.0, 1.0);
+    final gradientColors = isSecondaryWord
+        ? const <Color>[
+            Color(0xFFF4F4F5),
+            Color(0xFFE4E4E7),
+            Color(0xFFD4D4D8),
+          ]
+        : const <Color>[
+            Color(0xFFFFFFFF),
+            Color(0xFFF4F4F5),
+            Color(0xFFD4D4D8),
+          ];
 
-    final baseStyle = ChampTypography.brand(
+    final style = ChampTypography.brand(
       fontSize: fontSize,
       fontWeight: fontWeight,
-      letterSpacing: 0,
+      letterSpacing: letterSpacing,
       height: 1.0,
-      color: const Color(0xFFFFFFFF),
+      color: isSecondaryWord
+          ? const Color(0xFFE4E4E7)
+          : const Color(0xFFFFFFFF),
     ).copyWith(
       decoration: TextDecoration.none,
       shadows: <Shadow>[
-        // Деликатная объёмная тень для глубины
+        // Лёгкий внутренний верхний блик стекла без мутного ореола
+        Shadow(
+          color: Colors.white.withOpacity(isSecondaryWord ? 0.18 : 0.30),
+          blurRadius: 1.5,
+          offset: const Offset(0, -0.6),
+        ),
+        // Деликатная глубина на OLED-фоне
         const Shadow(
-          color: Colors.black45,
-          blurRadius: 12,
-          offset: Offset(0, 4),
-        ),
-        // Мягкий внутренний световой ореол матового стекла
-        Shadow(
-          color: Colors.white.withOpacity(0.24 * t),
-          blurRadius: 14,
-          offset: const Offset(0, 0),
-        ),
-        // Тонкий верхний specular-блик
-        Shadow(
-          color: Colors.white.withOpacity(0.45 * t),
-          blurRadius: 2,
-          offset: const Offset(0, -0.7),
+          color: Colors.black54,
+          blurRadius: 6,
+          offset: Offset(0, 2),
         ),
       ],
     );
 
-    Widget glyph = Padding(
-      padding: EdgeInsets.symmetric(horizontal: horizontalPadding),
+    return Opacity(
+      opacity: clampedOpacity,
       child: ShaderMask(
         blendMode: BlendMode.srcIn,
         shaderCallback: (Rect bounds) {
-          return const LinearGradient(
-            begin: Alignment.topLeft,
-            end: Alignment.bottomRight,
-            stops: <double>[0.0, 0.35, 0.68, 1.0],
-            colors: <Color>[
-              Color(0xFFFFFFFF),
-              Color(0xE8EAEAF0),
-              Color(0xA8C8C8D2),
-              Color(0xF2FFFFFF),
-            ],
+          return LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: gradientColors,
           ).createShader(bounds);
         },
         child: Text(
           letter,
           maxLines: 1,
           softWrap: false,
-          style: baseStyle,
+          style: style,
         ),
-      ),
-    );
-
-    // Лёгкое размытие в начале проявления, полностью исчезает к t = 1.0 для чёткости
-    if (blurSigma > 0.08) {
-      glyph = ImageFiltered(
-        imageFilter: ui.ImageFilter.blur(
-          sigmaX: blurSigma,
-          sigmaY: blurSigma,
-        ),
-        child: glyph,
-      );
-    }
-
-    return Opacity(
-      opacity: t,
-      child: Transform.scale(
-        scale: scale,
-        child: glyph,
       ),
     );
   }
 }
 
-/// Двухстрочный кинематографический логотип `CHAMP` / `FINANCE` из матового стекла
-/// с посимвольным (staggered) появлением букв и глубоким рассеянным ореолом за текстом.
-class GlassBrandWordmark extends StatelessWidget {
-  const GlassBrandWordmark({
+/// Однострочный логотип в механике Monobank (`C` -> `CHAMP FINANCE`):
+/// - **Фаза 1 (0–250 мс):** строго по центру экрана стоит только чистая буква `C`
+///   (`widthFactor == 0.0`, никаких призраков и наложений слева).
+/// - **Фаза 2 (250–950 мс):** `widthFactor` раскрывается `0.0 -> 1.0` (`Curves.easeOutCubic`),
+///   плавно сдвигая `C` влево ровно на половину ширины `HAMP FINANCE`, а справа поочерёдно
+///   выезжают `H -> A -> M -> P` (`w800`, `#FFFFFF`) и ` FINANCE` (`w300`, `#E4E4E7`).
+/// - **Фаза 3 (950–1200 мс):** фиксация идеально отцентрованной строки `CHAMP FINANCE`.
+class MonobankRevealWordmark extends StatelessWidget {
+  const MonobankRevealWordmark({
     super.key,
     required this.animation,
   });
 
-  /// Нормализованный прогресс сборки (`0.0 .. 1.0`, обычно на `1750 мс`).
+  /// Нормализованный прогресс (`0.0 .. 1.0`, длительность контроллера `1200 мс`).
   final Animation<double> animation;
 
-  static const List<String> _topLetters = <String>['C', 'H', 'A', 'M', 'P'];
-  static const List<String> _bottomLetters = <String>[
+  static const double _fontSize = 36.0;
+  static const double _phase2Start = 250.0 / 1200.0; // 0.2083
+  static const double _phase2End = 950.0 / 1200.0; // 0.7917
+
+  static const List<String> _champTail = <String>['H', 'A', 'M', 'P'];
+  static const List<String> _financeLetters = <String>[
     'F',
     'I',
     'N',
@@ -130,11 +118,23 @@ class GlassBrandWordmark extends StatelessWidget {
     'E',
   ];
 
-  double _staggeredProgress(double t, double start, double end) {
-    if (t <= start) return 0.0;
-    if (t >= end) return 1.0;
-    final local = (t - start) / (end - start);
-    return Curves.easeOutCubic.transform(local);
+  double _phase2Progress(double t) {
+    if (t <= _phase2Start) return 0.0;
+    if (t >= _phase2End) return 1.0;
+    final raw = (t - _phase2Start) / (_phase2End - _phase2Start);
+    return Curves.easeOutCubic.transform(raw);
+  }
+
+  /// Поочерёдное проявление (staggered opacity) каждой буквы строго внутри Фазы 2.
+  double _letterOpacity(double expand, int index, int totalCount) {
+    if (expand <= 0.0) return 0.0;
+    if (expand >= 1.0) return 1.0;
+    // Каждая буква начинает проявляться, когда ClipRect доходит до её позиции
+    final start = (index / totalCount) * 0.72;
+    final end = (start + 0.28).clamp(0.0, 1.0);
+    if (expand <= start) return 0.0;
+    if (expand >= end) return 1.0;
+    return Curves.easeOutCubic.transform((expand - start) / (end - start));
   }
 
   @override
@@ -142,268 +142,79 @@ class GlassBrandWordmark extends StatelessWidget {
     return AnimatedBuilder(
       animation: animation,
       builder: (context, _) {
-        final t = animation.value;
-        final haloOpacity = _staggeredProgress(t, 0.0, 0.45);
+        final expand = _phase2Progress(animation.value);
+        final totalTailLetters = _champTail.length + _financeLetters.length;
 
-        return Stack(
-          alignment: Alignment.center,
-          clipBehavior: Clip.none,
-          children: <Widget>[
-            // Глубокий рассеянный эмбиент-ореол за логотипом («глубина в экране»)
-            IgnorePointer(
-              child: Opacity(
-                opacity: haloOpacity,
-                child: Container(
-                  width: 300,
-                  height: 170,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.rectangle,
-                    borderRadius: BorderRadius.circular(120),
-                    gradient: RadialGradient(
-                      center: Alignment.center,
-                      radius: 0.72,
-                      colors: <Color>[
-                        Colors.white.withOpacity(0.11),
-                        Colors.white.withOpacity(0.035),
-                        Colors.transparent,
-                      ],
-                      stops: const <double>[0.0, 0.48, 1.0],
-                    ),
-                  ),
+        return Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 24),
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Row(
+              key: const ValueKey<String>('monobank_wordmark_row'),
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.baseline,
+              textBaseline: TextBaseline.alphabetic,
+              children: <Widget>[
+                // Якорная буква `C`: на Фазе 1 стоит строго по центру,
+                // затем плавно сдвигается влево ровно на ширину раскрытия.
+                const GlassLetterGlyph(
+                  letter: 'C',
+                  opacity: 1.0,
+                  fontSize: _fontSize,
+                  fontWeight: FontWeight.w800,
+                  isSecondaryWord: false,
+                  letterSpacing: 0.5,
                 ),
-              ),
-            ),
 
-            // Двухстрочный логотип `CHAMP` / `FINANCE` строго по центру экрана
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 24),
-              child: FittedBox(
-                fit: BoxFit.scaleDown,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    // Верхняя строка: C -> H -> A -> M -> P (~95–100 мс шаг)
-                    Row(
+                // Раскрывающийся хвост `HAMP FINANCE` строго справа от `C`
+                ClipRect(
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    widthFactor: expand,
+                    child: Row(
                       mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.baseline,
+                      textBaseline: TextBaseline.alphabetic,
                       children: <Widget>[
-                        for (var i = 0; i < _topLetters.length; i++)
+                        // `H` -> `A` -> `M` -> `P` (FontWeight.w800, #FFFFFF)
+                        for (var i = 0; i < _champTail.length; i++)
                           GlassLetterGlyph(
-                            letter: _topLetters[i],
-                            progress: _staggeredProgress(
-                              t,
-                              i * 0.06,
-                              i * 0.06 + 0.22,
-                            ),
-                            fontSize: 40,
+                            letter: _champTail[i],
+                            opacity: _letterOpacity(expand, i, totalTailLetters),
+                            fontSize: _fontSize,
                             fontWeight: FontWeight.w800,
-                            horizontalPadding: 2.2,
+                            isSecondaryWord: false,
+                            letterSpacing: 0.5,
                           ),
-                      ],
-                    ),
-                    const SizedBox(height: 10),
-                    // Нижняя строка: F -> I -> N -> A -> N -> C -> E (тонкий изящный трекинг)
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: <Widget>[
-                        for (var i = 0; i < _bottomLetters.length; i++)
+
+                        // Пробел между CHAMP и FINANCE
+                        const SizedBox(width: 12),
+
+                        // `F` -> `I` -> `N` -> `A` -> `N` -> `C` -> `E` (FontWeight.w300, #E4E4E7)
+                        for (var j = 0; j < _financeLetters.length; j++)
                           GlassLetterGlyph(
-                            letter: _bottomLetters[i],
-                            progress: _staggeredProgress(
-                              t,
-                              0.36 + i * 0.06,
-                              0.36 + i * 0.06 + 0.22,
+                            letter: _financeLetters[j],
+                            opacity: _letterOpacity(
+                              expand,
+                              _champTail.length + j,
+                              totalTailLetters,
                             ),
-                            fontSize: 15,
+                            fontSize: _fontSize,
                             fontWeight: FontWeight.w300,
-                            horizontalPadding: 5.2,
+                            isSecondaryWord: true,
+                            letterSpacing: j == _financeLetters.length - 1
+                                ? 0.0
+                                : 2.6,
                           ),
                       ],
                     ),
-                  ],
+                  ),
                 ),
-              ),
+              ],
             ),
-          ],
+          ),
         );
       },
     );
-  }
-}
-
-/// Квадратный стеклянный значок Face ID в стиле iOS / Monobank с мягким
-/// пульсирующим свечением и контуром лица внутри.
-class GlassFaceIdBadge extends StatelessWidget {
-  const GlassFaceIdBadge({
-    super.key,
-    required this.pulseAnimation,
-    required this.label,
-    required this.isPulsing,
-    this.onTap,
-  });
-
-  final Animation<double> pulseAnimation;
-  final String label;
-  final bool isPulsing;
-  final VoidCallback? onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: pulseAnimation,
-      builder: (context, _) {
-        final pulse = isPulsing ? pulseAnimation.value : 0.25;
-        final glowOpacity = 0.08 + 0.16 * pulse;
-        final borderOpacity = 0.16 + 0.22 * pulse;
-        final glyphOpacity = 0.72 + 0.24 * pulse;
-
-        return Column(
-          mainAxisSize: MainAxisSize.min,
-          children: <Widget>[
-            GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTap: onTap,
-              child: Container(
-                width: 58,
-                height: 58,
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(16),
-                  gradient: LinearGradient(
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                    colors: <Color>[
-                      Colors.white.withOpacity(0.11),
-                      Colors.white.withOpacity(0.03),
-                    ],
-                  ),
-                  border: Border.all(
-                    color: Colors.white.withOpacity(borderOpacity),
-                    width: 1.0,
-                  ),
-                  boxShadow: <BoxShadow>[
-                    BoxShadow(
-                      color: Colors.white.withOpacity(glowOpacity),
-                      blurRadius: 18,
-                      spreadRadius: 1,
-                    ),
-                    const BoxShadow(
-                      color: Colors.black54,
-                      blurRadius: 12,
-                      offset: Offset(0, 4),
-                    ),
-                  ],
-                ),
-                alignment: Alignment.center,
-                child: SizedBox(
-                  width: 28,
-                  height: 28,
-                  child: CustomPaint(
-                    painter: _FaceIdGlyphPainter(
-                      color: Colors.white.withOpacity(glyphOpacity),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-            const SizedBox(height: 10),
-            Text(
-              label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: ChampTypography.brand(
-                fontSize: 12.5,
-                fontWeight: FontWeight.w400,
-                letterSpacing: 0.4,
-                color: Colors.white.withOpacity(0.76),
-              ).copyWith(decoration: TextDecoration.none),
-            ),
-          ],
-        );
-      },
-    );
-  }
-}
-
-/// Векторный контур Face ID (4 скруглённых уголка рамки + глаза, нос и улыбка).
-class _FaceIdGlyphPainter extends CustomPainter {
-  const _FaceIdGlyphPainter({required this.color});
-
-  final Color color;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final w = size.width;
-    final h = size.height;
-    final stroke = Paint()
-      ..color = color
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.85
-      ..strokeCap = StrokeCap.round
-      ..strokeJoin = StrokeJoin.round;
-
-    final corner = w * 0.24;
-    final r = w * 0.14;
-
-    // 4 скруглённых уголка рамки Face ID
-    // Верхний левый
-    final tl = Path()
-      ..moveTo(0, corner)
-      ..lineTo(0, r)
-      ..quadraticBezierTo(0, 0, r, 0)
-      ..lineTo(corner, 0);
-    canvas.drawPath(tl, stroke);
-
-    // Верхний правый
-    final tr = Path()
-      ..moveTo(w - corner, 0)
-      ..lineTo(w - r, 0)
-      ..quadraticBezierTo(w, 0, w, r)
-      ..lineTo(w, corner);
-    canvas.drawPath(tr, stroke);
-
-    // Нижний левый
-    final bl = Path()
-      ..moveTo(0, h - corner)
-      ..lineTo(0, h - r)
-      ..quadraticBezierTo(0, h, r, h)
-      ..lineTo(corner, h);
-    canvas.drawPath(bl, stroke);
-
-    // Нижний правый
-    final br = Path()
-      ..moveTo(w - corner, h)
-      ..lineTo(w - r, h)
-      ..quadraticBezierTo(w, h, w, h - r)
-      ..lineTo(w, h - corner);
-    canvas.drawPath(br, stroke);
-
-    // Глаза
-    canvas.drawLine(
-      Offset(w * 0.34, h * 0.30),
-      Offset(w * 0.34, h * 0.41),
-      stroke,
-    );
-    canvas.drawLine(
-      Offset(w * 0.66, h * 0.30),
-      Offset(w * 0.66, h * 0.41),
-      stroke,
-    );
-
-    // Контур носа
-    final nose = Path()
-      ..moveTo(w * 0.50, h * 0.32)
-      ..lineTo(w * 0.50, h * 0.54)
-      ..lineTo(w * 0.44, h * 0.54);
-    canvas.drawPath(nose, stroke);
-
-    // Мягкая дуга улыбки
-    final smile = Path()
-      ..moveTo(w * 0.33, h * 0.66)
-      ..quadraticBezierTo(w * 0.50, h * 0.78, w * 0.67, h * 0.66);
-    canvas.drawPath(smile, stroke);
-  }
-
-  @override
-  bool shouldRepaint(covariant _FaceIdGlyphPainter oldDelegate) {
-    return oldDelegate.color != color;
   }
 }

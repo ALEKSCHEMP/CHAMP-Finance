@@ -39,7 +39,7 @@
     }
 
     /* Мгновенный сплеш с чистой буквой C до первого кадра Flutter,
-       чтобы на iOS PWA никогда не висел пустой чёрный экран */
+       строго совпадающий по размеру (36px) и позиции с Flutter-экраном */
     #champ-splash {
       position: fixed;
       inset: 0;
@@ -49,16 +49,17 @@
       align-items: center;
       justify-content: center;
       pointer-events: none;
-      transition: opacity 180ms ease-out;
+      transition: opacity 90ms ease-out;
     }
 
     #champ-splash span {
       color: #FFFFFF;
       font-family: -apple-system, BlinkMacSystemFont, "Inter", "SF Pro Display", "Roboto", sans-serif;
-      font-size: 26px;
+      font-size: 36px;
       font-weight: 800;
-      letter-spacing: 1.5px;
+      letter-spacing: 0;
       line-height: 1;
+      text-decoration: none;
       user-select: none;
       -webkit-user-select: none;
     }
@@ -84,7 +85,7 @@
         el.classList.add('champ-hidden');
         setTimeout(function () {
           if (el && el.parentNode) el.parentNode.removeChild(el);
-        }, 200);
+        }, 110);
       }
 
       window.addEventListener('flutter-first-frame', hideSplash, { once: true });
@@ -93,7 +94,7 @@
       var observer = new MutationObserver(function () {
         if (document.querySelector('flutter-view, flt-glass-pane')) {
           observer.disconnect();
-          setTimeout(hideSplash, 80);
+          setTimeout(hideSplash, 40);
         }
       });
       observer.observe(document.body, { childList: true, subtree: true });
@@ -163,8 +164,9 @@
   </script>
 
   <script>
-    // Лёгкий мост WebAuthn / Passkey для нативной разблокировки Face ID / Touch ID в Safari PWA на iPhone
-    // с защитой от зависаний (таймаут 4 сек. и обработка NotAllowedError)
+    // Мост WebAuthn / Passkey для нативной разблокировки Face ID / Touch ID в Safari PWA на iPhone.
+    // ВАЖНО: не делаем лишних `await` перед `navigator.credentials.create/get`, чтобы Safari iOS
+    // не сбрасывал user-gesture (transient user activation).
     window.champWebAuthn = (function () {
       function toBase64Url(buffer) {
         const bytes = new Uint8Array(buffer);
@@ -176,13 +178,65 @@
       }
 
       function fromBase64Url(base64url) {
-        const padded = base64url.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((base64url.length + 3) % 4);
+        const clean = (base64url || '').trim();
+        const padded = clean.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((clean.length + 3) % 4);
         const binary = atob(padded);
         const bytes = new Uint8Array(binary.length);
         for (let i = 0; i < binary.length; i++) {
           bytes[i] = binary.charCodeAt(i);
         }
         return bytes;
+      }
+
+      function buildChallengeBytes(challengeBase64Url) {
+        if (challengeBase64Url && typeof challengeBase64Url === 'string' && challengeBase64Url.trim().length >= 16) {
+          try {
+            return fromBase64Url(challengeBase64Url);
+          } catch (_) {}
+        }
+        const challenge = new Uint8Array(32);
+        crypto.getRandomValues(challenge);
+        return challenge;
+      }
+
+      function mapWebAuthnError(err, actionLabel) {
+        const name = (err && err.name) ? String(err.name) : 'UnknownError';
+        const rawMsg = (err && err.message) ? String(err.message) : '';
+        if (name === 'SecurityError') {
+          return {
+            ok: false,
+            errorCode: name,
+            errorMessage: 'Ошибка домена или SSL-сертификата (' + window.location.hostname + '). Откройте PWA по HTTPS и перепривяжите Face ID.'
+          };
+        }
+        if (name === 'NotAllowedError') {
+          return {
+            ok: false,
+            errorCode: name,
+            errorMessage: actionLabel === 'register'
+              ? 'Запрос Face ID отменён или заблокирован Safari. Нажмите кнопку ещё раз и подтвердите Face ID.'
+              : 'Коснитесь «C» для подтверждения Face ID или введите PIN.'
+          };
+        }
+        if (name === 'InvalidStateError') {
+          return {
+            ok: false,
+            errorCode: name,
+            errorMessage: 'Passkey уже существует для этого аккаунта. Попробуйте перепривязать Face ID.'
+          };
+        }
+        if (name === 'NotSupportedError') {
+          return {
+            ok: false,
+            errorCode: name,
+            errorMessage: 'Этот браузер или устройство не поддерживает WebAuthn Passkey. Используйте 4-значный PIN.'
+          };
+        }
+        return {
+          ok: false,
+          errorCode: name,
+          errorMessage: 'Не удалось выполнить Face ID (' + name + (rawMsg ? ': ' + rawMsg : '') + ').'
+        };
       }
 
       async function isSupported() {
@@ -199,19 +253,34 @@
         }
       }
 
-      async function registerPasskey(userLabel) {
+      function registerPasskey(userLabel, challengeBase64Url) {
+        if (!window.isSecureContext) {
+          return Promise.resolve(JSON.stringify({
+            ok: false,
+            errorCode: 'SecurityError',
+            errorMessage: 'Face ID / Passkey работает только по HTTPS (текущий контекст небезопасен).'
+          }));
+        }
+        if (!window.PublicKeyCredential || !navigator.credentials) {
+          return Promise.resolve(JSON.stringify({
+            ok: false,
+            errorCode: 'NotSupportedError',
+            errorMessage: 'Safari/браузер не поддерживает WebAuthn Passkey. Используйте 4-значный PIN.'
+          }));
+        }
+
         try {
-          if (!(await isSupported())) return '';
-          const challenge = new Uint8Array(32);
-          crypto.getRandomValues(challenge);
+          const challenge = buildChallengeBytes(challengeBase64Url);
           const userId = new Uint8Array(16);
           crypto.getRandomValues(userId);
           const label = (userLabel && userLabel.trim()) ? userLabel.trim() : 'CHAMP Finance';
+          const rpId = window.location.hostname;
 
-          const cred = await navigator.credentials.create({
+          // Вызываем navigator.credentials.create СИНХРОННО внутри user-gesture!
+          return navigator.credentials.create({
             publicKey: {
               challenge: challenge,
-              rp: { name: 'CHAMP Finance', id: window.location.hostname },
+              rp: { name: 'CHAMP Finance', id: rpId },
               user: { id: userId, name: label, displayName: label },
               pubKeyCredParams: [
                 { type: 'public-key', alg: -7 },
@@ -225,45 +294,92 @@
               timeout: 30000,
               attestation: 'none'
             }
+          }).then(function (cred) {
+            if (!cred || !cred.rawId) {
+              return JSON.stringify({
+                ok: false,
+                errorCode: 'EmptyCredential',
+                errorMessage: 'Safari не вернул ключ Passkey. Повторите привязку Face ID.'
+              });
+            }
+            return JSON.stringify({
+              ok: true,
+              credentialId: toBase64Url(cred.rawId),
+              rpId: rpId
+            });
+          }).catch(function (err) {
+            return JSON.stringify(mapWebAuthnError(err, 'register'));
           });
-          if (!cred || !cred.rawId) return '';
-          return toBase64Url(cred.rawId);
-        } catch (_) {
-          return '';
+        } catch (err) {
+          return Promise.resolve(JSON.stringify(mapWebAuthnError(err, 'register')));
         }
       }
 
-      async function authenticatePasskey(credentialId) {
+      function authenticatePasskey(credentialId, challengeBase64Url, timeoutMs) {
+        if (!window.isSecureContext || !window.PublicKeyCredential || !navigator.credentials) {
+          return Promise.resolve(JSON.stringify({
+            ok: false,
+            errorCode: 'NotSupportedError',
+            errorMessage: 'WebAuthn Passkey недоступен. Используйте 4-значный PIN.'
+          }));
+        }
+        if (!credentialId || !String(credentialId).trim()) {
+          return Promise.resolve(JSON.stringify({
+            ok: false,
+            errorCode: 'NoCredential',
+            errorMessage: 'Face ID ещё не привязан к этому устройству. Включите его в меню или введите PIN.'
+          }));
+        }
+
+        const effectiveTimeout = (typeof timeoutMs === 'number' && timeoutMs >= 2000) ? timeoutMs : 20000;
+
         try {
-          if (!(await isSupported()) || !credentialId) return false;
-          const challenge = new Uint8Array(32);
-          crypto.getRandomValues(challenge);
+          const challenge = buildChallengeBytes(challengeBase64Url);
+          const rpId = window.location.hostname;
+          const credBytes = fromBase64Url(String(credentialId));
+
+          // Вызываем navigator.credentials.get СИНХРОННО внутри user-gesture!
           const authPromise = navigator.credentials.get({
             publicKey: {
               challenge: challenge,
-              rpId: window.location.hostname,
+              rpId: rpId,
               allowCredentials: [{
                 type: 'public-key',
-                id: fromBase64Url(credentialId),
-                transports: ['internal']
+                id: credBytes
               }],
               userVerification: 'required',
-              timeout: 15000
+              timeout: effectiveTimeout
             }
           }).then(function (assertion) {
-            return Boolean(assertion);
-          }).catch(function () {
-            // В iOS PWA без user-gesture браузер выбрасывает NotAllowedError — сразу возвращаем false
-            return false;
+            if (assertion && assertion.id) {
+              return JSON.stringify({
+                ok: true,
+                credentialId: toBase64Url(assertion.rawId || credBytes),
+                rpId: rpId
+              });
+            }
+            return JSON.stringify({
+              ok: false,
+              errorCode: 'EmptyAssertion',
+              errorMessage: 'Проверка Face ID не подтверждена. Коснитесь «C» для повтора.'
+            });
+          }).catch(function (err) {
+            return JSON.stringify(mapWebAuthnError(err, 'auth'));
           });
 
           const timeoutPromise = new Promise(function (resolve) {
-            setTimeout(function () { resolve(false); }, 4000);
+            setTimeout(function () {
+              resolve(JSON.stringify({
+                ok: false,
+                errorCode: 'TimeoutError',
+                errorMessage: 'Коснитесь «C» для подтверждения Face ID или введите PIN.'
+              }));
+            }, effectiveTimeout);
           });
 
-          return await Promise.race([authPromise, timeoutPromise]);
-        } catch (_) {
-          return false;
+          return Promise.race([authPromise, timeoutPromise]);
+        } catch (err) {
+          return Promise.resolve(JSON.stringify(mapWebAuthnError(err, 'auth')));
         }
       }
 
