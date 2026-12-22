@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/theme/champ_theme.dart';
 import '../../services/biometric_auth_service.dart';
+import '../../services/web_theme_bridge.dart';
 import 'glass_brand_widgets.dart';
 
 /// Лаконичный стартовый экран и экран блокировки CHAMP Finance в стиле Monobank:
@@ -101,6 +102,7 @@ class _ChampLaunchSplashState extends ConsumerState<ChampLaunchSplash>
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
+      removeWebBootSplash();
       if (!widget.requireAuth) {
         _startRevealAndExit();
       } else {

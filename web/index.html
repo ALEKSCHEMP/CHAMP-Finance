@@ -11,9 +11,8 @@
   <!-- Полноэкранный viewport с поддержкой SafeArea под Dynamic Island и нижний индикатор iOS -->
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
 
-  <!-- Адаптивный theme-color под тему системы iOS до запуска Flutter (синхронизируется через JS) -->
-  <meta name="theme-color" content="#FFFFFF" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+  <!-- Стартовый theme-color строго #000000 с 0 мс (исключает белую вспышку до загрузки анимации) -->
+  <meta name="theme-color" content="#000000">
 
   <!-- Мета-теги и иконки для полноэкранного режима PWA на iOS (относительные пути для /CHAMP-Finance/) -->
   <meta name="apple-mobile-web-app-capable" content="yes">
@@ -25,12 +24,13 @@
   <!-- Favicon -->
   <link rel="icon" type="image/png" href="favicon.png">
 
-  <title>CHAMP Finance</title>
+  <title>CHAMP FINANCE</title>
   <link rel="manifest" href="manifest.json">
 
   <style>
-    /* Полноэкранный фон на 100% физического стекла iPhone (включая зону под Home Indicator) */
+    /* Полноэкранный OLED-чёрный фон с 0 мс на 100% физического стекла iPhone (без белой вспышки) */
     html, body {
+      background-color: #000000 !important;
       margin: 0;
       padding: 0;
       width: 100%;
@@ -40,34 +40,23 @@
       overflow: hidden;
       position: fixed;
       inset: 0;
+      transition: background-color 220ms ease-out;
     }
 
-    @media (prefers-color-scheme: light) {
-      html, body {
-        background-color: #FFFFFF;
-      }
-    }
-
-    @media (prefers-color-scheme: dark) {
-      html, body {
-        background-color: #000000;
-      }
-    }
-
-    /* Мгновенный сплеш с чистой плоской белой буквой C (32px) до первого кадра Flutter */
-    #champ-splash {
+    /* Мгновенный HTML/CSS стартовый экран с чистой белой буквой C до первого кадра Flutter */
+    #champ-boot-splash {
       position: fixed;
       inset: 0;
-      z-index: 9999;
-      background-color: #000000;
+      background: #000000;
       display: flex;
       align-items: center;
       justify-content: center;
+      z-index: 9999;
       pointer-events: none;
-      transition: opacity 80ms ease-out;
+      transition: opacity 120ms ease-out;
     }
 
-    #champ-splash span {
+    #champ-boot-splash span {
       color: #FFFFFF;
       font-family: -apple-system, BlinkMacSystemFont, "Inter", "SF Pro Display", "Roboto", sans-serif;
       font-size: 32px;
@@ -80,22 +69,23 @@
       -webkit-user-select: none;
     }
 
-    #champ-splash.champ-hidden {
+    #champ-boot-splash.champ-hidden {
       opacity: 0;
     }
   </style>
 
   <script>
-    // Синхронизация цвета системных областей iOS PWA (html, body, meta[name="theme-color"])
-    // при старте, при смене системной темы iOS и при переключении темы внутри Flutter
+    // Плавная синхронизация цвета системных областей iOS PWA (html, body, meta[name="theme-color"]).
+    // Вызывается из Flutter: во время стартовой заставки и Face ID держит #000000,
+    // а после завершения анимации переключает на #FFFFFF (для светлой темы) или #000000 (для тёмной).
     window.champSyncThemeColor = function (isDark) {
       var bg = isDark ? '#000000' : '#FFFFFF';
       try {
         if (document.documentElement) {
-          document.documentElement.style.backgroundColor = bg;
+          document.documentElement.style.setProperty('background-color', bg, 'important');
         }
         if (document.body) {
-          document.body.style.backgroundColor = bg;
+          document.body.style.setProperty('background-color', bg, 'important');
         }
         var metas = document.querySelectorAll('meta[name="theme-color"]');
         if (metas && metas.length > 0) {
@@ -111,51 +101,28 @@
       } catch (_) {}
     };
 
-    // Начальная синхронизация и подписка на изменение системной темы iOS в реальном времени
-    (function initSystemThemeColor() {
-      function resolveSavedMode() {
-        try {
-          var raw = localStorage.getItem('flutter.champ_finance_theme_mode_v1');
-          return raw ? raw.replace(/"/g, '').trim().toLowerCase() : 'system';
-        } catch (_) {
-          return 'system';
-        }
-      }
-
-      function applyCurrentTheme() {
-        try {
-          var saved = resolveSavedMode();
-          var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
-          var isDark = saved === 'dark' ? true : (saved === 'light' ? false : prefersDark);
-          window.champSyncThemeColor(isDark);
-        } catch (_) {}
-      }
-
-      applyCurrentTheme();
-
-      if (window.matchMedia) {
-        var mq = window.matchMedia('(prefers-color-scheme: dark)');
-        var onChange = function () {
-          if (resolveSavedMode() === 'system') {
-            applyCurrentTheme();
-          }
-        };
-        if (typeof mq.addEventListener === 'function') {
-          mq.addEventListener('change', onChange);
-        } else if (typeof mq.addListener === 'function') {
-          mq.addListener(onChange);
-        }
-      }
-    })();
+    // Плавное удаление #champ-boot-splash после отрисовки первого кадра Flutter
+    window.champRemoveBootSplash = function () {
+      try {
+        if (window.__champBootSplashRemoved) return;
+        window.__champBootSplashRemoved = true;
+        var el = document.getElementById('champ-boot-splash');
+        if (!el) return;
+        el.classList.add('champ-hidden');
+        setTimeout(function () {
+          if (el && el.parentNode) el.parentNode.removeChild(el);
+        }, 140);
+      } catch (_) {}
+    };
   </script>
 </head>
 <body>
-  <div id="champ-splash" aria-hidden="true"><span>C</span></div>
+  <div id="champ-boot-splash" aria-hidden="true"><span>C</span></div>
 
   <script>
-    // 1. Убираем HTML-сплеш сразу после отрисовки первого кадра Flutter
+    // 1. Бесшовное удаление HTML-сплеша при готовности Flutter и автообновление кэша PWA
     (function () {
-      var CHAMP_PWA_VERSION = '2026-12-22-youtube-100lvh-v8';
+      var CHAMP_PWA_VERSION = '2026-12-22-standalone-noblink-v9';
       var VERSION_KEY = 'champ_pwa_build_version';
       var flutterReady = false;
       var reloading = false;
@@ -163,12 +130,9 @@
       function hideSplash() {
         if (flutterReady) return;
         flutterReady = true;
-        var el = document.getElementById('champ-splash');
-        if (!el) return;
-        el.classList.add('champ-hidden');
-        setTimeout(function () {
-          if (el && el.parentNode) el.parentNode.removeChild(el);
-        }, 100);
+        if (typeof window.champRemoveBootSplash === 'function') {
+          window.champRemoveBootSplash();
+        }
       }
 
       window.addEventListener('flutter-first-frame', hideSplash, { once: true });
@@ -177,7 +141,7 @@
       var observer = new MutationObserver(function () {
         if (document.querySelector('flutter-view, flt-glass-pane')) {
           observer.disconnect();
-          setTimeout(hideSplash, 30);
+          setTimeout(hideSplash, 40);
         }
       });
       observer.observe(document.body, { childList: true, subtree: true });

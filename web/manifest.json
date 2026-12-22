@@ -1,13 +1,14 @@
 {
-    "id": "./",
-    "name": "CHAMP Finance",
+    "id": "/CHAMP-Finance/",
+    "name": "CHAMP FINANCE",
     "short_name": "CHAMP",
-    "start_url": ".",
-    "scope": ".",
+    "start_url": "/CHAMP-Finance/",
+    "scope": "/CHAMP-Finance/",
     "display": "standalone",
-    "background_color": "#FFFFFF",
+    "orientation": "portrait",
+    "background_color": "#000000",
+    "theme_color": "#000000",
     "description": "CHAMP Finance — минималистичный монохромный контроль капитала и мультивалютный кошелек.",
-    "orientation": "portrait-primary",
     "prefer_related_applications": false,
     "icons": [
         {

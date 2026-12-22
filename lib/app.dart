@@ -76,10 +76,14 @@ class _ChampFinanceAppState extends ConsumerState<ChampFinanceApp>
   void didChangePlatformBrightness() {
     super.didChangePlatformBrightness();
     final mode = ref.read(champStateProvider).themeMode;
+    final isLocked = ref.read(securityLockProvider).isLocked;
     if (mode == ThemeMode.system) {
+      final forceDarkChrome = _showLaunchSplash || isLocked;
       final platformBrightness =
           WidgetsBinding.instance.platformDispatcher.platformBrightness;
-      syncWebThemeColor(isDark: platformBrightness == Brightness.dark);
+      syncWebThemeColor(
+        isDark: forceDarkChrome || platformBrightness == Brightness.dark,
+      );
       if (mounted) {
         setState(() {});
       }
@@ -120,6 +124,7 @@ class _ChampFinanceAppState extends ConsumerState<ChampFinanceApp>
     final themeMode =
         ref.watch(champStateProvider.select((s) => s.themeMode));
     final isLocked = ref.watch(securityLockProvider.select((s) => s.isLocked));
+    final forceDarkChrome = _showLaunchSplash || isLocked;
 
     return MaterialApp(
       title: 'CHAMP Finance',
@@ -132,6 +137,7 @@ class _ChampFinanceAppState extends ConsumerState<ChampFinanceApp>
       builder: (context, child) {
         return _SystemThemeBridge(
           themeMode: themeMode,
+          forceDarkChrome: forceDarkChrome,
           child: child ?? const SizedBox.shrink(),
         );
       },
@@ -156,15 +162,20 @@ class _ChampFinanceAppState extends ConsumerState<ChampFinanceApp>
 }
 
 /// Синхронно обновляет фон `html`/`body` и `meta[name="theme-color"]` в Web/iOS PWA,
-/// а также `SystemUiOverlayStyle` на нативных платформах при любом изменении
-/// активной яркости темы (ручном переключении или смене системной темы iOS).
+/// а также `SystemUiOverlayStyle` на нативных платформах:
+/// - Во время стартовой анимации `C -> CHAMP FINANCE` и экрана Face ID (`forceDarkChrome: true`)
+///   строго удерживает `#000000`, полностью исключая белую вспышку.
+/// - После завершения анимации плавно переключает системный фон на `#FFFFFF` (светлая тема)
+///   или оставляет `#000000` (тёмная тема), реагируя на смену темы iOS в реальном времени.
 class _SystemThemeBridge extends StatefulWidget {
   const _SystemThemeBridge({
     required this.themeMode,
+    required this.forceDarkChrome,
     required this.child,
   });
 
   final ThemeMode themeMode;
+  final bool forceDarkChrome;
   final Widget child;
 
   @override
@@ -175,6 +186,9 @@ class _SystemThemeBridgeState extends State<_SystemThemeBridge> {
   Brightness? _lastSyncedBrightness;
 
   Brightness _resolveEffectiveBrightness(BuildContext context) {
+    if (widget.forceDarkChrome) {
+      return Brightness.dark;
+    }
     switch (widget.themeMode) {
       case ThemeMode.light:
         return Brightness.light;
@@ -212,7 +226,8 @@ class _SystemThemeBridgeState extends State<_SystemThemeBridge> {
   @override
   void didUpdateWidget(covariant _SystemThemeBridge oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.themeMode != widget.themeMode) {
+    if (oldWidget.themeMode != widget.themeMode ||
+        oldWidget.forceDarkChrome != widget.forceDarkChrome) {
       _syncForBrightness(_resolveEffectiveBrightness(context));
     }
   }
