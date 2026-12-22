@@ -4,6 +4,7 @@ import 'package:champ_finance/app.dart';
 import 'package:champ_finance/core/theme/champ_theme.dart';
 import 'package:champ_finance/features/security/biometric_lock_screen.dart';
 import 'package:champ_finance/features/security/champ_launch_splash.dart';
+import 'package:champ_finance/features/security/glass_brand_widgets.dart';
 import 'package:champ_finance/services/biometric_auth_service.dart';
 import 'package:champ_finance/services/champ_state_provider.dart';
 import 'package:champ_finance/services/storage_service.dart';
@@ -12,9 +13,29 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+/// Проверяет, что внутри заданного контейнера есть `Material` и ни один `Text`
+/// не имеет текстовых подчёркиваний (исключает жёлтое двойное подчёркивание Flutter).
+void _expectNoTextUnderlines(WidgetTester tester, Finder scope) {
+  expect(
+    find.descendant(of: scope, matching: find.byType(Material)),
+    findsAtLeastNWidgets(1),
+  );
+  final texts = tester.widgetList<Text>(
+    find.descendant(of: scope, matching: find.byType(Text)),
+  );
+  expect(texts, isNotEmpty);
+  for (final text in texts) {
+    expect(
+      text.style?.decoration,
+      TextDecoration.none,
+      reason: 'Текст "${text.data}" не должен иметь подчёркивания',
+    );
+  }
+}
+
 void main() {
   testWidgets(
-      'CHAMP Finance проигрывает стартовую анимацию C -> CHAMP FINANCE, рендерит единую кнопку меню и переключает тему через меню',
+      'CHAMP Finance проигрывает посимвольную стеклянную анимацию CHAMP / FINANCE без подчёркиваний, рендерит единую кнопку меню и переключает тему через меню',
       (WidgetTester tester) async {
     SharedPreferences.setMockInitialValues(<String, Object>{});
     final prefs = await SharedPreferences.getInstance();
@@ -38,29 +59,62 @@ void main() {
       ),
     );
 
-    // 1-й кадр: активна стартовая заставка `ChampLaunchSplash` с чистой `C`.
+    // 1-й кадр: активна стеклянная заставка `ChampLaunchSplash`, значок входа и нет жёлтых подчёркиваний.
     await tester.pump();
-    expect(find.byType(ChampLaunchSplash), findsOneWidget);
-    expect(
-      find.descendant(
-        of: find.byType(ChampLaunchSplash),
-        matching: find.text('C'),
-      ),
-      findsOneWidget,
-    );
+    final splashFinder = find.byType(ChampLaunchSplash);
+    expect(splashFinder, findsOneWidget);
+    expect(find.byType(GlassBrandWordmark), findsOneWidget);
+    expect(find.byType(GlassFaceIdBadge), findsOneWidget);
+    expect(find.text('Вход'), findsOneWidget);
+    _expectNoTextUnderlines(tester, splashFinder);
 
-    // Середина Фазы 1 (450 мс): раскрывается `HAMP` (w800) + ` FINANCE` (w300).
-    await tester.pump(const Duration(milliseconds: 450));
-    expect(find.byType(ChampLaunchSplash), findsOneWidget);
-    expect(
-      find.descendant(
-        of: find.byType(ChampLaunchSplash),
-        matching: find.text('HAMP FINANCE', findRichText: true),
-      ),
-      findsOneWidget,
-    );
+    // Ранняя стадия (130 мс): буква `C` уже проступает, `P` и `E` ещё скрыты (staggered reveal).
+    await tester.pump(const Duration(milliseconds: 130));
+    final earlyGlyphs = tester
+        .widgetList<GlassLetterGlyph>(
+          find.descendant(
+            of: splashFinder,
+            matching: find.byType(GlassLetterGlyph),
+          ),
+        )
+        .toList();
+    expect(earlyGlyphs.length, 12);
+    expect(earlyGlyphs.map((g) => g.letter).join(), 'CHAMPFINANCE');
+    expect(earlyGlyphs.first.progress, greaterThan(0.2));
+    expect(earlyGlyphs[4].progress, 0.0); // P
+    expect(earlyGlyphs.last.progress, 0.0); // E
 
-    // После завершения 900-мс анимации заставка исчезает -> открыт дашборд.
+    // Середина сборки (830 мс): верхняя строка CHAMP собрана, нижняя FINANCE раскрывается посимвольно.
+    await tester.pump(const Duration(milliseconds: 700));
+    final midGlyphs = tester
+        .widgetList<GlassLetterGlyph>(
+          find.descendant(
+            of: splashFinder,
+            matching: find.byType(GlassLetterGlyph),
+          ),
+        )
+        .toList();
+    expect(midGlyphs[0].progress, 1.0); // C
+    expect(midGlyphs[4].progress, 1.0); // P
+    expect(midGlyphs[5].progress, greaterThan(0.2)); // F
+    expect(midGlyphs.last.progress, 0.0); // E ещё не дошла очередь
+
+    // Конец сборки (1730 мс): все 12 букв собраны, логотип держится на экране ~500 мс.
+    await tester.pump(const Duration(milliseconds: 900));
+    expect(splashFinder, findsOneWidget);
+    final fullGlyphs = tester
+        .widgetList<GlassLetterGlyph>(
+          find.descendant(
+            of: splashFinder,
+            matching: find.byType(GlassLetterGlyph),
+          ),
+        )
+        .toList();
+    for (final glyph in fullGlyphs) {
+      expect(glyph.progress, 1.0);
+    }
+
+    // После 500-мс фиксации и плавного растворения открыт дашборд.
     await tester.pumpAndSettle();
     expect(find.byType(ChampLaunchSplash), findsNothing);
 
@@ -238,7 +292,7 @@ void main() {
   });
 
   testWidgets(
-      'BiometricLockScreen: на старте только C без кнопок, автозапуск Face ID и кинетическая анимация C -> CHAMP FINANCE',
+      'ChampLaunchSplash + Face ID: посимвольная сборка, пульсирующий стеклянный значок Face ID и бесшовный вход без подчёркиваний',
       (WidgetTester tester) async {
     SharedPreferences.setMockInitialValues(<String, Object>{
       StorageService.securityLockEnabledKey: true,
@@ -267,77 +321,44 @@ void main() {
           autoSyncRatesOnStart: false,
           autoSyncRemoteVaultOnStart: false,
           autoPromptBiometrics: true,
-          playLaunchAnimation: false,
+          playLaunchAnimation: true,
         ),
       ),
     );
-    // 1-й кадр: буква `C` видна мгновенно ещё до 250-мс задержки автозапуска, кнопок нет.
-    await tester.pump();
-    expect(find.byType(BiometricLockScreen), findsOneWidget);
-    expect(
-      find.descendant(
-        of: find.byType(BiometricLockScreen),
-        matching: find.text('C'),
-      ),
-      findsOneWidget,
-    );
-    expect(find.text('Войти с Face ID'), findsNothing);
-    expect(find.text('Войти по PIN-коду'), findsNothing);
-    expect(fakeAuth.calls, 0);
 
-    // Через 250 мс автоматически запускается проверка Face ID, `C` остаётся видимой, кнопок нет.
+    // 1-й кадр: активна стеклянная заставка с квадратным значком Face ID (пульсирует), кнопок fallback нет.
+    await tester.pump();
+    final splashFinder = find.byType(ChampLaunchSplash);
+    expect(splashFinder, findsOneWidget);
+    final badge = tester.widget<GlassFaceIdBadge>(find.byType(GlassFaceIdBadge));
+    expect(badge.label, 'Face ID');
+    expect(badge.isPulsing, isTrue);
+    expect(find.text('Войти по PIN'), findsNothing);
+    expect(fakeAuth.calls, 0);
+    _expectNoTextUnderlines(tester, splashFinder);
+
+    // Через 260 мс автоматически запускается системная проверка Face ID, значок продолжает пульсировать.
     await tester.pump(const Duration(milliseconds: 260));
     expect(fakeAuth.calls, 1);
+    expect(find.text('Войти по PIN'), findsNothing);
     expect(
-      find.descendant(
-        of: find.byType(BiometricLockScreen),
-        matching: find.text('C'),
-      ),
-      findsOneWidget,
+      tester.widget<GlassFaceIdBadge>(find.byType(GlassFaceIdBadge)).isPulsing,
+      isTrue,
     );
-    expect(find.text('Войти с Face ID'), findsNothing);
-    expect(find.text('Войти по PIN-коду'), findsNothing);
 
-    // Face ID пройден -> начинается кинетическая анимация раскрытия `C` + `HAMP` (w800) + ` FINANCE` (w300).
+    // Face ID пройден -> заставка доигрывает посимвольную сборку + 500-мс выдержку и бесшовно открывает дашборд.
     authCompleter.complete((ok: true, errorMessage: null));
     await tester.pump();
-    await tester.pump(const Duration(milliseconds: 300));
-    expect(find.byType(BiometricLockScreen), findsOneWidget);
-    final revealFinder = find.text('HAMP FINANCE', findRichText: true);
-    expect(revealFinder, findsOneWidget);
-    final richText = tester.widget<RichText>(revealFinder);
-    final rootSpan = richText.text as TextSpan;
-    final innerSpans = rootSpan.children!;
-    final textSpans = <TextSpan>[];
-    void collect(List<InlineSpan> list) {
-      for (final item in list) {
-        if (item is TextSpan) {
-          if (item.text != null && item.text!.isNotEmpty) {
-            textSpans.add(item);
-          }
-          if (item.children != null) {
-            collect(item.children!);
-          }
-        }
-      }
-    }
-
-    collect(innerSpans);
-    expect(textSpans[0].text, 'HAMP');
-    expect(textSpans[0].style?.fontWeight, FontWeight.w800);
-    expect(textSpans[1].text, ' FINANCE');
-    expect(textSpans[1].style?.fontWeight, FontWeight.w300);
-    expect(find.text('Войти с Face ID'), findsNothing);
-
-    // После завершения анимации (800 мс) экран блокировки бесшовно исчезает -> открыт дашборд.
     await tester.pumpAndSettle();
+
+    expect(find.byType(ChampLaunchSplash), findsNothing);
     expect(find.byType(BiometricLockScreen), findsNothing);
     expect(find.text('− Расход'), findsOneWidget);
     expect(find.byIcon(Icons.menu_rounded), findsOneWidget);
   });
 
   testWidgets(
-      'BiometricLockScreen: при отмене/ошибке биометрии показывает кнопки входа, клик по C повторяет Face ID, PIN разблокирует с анимацией',
+      'BiometricLockScreen: при отмене Face ID значок становится кнопкой повтора, появляется «Войти по PIN», ввод PIN разблокирует без подчёркиваний',
       (WidgetTester tester) async {
     SharedPreferences.setMockInitialValues(<String, Object>{
       StorageService.securityLockEnabledKey: true,
@@ -372,43 +393,41 @@ void main() {
         ),
       ),
     );
-    await tester.pump();
-    // Буква C видна сразу на 1-м кадре.
-    final centerCFinder = find.descendant(
-      of: find.byType(BiometricLockScreen),
-      matching: find.text('C'),
-    );
-    expect(centerCFinder, findsOneWidget);
 
-    // Ждём 250 мс автозапуска + завершение отклоненной проверки.
+    await tester.pump();
+    final lockFinder = find.byType(BiometricLockScreen);
+    expect(lockFinder, findsOneWidget);
+    _expectNoTextUnderlines(tester, lockFinder);
+
+    // Ждём 250-мс автозапуск, отмену Face ID и завершение посимвольной сборки.
     await tester.pump(const Duration(milliseconds: 300));
     await tester.pumpAndSettle();
 
-    // После отмены/ошибки Face ID появляются 2 компактные кнопки внизу.
+    // После отмены Face ID пульсация остановлена, появляется кнопка «Войти по PIN», подчёркиваний нет.
     expect(fakeAuth.calls, 1);
-    expect(find.text('Войти с Face ID'), findsOneWidget);
-    expect(find.text('Войти по PIN-коду'), findsOneWidget);
+    expect(
+      tester.widget<GlassFaceIdBadge>(find.byType(GlassFaceIdBadge)).isPulsing,
+      isFalse,
+    );
+    expect(find.text('Войти по PIN'), findsOneWidget);
+    _expectNoTextUnderlines(tester, lockFinder);
 
-    // Нажатие на центральную букву `C` повторно запускает Face ID с user-gesture.
-    await tester.tap(centerCFinder);
+    // Нажатие на стеклянный значок Face ID повторно запускает проверку.
+    await tester.tap(find.byType(GlassFaceIdBadge));
     await tester.pumpAndSettle();
     expect(fakeAuth.calls, 2);
 
-    // Открываем монохромную PIN-клавиатуру и вводим 2580.
-    await tester.tap(find.text('Войти по PIN-коду'));
+    // Открываем монохромную PIN-клавиатуру, проверяем отсутствие подчёркиваний и вводим 2580.
+    await tester.tap(find.text('Войти по PIN'));
     await tester.pumpAndSettle();
+    _expectNoTextUnderlines(tester, lockFinder);
+
     await tester.tap(find.text('2'));
     await tester.tap(find.text('5'));
     await tester.tap(find.text('8'));
     await tester.tap(find.text('0'));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 300));
-
-    // Во время кинетической анимации кнопки скрыты, раскрывается HAMP FINANCE.
-    expect(find.text('HAMP FINANCE', findRichText: true), findsOneWidget);
-    expect(find.text('Войти с Face ID'), findsNothing);
-
     await tester.pumpAndSettle();
+
     expect(find.byType(BiometricLockScreen), findsNothing);
     expect(find.text('− Расход'), findsOneWidget);
   });

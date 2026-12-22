@@ -9,7 +9,7 @@ import 'services/biometric_auth_service.dart';
 import 'services/champ_state_provider.dart';
 
 /// Корневой виджет CHAMP Finance с:
-/// - кинетической заставкой `C` -> `CHAMP FINANCE` при каждом запуске приложения;
+/// - синематической стеклянной заставкой `C` -> `CHAMP` / `FINANCE` и системным Face ID;
 /// - мгновенным переключением тем (OLED Dark / Crisp Light);
 /// - фоновой синхронизацией курсов валют и удалённого сервера DigitalOcean;
 /// - защитой входа по Face ID / Touch ID / PIN при запуске и возврате из фона.
@@ -31,7 +31,7 @@ class ChampFinanceApp extends ConsumerStatefulWidget {
   /// Автоматически вызывать системный Face ID / Touch ID при появлении экрана блокировки.
   final bool autoPromptBiometrics;
 
-  /// Проигрывать кинетическую заставку `C` -> `CHAMP FINANCE` при запуске приложения.
+  /// Проигрывать стартовую стеклянную анимацию `C` -> `CHAMP` / `FINANCE` при запуске.
   final bool playLaunchAnimation;
 
   @override
@@ -42,11 +42,13 @@ class _ChampFinanceAppState extends ConsumerState<ChampFinanceApp>
     with WidgetsBindingObserver {
   DateTime? _backgroundedAt;
   late bool _showLaunchSplash;
+  late bool _launchRequiresAuth;
 
   @override
   void initState() {
     super.initState();
     _showLaunchSplash = widget.playLaunchAnimation;
+    _launchRequiresAuth = ref.read(securityLockProvider).isLocked;
     WidgetsBinding.instance.addObserver(this);
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -92,6 +94,7 @@ class _ChampFinanceAppState extends ConsumerState<ChampFinanceApp>
     if (!mounted) return;
     setState(() {
       _showLaunchSplash = false;
+      _launchRequiresAuth = false;
     });
   }
 
@@ -111,18 +114,15 @@ class _ChampFinanceAppState extends ConsumerState<ChampFinanceApp>
       home: Stack(
         fit: StackFit.expand,
         children: <Widget>[
-          // Главный экран рендерится под заставкой, чтобы растворение в Фазе 2 было бесшовным.
-          // Если включена защита (isLocked), во время сплеша скрываем дашборд чёрным фоном
-          // до передачи управления экрану Face ID / PIN.
-          if (!isLocked || !_showLaunchSplash) const DashboardScreen(),
-          if (isLocked && _showLaunchSplash)
-            const ColoredBox(color: Color(0xFF000000)),
+          const DashboardScreen(),
           if (isLocked && !_showLaunchSplash)
             BiometricLockScreen(
               autoPromptBiometrics: widget.autoPromptBiometrics,
             ),
           if (_showLaunchSplash)
             ChampLaunchSplash(
+              requireAuth: _launchRequiresAuth,
+              autoPromptBiometrics: widget.autoPromptBiometrics,
               onCompleted: _onLaunchSplashFinished,
             ),
         ],
