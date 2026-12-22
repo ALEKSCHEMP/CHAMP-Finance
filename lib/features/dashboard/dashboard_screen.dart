@@ -1,3 +1,5 @@
+import 'dart:ui' as ui;
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -125,9 +127,12 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
 
     final footer = _buildFooter(context, c);
 
+    final bottomSafePadding = MediaQuery.of(context).padding.bottom;
+
     return Scaffold(
       backgroundColor: c.bgPrimary,
-      extendBody: isMobileNav,
+      extendBody: true,
+      extendBodyBehindAppBar: false,
       body: SafeArea(
         bottom: !isMobileNav,
         child: Column(
@@ -160,7 +165,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
               child: SingleChildScrollView(
                 padding: EdgeInsets.only(
                   top: 20,
-                  bottom: isMobileNav ? 52 : 20,
+                  bottom: isMobileNav ? (bottomSafePadding + 76) : 24,
                 ),
                 child: Center(
                   child: ConstrainedBox(
@@ -397,9 +402,12 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
   }
 }
 
-/// Ультратонкий монохромный док-бар для мобильных экранов (`width < 768`).
-/// 4 компактные горизонтальные вкладки (Обзор, Кошельки, Цели, Аналитика),
-/// без SafeArea снизу, высота 44 px, прижатие к физическому нижнему краю iPhone.
+/// Компактная центрированная мини-капсула навигации для мобильных экранов (`width < 768`):
+/// - Высота `54 px`, полное скругление `28 px`, поля от краёв экрана не менее `32 px`.
+/// - Полупрозрачное матовое стекло (`BackdropFilter` blur `18`), лента контента мягко
+///   просвечивает под капсулой без чёрной полосы в зоне Home Indicator.
+/// - 4 компактные кнопки (Обзор, Кошельки, Цели, Аналитика): иконка `18 px` + подпись `10 px`,
+///   активная вкладка выделяется внутренней пилюлей `BorderRadius.circular(20)`.
 class _ChampBottomNavBar extends StatelessWidget {
   const _ChampBottomNavBar({
     required this.currentIndex,
@@ -411,50 +419,90 @@ class _ChampBottomNavBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final c = context.champColors;
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final bgColor = isDark ? const Color(0xFF000000) : c.bgPrimary;
-    final topBorderColor = isDark ? const Color(0xFF1F1F1F) : c.border;
+    final bottomPadding = MediaQuery.of(context).padding.bottom;
+    final bottomOffset = bottomPadding > 0 ? bottomPadding : 10.0;
 
-    return Container(
-      height: 44,
-      decoration: BoxDecoration(
-        color: bgColor,
-        border: Border(top: BorderSide(color: topBorderColor, width: 1)),
+    final capsuleBg =
+        isDark ? const Color(0xCC121216) : const Color(0xD9FFFFFF);
+    final capsuleBorder =
+        isDark ? const Color(0x22FFFFFF) : const Color(0x18000000);
+    final capsuleShadow =
+        isDark ? const Color(0x55000000) : const Color(0x14000000);
+
+    return Padding(
+      padding: EdgeInsets.only(
+        left: 32,
+        right: 32,
+        bottom: bottomOffset,
       ),
-      child: Padding(
-        padding: const EdgeInsets.only(bottom: 6),
-        child: Row(
-          children: <Widget>[
-            _BottomNavItem(
-              label: 'Обзор',
-              icon: Icons.dashboard_outlined,
-              activeIcon: Icons.dashboard_rounded,
-              selected: currentIndex == 0,
-              onTap: () => onTap(0),
+      child: Align(
+        alignment: Alignment.bottomCenter,
+        heightFactor: 1.0,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(28),
+            boxShadow: <BoxShadow>[
+              BoxShadow(
+                color: capsuleShadow,
+                blurRadius: 18,
+                offset: const Offset(0, 6),
+              ),
+            ],
+          ),
+          child: ClipRRect(
+            key: const ValueKey<String>('champ_nav_capsule'),
+            borderRadius: BorderRadius.circular(28),
+            child: BackdropFilter(
+              filter: ui.ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+              child: Container(
+                height: 54,
+                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 4),
+                decoration: BoxDecoration(
+                  color: capsuleBg,
+                  borderRadius: BorderRadius.circular(28),
+                  border: Border.all(color: capsuleBorder, width: 1),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    _BottomNavItem(
+                      label: 'Обзор',
+                      icon: Icons.dashboard_outlined,
+                      activeIcon: Icons.dashboard_rounded,
+                      selected: currentIndex == 0,
+                      isDark: isDark,
+                      onTap: () => onTap(0),
+                    ),
+                    _BottomNavItem(
+                      label: 'Кошельки',
+                      icon: Icons.account_balance_wallet_outlined,
+                      activeIcon: Icons.account_balance_wallet_rounded,
+                      selected: currentIndex == 1,
+                      isDark: isDark,
+                      onTap: () => onTap(1),
+                    ),
+                    _BottomNavItem(
+                      label: 'Цели',
+                      icon: Icons.flag_outlined,
+                      activeIcon: Icons.flag_rounded,
+                      selected: currentIndex == 2,
+                      isDark: isDark,
+                      onTap: () => onTap(2),
+                    ),
+                    _BottomNavItem(
+                      label: 'Аналитика',
+                      icon: Icons.pie_chart_outline_rounded,
+                      activeIcon: Icons.pie_chart_rounded,
+                      selected: currentIndex == 3,
+                      isDark: isDark,
+                      onTap: () => onTap(3),
+                    ),
+                  ],
+                ),
+              ),
             ),
-            _BottomNavItem(
-              label: 'Кошельки',
-              icon: Icons.account_balance_wallet_outlined,
-              activeIcon: Icons.account_balance_wallet_rounded,
-              selected: currentIndex == 1,
-              onTap: () => onTap(1),
-            ),
-            _BottomNavItem(
-              label: 'Цели',
-              icon: Icons.flag_outlined,
-              activeIcon: Icons.flag_rounded,
-              selected: currentIndex == 2,
-              onTap: () => onTap(2),
-            ),
-            _BottomNavItem(
-              label: 'Аналитика',
-              icon: Icons.pie_chart_outline_rounded,
-              activeIcon: Icons.pie_chart_rounded,
-              selected: currentIndex == 3,
-              onTap: () => onTap(3),
-            ),
-          ],
+          ),
         ),
       ),
     );
@@ -467,6 +515,7 @@ class _BottomNavItem extends StatelessWidget {
     required this.icon,
     required this.activeIcon,
     required this.selected,
+    required this.isDark,
     required this.onTap,
   });
 
@@ -474,63 +523,57 @@ class _BottomNavItem extends StatelessWidget {
   final IconData icon;
   final IconData activeIcon;
   final bool selected;
+  final bool isDark;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
-    final c = context.champColors;
-    final color = selected ? c.textPrimary : c.textSecondary;
+    final pillColor = selected
+        ? (isDark ? const Color(0xFFFFFFFF) : const Color(0xFF000000))
+        : Colors.transparent;
+    final foreground = selected
+        ? (isDark ? const Color(0xFF000000) : const Color(0xFFFFFFFF))
+        : (isDark ? const Color(0xFFA1A1AA) : const Color(0xFF52525B));
 
-    return Expanded(
-      child: InkWell(
-        onTap: onTap,
-        child: Stack(
-          fit: StackFit.expand,
-          alignment: Alignment.center,
-          children: <Widget>[
-            // Тонкий индикатор 2 px сверху над активной вкладкой.
-            Positioned(
-              top: 0,
-              left: 10,
-              right: 10,
-              child: AnimatedContainer(
-                duration: const Duration(milliseconds: 160),
-                curve: Curves.easeOutCubic,
-                height: selected ? 2 : 0,
-                color: c.textPrimary,
-              ),
+    return Flexible(
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(20),
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 180),
+            curve: Curves.easeOutCubic,
+            height: 44,
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+            decoration: BoxDecoration(
+              color: pillColor,
+              borderRadius: BorderRadius.circular(20),
             ),
-            Center(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 4),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: <Widget>[
-                    Icon(
-                      selected ? activeIcon : icon,
-                      size: 15,
-                      color: color,
-                    ),
-                    const SizedBox(width: 4),
-                    Flexible(
-                      child: Text(
-                        label,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: ChampTypography.mono(
-                          fontSize: 10.5,
-                          fontWeight:
-                              selected ? FontWeight.w600 : FontWeight.w400,
-                          color: color,
-                        ),
-                      ),
-                    ),
-                  ],
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: <Widget>[
+                Icon(
+                  selected ? activeIcon : icon,
+                  size: 18,
+                  color: foreground,
                 ),
-              ),
+                const SizedBox(height: 2),
+                Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ChampTypography.mono(
+                    fontSize: 10,
+                    height: 1.05,
+                    fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                    color: foreground,
+                  ),
+                ),
+              ],
             ),
-          ],
+          ),
         ),
       ),
     );

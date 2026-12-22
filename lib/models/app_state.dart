@@ -1,3 +1,5 @@
+import 'package:flutter/material.dart' show ThemeMode;
+
 import 'account.dart';
 import 'currency.dart';
 import 'currency_rate.dart';
@@ -23,7 +25,7 @@ enum AnalyticsTab {
 
 class ChampAppState {
   const ChampAppState({
-    required this.isDark,
+    this.themeMode = ThemeMode.system,
     required this.baseCurrency,
     required this.analyticsTab,
     required this.rates,
@@ -33,7 +35,12 @@ class ChampAppState {
     this.expenseCategories = kDefaultExpenseCategoryTree,
   });
 
-  final bool isDark;
+  /// Режим темы оформления приложения (`system`, `light`, `dark`).
+  final ThemeMode themeMode;
+
+  /// Удобный флаг для обратной совместимости (true при явно выбранной тёмной теме).
+  bool get isDark => themeMode == ThemeMode.dark;
+
   final ChampCurrency baseCurrency;
   final AnalyticsTab analyticsTab;
   final CurrencyRatesSnapshot rates;
@@ -109,7 +116,21 @@ class ChampAppState {
     return null;
   }
 
+  /// Преобразует строковое значение (`light`, `dark`, `system`) в `ThemeMode`.
+  static ThemeMode parseThemeMode(String? raw) {
+    switch (raw?.trim().toLowerCase()) {
+      case 'light':
+        return ThemeMode.light;
+      case 'dark':
+        return ThemeMode.dark;
+      case 'system':
+      default:
+        return ThemeMode.system;
+    }
+  }
+
   ChampAppState copyWith({
+    ThemeMode? themeMode,
     bool? isDark,
     ChampCurrency? baseCurrency,
     AnalyticsTab? analyticsTab,
@@ -119,8 +140,11 @@ class ChampAppState {
     List<Transaction>? transactions,
     Map<String, List<String>>? expenseCategories,
   }) {
+    final resolvedThemeMode = themeMode ??
+        (isDark != null ? (isDark ? ThemeMode.dark : ThemeMode.light) : null) ??
+        this.themeMode;
     return ChampAppState(
-      isDark: isDark ?? this.isDark,
+      themeMode: resolvedThemeMode,
       baseCurrency: baseCurrency ?? this.baseCurrency,
       analyticsTab: analyticsTab ?? this.analyticsTab,
       rates: rates ?? this.rates,
@@ -132,7 +156,7 @@ class ChampAppState {
   }
 
   Map<String, dynamic> toJson() => <String, dynamic>{
-        'theme': isDark ? 'dark' : 'light',
+        'theme': themeMode.name,
         'baseCurrency': baseCurrency.code,
         'analyticsTab': analyticsTab.name,
         'rates': rates.toJson(),
@@ -215,7 +239,7 @@ class ChampAppState {
     }
 
     return ChampAppState(
-      isDark: (json['theme'] as String? ?? 'dark') == 'dark',
+      themeMode: parseThemeMode(json['theme'] as String?),
       baseCurrency: ChampCurrency.fromCode(json['baseCurrency'] as String?),
       analyticsTab: AnalyticsTab.fromName(json['analyticsTab'] as String?),
       rates: json['rates'] is Map<String, dynamic>

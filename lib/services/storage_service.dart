@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:flutter/material.dart' show ThemeMode;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../core/utils/money_formatter.dart';
@@ -13,6 +14,7 @@ class StorageService {
   StorageService(this._prefs);
 
   static const String storageKey = 'champ_finance_ua_v1';
+  static const String themeModeKey = 'champ_finance_theme_mode_v1';
   static const String ratesCacheKey = 'champ_finance_rates_cache_v1';
   static const String monobankLastFetchKey =
       'champ_finance_monobank_last_fetch_v1';
@@ -43,7 +45,7 @@ class StorageService {
     );
 
     return ChampAppState(
-      isDark: true,
+      themeMode: ThemeMode.system,
       baseCurrency: ChampCurrency.uah,
       analyticsTab: AnalyticsTab.categories,
       rates: RatesService.defaultRates,
@@ -216,17 +218,34 @@ class StorageService {
     return changed ? state.copyWith(accounts: migratedAccounts) : state;
   }
 
+  /// Загружает сохранённый пользователем режим темы (`system` / `light` / `dark`),
+  /// либо возвращает `null`, если режим ещё не задавался вручную.
+  ThemeMode? loadSavedThemeMode() {
+    final raw = _prefs.getString(themeModeKey);
+    if (raw == null || raw.trim().isEmpty) return null;
+    return ChampAppState.parseThemeMode(raw);
+  }
+
+  /// Сохраняет выбранный режим темы (`system` / `light` / `dark`) в SharedPreferences.
+  Future<bool> saveThemeMode(ThemeMode mode) {
+    return _prefs.setString(themeModeKey, mode.name);
+  }
+
   /// Загружает состояние приложения, подставляя последний успешный кэш курсов,
   /// чтобы расчет Net Worth работал мгновенно даже без интернета.
   ChampAppState loadState() {
     final cachedRates = loadCachedRates();
+    final savedThemeMode = loadSavedThemeMode();
     final raw = _prefs.getString(storageKey);
 
     if (raw != null && raw.isNotEmpty) {
       try {
         final decoded = jsonDecode(raw);
         if (decoded is Map<String, dynamic>) {
-          final loaded = _migrateCreditCards(ChampAppState.fromJson(decoded));
+          var loaded = _migrateCreditCards(ChampAppState.fromJson(decoded));
+          if (savedThemeMode != null) {
+            loaded = loaded.copyWith(themeMode: savedThemeMode);
+          }
           if (loaded.accounts.isNotEmpty) {
             if (cachedRates != null &&
                 _isNewerOrMissing(cachedRates, loaded.rates)) {
@@ -242,7 +261,10 @@ class StorageService {
       }
     }
 
-    final defaults = createDefaultState();
+    var defaults = createDefaultState();
+    if (savedThemeMode != null) {
+      defaults = defaults.copyWith(themeMode: savedThemeMode);
+    }
     if (cachedRates != null) {
       return defaults.copyWith(
         rates: cachedRates.copyWith(isOfflineCache: true),
@@ -263,6 +285,7 @@ class StorageService {
   }
 
   Future<bool> saveState(ChampAppState state) {
+    saveThemeMode(state.themeMode);
     final raw = jsonEncode(state.toJson());
     return _prefs.setString(storageKey, raw);
   }

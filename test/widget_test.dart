@@ -153,7 +153,13 @@ void main() {
     expect(find.text('ЦЕЛИ (1)'), findsOneWidget);
     expect(find.text('+ Новая цель'), findsOneWidget);
 
-    // Открываем нижнее меню по кнопке ☰ и проверяем все 6 пунктов.
+    // По умолчанию приложение запускается в режиме «Как в системе» (ThemeMode.system).
+    expect(
+      tester.widget<MaterialApp>(find.byType(MaterialApp)).themeMode,
+      ThemeMode.system,
+    );
+
+    // Открываем нижнее меню по кнопке ☰ и проверяем все 6 пунктов и 3-сегментный выбор темы.
     await tester.tap(find.byIcon(Icons.menu_rounded));
     await tester.pumpAndSettle();
     expect(find.text('МЕНЮ CHAMP'), findsOneWidget);
@@ -164,15 +170,46 @@ void main() {
     expect(find.text('Резервная копия / JSON'), findsOneWidget);
     expect(find.text('Обновить курсы и данные'), findsOneWidget);
 
-    // Проверка переключения OLED Dark -> Crisp Light через пункт меню.
-    expect(find.byIcon(Icons.light_mode_outlined), findsOneWidget);
-    await tester.tap(find.text('Тема оформления'));
+    expect(find.byKey(const ValueKey<String>('theme_mode_segmented')),
+        findsOneWidget);
+    expect(find.text('Светлая'), findsOneWidget);
+    expect(find.text('Тёмная'), findsOneWidget);
+    expect(find.text('Система'), findsOneWidget);
+    expect(find.byIcon(Icons.brightness_auto_outlined), findsOneWidget);
+
+    // Переключение на «Светлая» (ThemeMode.light) и проверка сохранения.
+    await tester.tap(find.text('Светлая'));
     await tester.pumpAndSettle();
+    expect(
+      tester.widget<MaterialApp>(find.byType(MaterialApp)).themeMode,
+      ThemeMode.light,
+    );
+    expect(find.byIcon(Icons.light_mode_outlined), findsOneWidget);
+    expect(prefs.getString(StorageService.themeModeKey), 'light');
+
+    // Переключение на «Тёмная» (ThemeMode.dark).
+    await tester.tap(find.text('Тёмная'));
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<MaterialApp>(find.byType(MaterialApp)).themeMode,
+      ThemeMode.dark,
+    );
     expect(find.byIcon(Icons.dark_mode_outlined), findsOneWidget);
+    expect(prefs.getString(StorageService.themeModeKey), 'dark');
+
+    // Переключение обратно на «Система» (ThemeMode.system).
+    await tester.tap(find.text('Система'));
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<MaterialApp>(find.byType(MaterialApp)).themeMode,
+      ThemeMode.system,
+    );
+    expect(find.byIcon(Icons.brightness_auto_outlined), findsOneWidget);
+    expect(prefs.getString(StorageService.themeModeKey), 'system');
   });
 
   testWidgets(
-      'CHAMP Finance рендерит мобильный лейаут (375x812) с кнопкой меню, 4 вкладками и без переполнений',
+      'CHAMP Finance рендерит мобильный лейаут (375x812) с кнопкой меню, компактной центрированной капсулой навигации и без переполнений',
       (WidgetTester tester) async {
     SharedPreferences.setMockInitialValues(<String, Object>{});
     final prefs = await SharedPreferences.getInstance();
@@ -212,15 +249,27 @@ void main() {
     expect(menuBtnRect.right, lessThanOrEqualTo(375.0));
     expect(menuBtnRect.left, greaterThanOrEqualTo(0.0));
 
-    // Нажатие на кнопку меню открывает нижний список пунктов на узком экране без переполнений.
+    // Нажатие на кнопку меню открывает нижний список пунктов и 3-сегментный выбор темы без переполнений.
     await tester.tap(menuBtnFinder);
     await tester.pumpAndSettle();
     expect(find.text('Облако и аккаунт'), findsOneWidget);
+    expect(find.text('Светлая'), findsOneWidget);
+    expect(find.text('Тёмная'), findsOneWidget);
+    expect(find.text('Система'), findsOneWidget);
     expect(find.text('Резервная копия / JSON'), findsOneWidget);
     await tester.tap(find.byIcon(Icons.close_rounded));
     await tester.pumpAndSettle();
 
-    // Нижняя панель навигации содержит 4 компактные вкладки.
+    // Компактная мини-капсула навигации (height: 54, отступы >= 32 px, строго по центру).
+    final capsuleFinder = find.byKey(const ValueKey<String>('champ_nav_capsule'));
+    expect(capsuleFinder, findsOneWidget);
+    final capsuleRect = tester.getRect(capsuleFinder);
+    expect(capsuleRect.height, closeTo(54.0, 0.5));
+    expect(capsuleRect.left, greaterThanOrEqualTo(31.5));
+    expect(375.0 - capsuleRect.right, greaterThanOrEqualTo(31.5));
+    expect((capsuleRect.center.dx - 187.5).abs(), lessThan(1.5));
+
+    // Нижняя мини-капсула содержит 4 компактные вкладки.
     expect(find.text('Обзор'), findsOneWidget);
     expect(find.text('Кошельки'), findsOneWidget);
     expect(find.text('Цели'), findsOneWidget);
@@ -267,6 +316,71 @@ void main() {
     await tester.tap(find.text('Продукты').first);
     await tester.pumpAndSettle();
     expect(find.text('Мясо и птица'), findsAtLeastNWidgets(1));
+  });
+
+  testWidgets(
+      'CHAMP Finance на 430x932 (iPhone Pro Max) рендерит центрированную мини-капсулу навигации и полноэкранный Scaffold без переполнений',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    final prefs = await SharedPreferences.getInstance();
+
+    tester.view.physicalSize = const Size(430, 932);
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.padding = const FakeViewPadding(top: 59, bottom: 34);
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+      tester.view.resetPadding();
+    });
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          storageServiceProvider.overrideWithValue(StorageService(prefs)),
+        ],
+        child: const ChampFinanceApp(
+          autoSyncRatesOnStart: false,
+          autoSyncRemoteVaultOnStart: false,
+          playLaunchAnimation: false,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final scaffold = tester.widget<Scaffold>(find.byType(Scaffold));
+    expect(scaffold.extendBody, isTrue);
+    expect(scaffold.extendBodyBehindAppBar, isFalse);
+
+    // Компактная центрированная мини-капсула навигации: высота 54, поля >= 32 px, ровно по центру 430 px (215 px).
+    final capsuleFinder = find.byKey(const ValueKey<String>('champ_nav_capsule'));
+    expect(capsuleFinder, findsOneWidget);
+    final capsuleRect = tester.getRect(capsuleFinder);
+    expect(capsuleRect.height, closeTo(54.0, 0.5));
+    expect(capsuleRect.left, greaterThanOrEqualTo(32.0));
+    expect(430.0 - capsuleRect.right, greaterThanOrEqualTo(32.0));
+    expect((capsuleRect.center.dx - 215.0).abs(), lessThan(1.5));
+    // Нижний край капсулы прижат над Home Indicator (bottom = 34).
+    expect(932.0 - capsuleRect.bottom, closeTo(34.0, 2.0));
+
+    // Переключение вкладок и светлой/тёмной темы на 430x932 без переполнений.
+    await tester.tap(find.text('Кошельки'));
+    await tester.pumpAndSettle();
+    expect(find.text('СЧЕТА И КОШЕЛЬКИ (7)'), findsOneWidget);
+
+    await tester.tap(find.byIcon(Icons.menu_rounded));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Светлая'));
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<MaterialApp>(find.byType(MaterialApp)).themeMode,
+      ThemeMode.light,
+    );
+    await tester.tap(find.text('Тёмная'));
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<MaterialApp>(find.byType(MaterialApp)).themeMode,
+      ThemeMode.dark,
+    );
   });
 
   test('SwitchThemeData строго монохромен в OLED Dark и Crisp Light', () {

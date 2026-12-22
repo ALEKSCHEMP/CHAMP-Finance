@@ -11,8 +11,8 @@
   <!-- Полноэкранный viewport с поддержкой SafeArea под Dynamic Island и нижний индикатор iOS -->
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
 
-  <!-- Монохромная OLED-тема системной строки состояния -->
-  <meta name="theme-color" content="#000000">
+  <!-- Динамический theme-color (синхронизируется с активной темой Flutter: #FFFFFF / #000000) -->
+  <meta name="theme-color" content="#000000" id="champ-theme-color">
 
   <!-- Мета-теги и иконки для полноэкранного режима PWA на iOS (относительные пути для /CHAMP-Finance/) -->
   <meta name="apple-mobile-web-app-capable" content="yes">
@@ -28,14 +28,26 @@
   <link rel="manifest" href="manifest.json">
 
   <style>
-    /* Строгий OLED-чёрный фон без вспышек при запуске PWA на iPhone */
+    /* Полноэкранный фон без мёртвых зон и чёрной полосы в зоне Home Indicator на iPhone PWA */
     html, body {
-      background-color: #000000;
       margin: 0;
       padding: 0;
       width: 100%;
       height: 100%;
+      min-height: 100dvh;
       overflow: hidden;
+    }
+
+    @media (prefers-color-scheme: light) {
+      html, body {
+        background-color: #FFFFFF;
+      }
+    }
+
+    @media (prefers-color-scheme: dark) {
+      html, body {
+        background-color: #000000;
+      }
     }
 
     /* Мгновенный сплеш с чистой плоской белой буквой C (32px) до первого кадра Flutter */
@@ -68,6 +80,40 @@
       opacity: 0;
     }
   </style>
+
+  <script>
+    // Синхронизация цвета системных областей iOS PWA (html, body, meta[name="theme-color"])
+    // при старте и при переключении темы внутри Flutter
+    window.champSyncThemeColor = function (isDark) {
+      var bg = isDark ? '#000000' : '#FFFFFF';
+      try {
+        if (document.documentElement) {
+          document.documentElement.style.backgroundColor = bg;
+        }
+        if (document.body) {
+          document.body.style.backgroundColor = bg;
+        }
+        var meta = document.querySelector('meta[name="theme-color"]');
+        if (!meta) {
+          meta = document.createElement('meta');
+          meta.setAttribute('name', 'theme-color');
+          document.head.appendChild(meta);
+        }
+        meta.setAttribute('content', bg);
+      } catch (_) {}
+    };
+
+    // Начальная синхронизация цвета до отрисовки Flutter с учётом выбора пользователя или темы системы iOS
+    (function initSystemThemeColor() {
+      try {
+        var raw = localStorage.getItem('flutter.champ_finance_theme_mode_v1');
+        var saved = raw ? raw.replace(/"/g, '').trim().toLowerCase() : 'system';
+        var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+        var isDark = saved === 'dark' ? true : (saved === 'light' ? false : prefersDark);
+        window.champSyncThemeColor(isDark);
+      } catch (_) {}
+    })();
+  </script>
 </head>
 <body>
   <div id="champ-splash" aria-hidden="true"><span>C</span></div>
@@ -75,7 +121,7 @@
   <script>
     // 1. Убираем HTML-сплеш сразу после отрисовки первого кадра Flutter
     (function () {
-      var CHAMP_PWA_VERSION = '2026-12-22-monobank-flat-v4';
+      var CHAMP_PWA_VERSION = '2026-12-22-capsule-theme3-v5';
       var VERSION_KEY = 'champ_pwa_build_version';
       var flutterReady = false;
       var reloading = false;

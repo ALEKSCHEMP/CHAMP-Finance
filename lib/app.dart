@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'core/theme/champ_theme.dart';
@@ -7,10 +8,12 @@ import 'features/security/biometric_lock_screen.dart';
 import 'features/security/champ_launch_splash.dart';
 import 'services/biometric_auth_service.dart';
 import 'services/champ_state_provider.dart';
+import 'services/web_theme_bridge.dart';
 
 /// Корневой виджет CHAMP Finance с:
-/// - синематической стеклянной заставкой `C` -> `CHAMP` / `FINANCE` и системным Face ID;
-/// - мгновенным переключением тем (OLED Dark / Crisp Light);
+/// - лаконичной стартовой заставкой `C` -> `CHAMP FINANCE` в стиле Monobank;
+/// - трёхрежимным управлением темой (`ThemeMode.system`, `light`, `dark`) и синхронизацией
+///   цвета системного статус-бара / зоны Home Indicator в iOS PWA;
 /// - фоновой синхронизацией курсов валют и удалённого сервера DigitalOcean;
 /// - защитой входа по Face ID / Touch ID / PIN при запуске и возврате из фона.
 class ChampFinanceApp extends ConsumerStatefulWidget {
@@ -31,7 +34,7 @@ class ChampFinanceApp extends ConsumerStatefulWidget {
   /// Автоматически вызывать системный Face ID / Touch ID при появлении экрана блокировки.
   final bool autoPromptBiometrics;
 
-  /// Проигрывать стартовую стеклянную анимацию `C` -> `CHAMP` / `FINANCE` при запуске.
+  /// Проигрывать стартовую анимацию `C` -> `CHAMP FINANCE` при запуске.
   final bool playLaunchAnimation;
 
   @override
@@ -100,7 +103,8 @@ class _ChampFinanceAppState extends ConsumerState<ChampFinanceApp>
 
   @override
   Widget build(BuildContext context) {
-    final isDark = ref.watch(champStateProvider.select((s) => s.isDark));
+    final themeMode =
+        ref.watch(champStateProvider.select((s) => s.themeMode));
     final isLocked = ref.watch(securityLockProvider.select((s) => s.isLocked));
 
     return MaterialApp(
@@ -108,9 +112,14 @@ class _ChampFinanceAppState extends ConsumerState<ChampFinanceApp>
       debugShowCheckedModeBanner: false,
       theme: ChampTheme.crispLight,
       darkTheme: ChampTheme.oledDark,
-      themeMode: isDark ? ThemeMode.dark : ThemeMode.light,
+      themeMode: themeMode,
       themeAnimationDuration: const Duration(milliseconds: 200),
       themeAnimationCurve: Curves.easeOutCubic,
+      builder: (context, child) {
+        return _SystemThemeBridge(
+          child: child ?? const SizedBox.shrink(),
+        );
+      },
       home: Stack(
         fit: StackFit.expand,
         children: <Widget>[
@@ -128,5 +137,51 @@ class _ChampFinanceAppState extends ConsumerState<ChampFinanceApp>
         ],
       ),
     );
+  }
+}
+
+/// Синхронно обновляет фон `html`/`body` и `meta[name="theme-color"]` в Web/iOS PWA,
+/// а также `SystemUiOverlayStyle` на нативных платформах при любом изменении
+/// активной яркости темы (ручном переключении или смене системной темы iOS).
+class _SystemThemeBridge extends StatefulWidget {
+  const _SystemThemeBridge({required this.child});
+
+  final Widget child;
+
+  @override
+  State<_SystemThemeBridge> createState() => _SystemThemeBridgeState();
+}
+
+class _SystemThemeBridgeState extends State<_SystemThemeBridge> {
+  Brightness? _lastSyncedBrightness;
+
+  void _syncForBrightness(Brightness brightness) {
+    if (_lastSyncedBrightness == brightness) return;
+    _lastSyncedBrightness = brightness;
+    final isDark = brightness == Brightness.dark;
+    syncWebThemeColor(isDark: isDark);
+    SystemChrome.setSystemUIOverlayStyle(
+      SystemUiOverlayStyle(
+        statusBarColor: Colors.transparent,
+        statusBarIconBrightness: isDark ? Brightness.light : Brightness.dark,
+        statusBarBrightness: isDark ? Brightness.dark : Brightness.light,
+        systemNavigationBarColor:
+            isDark ? const Color(0xFF000000) : const Color(0xFFFFFFFF),
+        systemNavigationBarIconBrightness:
+            isDark ? Brightness.light : Brightness.dark,
+      ),
+    );
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncForBrightness(Theme.of(context).brightness);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    _syncForBrightness(Theme.of(context).brightness);
+    return widget.child;
   }
 }

@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/material.dart' show ThemeMode;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/utils/money_formatter.dart';
@@ -522,8 +523,18 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
         .clearSession(keepServerUrl: true);
   }
 
+  /// Устанавливает режим темы (`ThemeMode.light` / `ThemeMode.dark` / `ThemeMode.system`)
+  /// и мгновенно сохраняет выбор в SharedPreferences.
+  void setThemeMode(ThemeMode mode) {
+    if (state.themeMode == mode) return;
+    ref.read(storageServiceProvider).saveThemeMode(mode);
+    _commit(state.copyWith(themeMode: mode));
+  }
+
   void toggleTheme() {
-    _commit(state.copyWith(isDark: !state.isDark));
+    final next =
+        state.themeMode == ThemeMode.dark ? ThemeMode.light : ThemeMode.dark;
+    setThemeMode(next);
   }
 
   void setBaseCurrency(ChampCurrency currency) {

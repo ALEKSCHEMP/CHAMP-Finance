@@ -332,7 +332,8 @@ class _ChampHeaderMenuSheet extends ConsumerWidget {
     final hasGeminiKey = ref.watch(geminiApiKeyProvider).isNotEmpty;
     final notifier = ref.read(champStateProvider.notifier);
 
-    final isDark = state.isDark;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final themeMode = state.themeMode;
     final sheetBg = isDark ? const Color(0xFF0F0F12) : const Color(0xFFFFFFFF);
     final itemBg = isDark ? const Color(0xFF16161A) : const Color(0xFFFAFAFA);
 
@@ -352,9 +353,12 @@ class _ChampHeaderMenuSheet extends ConsumerWidget {
         ? 'Gemini 2.5 Flash активен (текст и чеки)'
         : 'Локальный режим • Указать ключ Google AI Studio';
 
-    final themeSubtitle = isDark
-        ? 'OLED Dark (Тёмная) — нажать для светлой'
-        : 'Crisp Light (Светлая) — нажать для тёмной';
+    final themeSubtitle = switch (themeMode) {
+      ThemeMode.light => 'Crisp Light (Светлая)',
+      ThemeMode.dark => 'OLED Dark (Тёмная)',
+      ThemeMode.system =>
+        'Как в системе (сейчас: ${isDark ? 'Тёмная' : 'Светлая'})',
+    };
 
     final ratesSubtitle = ratesSync.isRefreshing
         ? 'Обновление курсов НБУ / Monobank...'
@@ -458,19 +462,13 @@ class _ChampHeaderMenuSheet extends ConsumerWidget {
               ),
               const SizedBox(height: 8),
 
-              // 4) Тема оформления
-              _MenuActionTile(
-                icon: isDark
-                    ? Icons.light_mode_outlined
-                    : Icons.dark_mode_outlined,
-                title: 'Тема оформления',
+              // 4) Тема оформления: 3 режима (Светлая / Тёмная / Система)
+              _ThemeModeMenuCard(
+                themeMode: themeMode,
+                isCurrentlyDark: isDark,
                 subtitle: themeSubtitle,
                 tileBackground: itemBg,
-                trailing: Switch(
-                  value: isDark,
-                  onChanged: (_) => notifier.toggleTheme(),
-                ),
-                onTap: notifier.toggleTheme,
+                onChanged: notifier.setThemeMode,
               ),
               const SizedBox(height: 8),
 
@@ -520,6 +518,155 @@ class _ChampHeaderMenuSheet extends ConsumerWidget {
   }
 }
 
+/// Монохромный пункт меню «Тема оформления» с трёхпозиционным сегментным
+/// переключателем: Светлая / Тёмная / Система.
+class _ThemeModeMenuCard extends StatelessWidget {
+  const _ThemeModeMenuCard({
+    required this.themeMode,
+    required this.isCurrentlyDark,
+    required this.subtitle,
+    required this.tileBackground,
+    required this.onChanged,
+  });
+
+  final ThemeMode themeMode;
+  final bool isCurrentlyDark;
+  final String subtitle;
+  final Color tileBackground;
+  final ValueChanged<ThemeMode> onChanged;
+
+  IconData _leadingIcon() {
+    switch (themeMode) {
+      case ThemeMode.light:
+        return Icons.light_mode_outlined;
+      case ThemeMode.dark:
+        return Icons.dark_mode_outlined;
+      case ThemeMode.system:
+        return Icons.brightness_auto_outlined;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.champColors;
+    const options = <({ThemeMode mode, String label})>[
+      (mode: ThemeMode.light, label: 'Светлая'),
+      (mode: ThemeMode.dark, label: 'Тёмная'),
+      (mode: ThemeMode.system, label: 'Система'),
+    ];
+
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: tileBackground,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: c.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Container(
+                width: 36,
+                height: 36,
+                decoration: BoxDecoration(
+                  color: c.bgPrimary,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: c.border),
+                ),
+                alignment: Alignment.center,
+                child: Icon(_leadingIcon(), size: 18, color: c.textPrimary),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      'Тема оформления',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                        color: c.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      subtitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ChampTypography.mono(
+                        fontSize: 10.5,
+                        color: c.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Container(
+            key: const ValueKey<String>('theme_mode_segmented'),
+            padding: const EdgeInsets.all(3),
+            decoration: BoxDecoration(
+              color: c.bgPrimary,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: c.border),
+            ),
+            child: Row(
+              children: <Widget>[
+                for (final option in options)
+                  Expanded(
+                    child: Material(
+                      color: Colors.transparent,
+                      child: InkWell(
+                        onTap: () => onChanged(option.mode),
+                        borderRadius: BorderRadius.circular(7),
+                        child: AnimatedContainer(
+                          duration: const Duration(milliseconds: 160),
+                          curve: Curves.easeOutCubic,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 8,
+                          ),
+                          decoration: BoxDecoration(
+                            color: themeMode == option.mode
+                                ? c.accentBg
+                                : Colors.transparent,
+                            borderRadius: BorderRadius.circular(7),
+                          ),
+                          alignment: Alignment.center,
+                          child: Text(
+                            option.label,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: ChampTypography.mono(
+                              fontSize: 11,
+                              fontWeight: themeMode == option.mode
+                                  ? FontWeight.w700
+                                  : FontWeight.w500,
+                              color: themeMode == option.mode
+                                  ? c.accentText
+                                  : c.textSecondary,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _MenuActionTile extends StatelessWidget {
   const _MenuActionTile({
     required this.icon,
@@ -529,7 +676,6 @@ class _MenuActionTile extends StatelessWidget {
     required this.onTap,
     this.badgeLabel,
     this.badgeInverted = false,
-    this.trailing,
   });
 
   final IconData icon;
@@ -539,7 +685,6 @@ class _MenuActionTile extends StatelessWidget {
   final VoidCallback onTap;
   final String? badgeLabel;
   final bool badgeInverted;
-  final Widget? trailing;
 
   @override
   Widget build(BuildContext context) {
@@ -603,17 +748,12 @@ class _MenuActionTile extends StatelessWidget {
                   inverted: badgeInverted,
                 ),
               ],
-              if (trailing != null) ...[
-                const SizedBox(width: 8),
-                trailing!,
-              ] else ...[
-                const SizedBox(width: 6),
-                Icon(
-                  Icons.chevron_right_rounded,
-                  size: 18,
-                  color: c.textSecondary,
-                ),
-              ],
+              const SizedBox(width: 6),
+              Icon(
+                Icons.chevron_right_rounded,
+                size: 18,
+                color: c.textSecondary,
+              ),
             ],
           ),
         ),
