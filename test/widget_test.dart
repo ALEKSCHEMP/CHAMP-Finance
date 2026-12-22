@@ -3,17 +3,18 @@ import 'dart:async';
 import 'package:champ_finance/app.dart';
 import 'package:champ_finance/core/theme/champ_theme.dart';
 import 'package:champ_finance/features/security/biometric_lock_screen.dart';
+import 'package:champ_finance/features/security/champ_launch_splash.dart';
 import 'package:champ_finance/services/biometric_auth_service.dart';
 import 'package:champ_finance/services/champ_state_provider.dart';
 import 'package:champ_finance/services/storage_service.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   testWidgets(
-      'CHAMP Finance рендерит дашборд, 7 счетов, индикатор курсов и переключает тему',
+      'CHAMP Finance проигрывает стартовую анимацию C -> CHAMP FINANCE, рендерит единую кнопку меню и переключает тему через меню',
       (WidgetTester tester) async {
     SharedPreferences.setMockInitialValues(<String, Object>{});
     final prefs = await SharedPreferences.getInstance();
@@ -30,10 +31,38 @@ void main() {
         overrides: [
           storageServiceProvider.overrideWithValue(StorageService(prefs)),
         ],
-        child: const ChampFinanceApp(autoSyncRatesOnStart: false),
+        child: const ChampFinanceApp(
+          autoSyncRatesOnStart: false,
+          autoSyncRemoteVaultOnStart: false,
+        ),
       ),
     );
+
+    // 1-й кадр: активна стартовая заставка `ChampLaunchSplash` с чистой `C`.
+    await tester.pump();
+    expect(find.byType(ChampLaunchSplash), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(ChampLaunchSplash),
+        matching: find.text('C'),
+      ),
+      findsOneWidget,
+    );
+
+    // Середина Фазы 1 (450 мс): раскрывается `HAMP` (w800) + ` FINANCE` (w300).
+    await tester.pump(const Duration(milliseconds: 450));
+    expect(find.byType(ChampLaunchSplash), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(ChampLaunchSplash),
+        matching: find.text('HAMP FINANCE', findRichText: true),
+      ),
+      findsOneWidget,
+    );
+
+    // После завершения 900-мс анимации заставка исчезает -> открыт дашборд.
     await tester.pumpAndSettle();
+    expect(find.byType(ChampLaunchSplash), findsNothing);
 
     expect(find.text('CHAMP'), findsOneWidget);
     expect(find.text('СЧЕТА И КОШЕЛЬКИ (7)'), findsOneWidget);
@@ -42,26 +71,38 @@ void main() {
     expect(find.text('ПриватБанк Конверт'), findsAtLeastNWidgets(1));
     expect(find.text('WhiteBIT USDT'), findsAtLeastNWidgets(1));
 
-    // Индикатор источника курсов, кнопка ручного обновления и настройки Gemini AI в UI.
-    expect(find.textContaining('Курсы:'), findsOneWidget);
-    expect(find.byIcon(Icons.sync_rounded), findsAtLeastNWidgets(1));
-    expect(find.byIcon(Icons.auto_awesome_outlined), findsOneWidget);
-    expect(find.text('LOCAL'), findsOneWidget);
+    // В шапке отображается только одна кнопка меню (без 6 отдельных иконок).
+    expect(find.byIcon(Icons.menu_rounded), findsOneWidget);
+    expect(find.byIcon(Icons.data_object_rounded), findsNothing);
+    expect(find.byIcon(Icons.light_mode_outlined), findsNothing);
+    expect(find.byIcon(Icons.auto_awesome_outlined), findsNothing);
 
-    // На десктопе (>= 768) нижняя панель навигации не отображается, а раздел «ЦЕЛИ» виден сразу.
+    // Индикатор источника курсов и раздел «ЦЕЛИ» видны на десктопе.
+    expect(find.textContaining('Курсы:'), findsOneWidget);
     expect(find.text('Кошельки'), findsNothing);
     expect(find.text('ЦЕЛИ (1)'), findsOneWidget);
     expect(find.text('+ Новая цель'), findsOneWidget);
 
-    // Проверка переключения OLED Dark -> Crisp Light без перезапуска.
+    // Открываем нижнее меню по кнопке ☰ и проверяем все 6 пунктов.
+    await tester.tap(find.byIcon(Icons.menu_rounded));
+    await tester.pumpAndSettle();
+    expect(find.text('МЕНЮ CHAMP'), findsOneWidget);
+    expect(find.text('Облако и аккаунт'), findsOneWidget);
+    expect(find.text('Синхронизировать данные'), findsOneWidget);
+    expect(find.text('Gemini AI — настройки ключа'), findsOneWidget);
+    expect(find.text('Тема оформления'), findsOneWidget);
+    expect(find.text('Резервная копия / JSON'), findsOneWidget);
+    expect(find.text('Обновить курсы и данные'), findsOneWidget);
+
+    // Проверка переключения OLED Dark -> Crisp Light через пункт меню.
     expect(find.byIcon(Icons.light_mode_outlined), findsOneWidget);
-    await tester.tap(find.byIcon(Icons.light_mode_outlined));
+    await tester.tap(find.text('Тема оформления'));
     await tester.pumpAndSettle();
     expect(find.byIcon(Icons.dark_mode_outlined), findsOneWidget);
   });
 
   testWidgets(
-      'CHAMP Finance рендерит мобильный лейаут (375x812) с 4 вкладками нижней навигации и без переполнений',
+      'CHAMP Finance рендерит мобильный лейаут (375x812) с кнопкой меню, 4 вкладками и без переполнений',
       (WidgetTester tester) async {
     SharedPreferences.setMockInitialValues(<String, Object>{});
     final prefs = await SharedPreferences.getInstance();
@@ -78,7 +119,10 @@ void main() {
         overrides: [
           storageServiceProvider.overrideWithValue(StorageService(prefs)),
         ],
-        child: const ChampFinanceApp(autoSyncRatesOnStart: false),
+        child: const ChampFinanceApp(
+          autoSyncRatesOnStart: false,
+          autoSyncRemoteVaultOnStart: false,
+        ),
       ),
     );
     await tester.pumpAndSettle();
@@ -91,12 +135,20 @@ void main() {
     expect(find.textContaining('Курсы:'), findsOneWidget);
     expect(find.text('Начать с чистого листа'), findsOneWidget);
 
-    // Иконка `{}` полностью помещается внутри ширины 375px без обрезания справа.
-    final dataBtnFinder = find.byIcon(Icons.data_object_rounded);
-    expect(dataBtnFinder, findsOneWidget);
-    final dataBtnRect = tester.getRect(dataBtnFinder);
-    expect(dataBtnRect.right, lessThanOrEqualTo(375.0));
-    expect(dataBtnRect.left, greaterThanOrEqualTo(0.0));
+    // Кнопка меню 40×40 полностью помещается внутри ширины 375px без обрезания справа.
+    final menuBtnFinder = find.byIcon(Icons.menu_rounded);
+    expect(menuBtnFinder, findsOneWidget);
+    final menuBtnRect = tester.getRect(menuBtnFinder);
+    expect(menuBtnRect.right, lessThanOrEqualTo(375.0));
+    expect(menuBtnRect.left, greaterThanOrEqualTo(0.0));
+
+    // Нажатие на кнопку меню открывает нижний список пунктов на узком экране без переполнений.
+    await tester.tap(menuBtnFinder);
+    await tester.pumpAndSettle();
+    expect(find.text('Облако и аккаунт'), findsOneWidget);
+    expect(find.text('Резервная копия / JSON'), findsOneWidget);
+    await tester.tap(find.byIcon(Icons.close_rounded));
+    await tester.pumpAndSettle();
 
     // Нижняя панель навигации содержит 4 компактные вкладки.
     expect(find.text('Обзор'), findsOneWidget);
@@ -215,13 +267,20 @@ void main() {
           autoSyncRatesOnStart: false,
           autoSyncRemoteVaultOnStart: false,
           autoPromptBiometrics: true,
+          playLaunchAnimation: false,
         ),
       ),
     );
     // 1-й кадр: буква `C` видна мгновенно ещё до 250-мс задержки автозапуска, кнопок нет.
     await tester.pump();
     expect(find.byType(BiometricLockScreen), findsOneWidget);
-    expect(find.descendant(of: find.byType(BiometricLockScreen), matching: find.text('C')), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(BiometricLockScreen),
+        matching: find.text('C'),
+      ),
+      findsOneWidget,
+    );
     expect(find.text('Войти с Face ID'), findsNothing);
     expect(find.text('Войти по PIN-коду'), findsNothing);
     expect(fakeAuth.calls, 0);
@@ -229,7 +288,13 @@ void main() {
     // Через 250 мс автоматически запускается проверка Face ID, `C` остаётся видимой, кнопок нет.
     await tester.pump(const Duration(milliseconds: 260));
     expect(fakeAuth.calls, 1);
-    expect(find.descendant(of: find.byType(BiometricLockScreen), matching: find.text('C')), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(BiometricLockScreen),
+        matching: find.text('C'),
+      ),
+      findsOneWidget,
+    );
     expect(find.text('Войти с Face ID'), findsNothing);
     expect(find.text('Войти по PIN-коду'), findsNothing);
 
@@ -268,7 +333,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(BiometricLockScreen), findsNothing);
     expect(find.text('− Расход'), findsOneWidget);
-    expect(find.byIcon(Icons.cloud_outlined), findsOneWidget);
+    expect(find.byIcon(Icons.menu_rounded), findsOneWidget);
   });
 
   testWidgets(
@@ -303,6 +368,7 @@ void main() {
           autoSyncRatesOnStart: false,
           autoSyncRemoteVaultOnStart: false,
           autoPromptBiometrics: true,
+          playLaunchAnimation: false,
         ),
       ),
     );

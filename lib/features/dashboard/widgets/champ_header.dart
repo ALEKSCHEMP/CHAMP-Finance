@@ -7,17 +7,17 @@ import '../../../models/models.dart';
 import '../../../services/biometric_auth_service.dart';
 import '../../../services/champ_state_provider.dart';
 
-/// Монохромная верхняя панель навигации с логотипом CHAMP, виджетом курсов валют,
-/// индикатором источника/времени обновления, кнопкой сервера DigitalOcean / Face ID и переключателем темы.
+/// Минималистичная верхняя панель CHAMP Finance.
 ///
-/// На узких экранах iPhone (< 760px) использует двухстрочную компоновку:
-/// 1-я строка: логотип + все 6 компактных иконок действий (включая сервер и `{}`), без обрезания справа.
-/// 2-я строка: полноширинный бейдж курсов USD / EUR / USDT.
+/// Слева — фирменный логотип `CHAMP` в единой геометрической типографике,
+/// справа — одна компактная кнопка меню `40×40` (скругление `12`, тонкая монохромная рамка),
+/// открывающая строгое нижнее модальное окно со всеми 6 системными действиями.
 class ChampHeader extends ConsumerWidget {
   const ChampHeader({
     super.key,
     required this.onOpenRates,
     required this.onRefreshRates,
+    required this.onSyncVault,
     required this.onOpenAiSettings,
     required this.onOpenSyncSecurity,
     required this.onOpenBackup,
@@ -26,10 +26,48 @@ class ChampHeader extends ConsumerWidget {
 
   final VoidCallback onOpenRates;
   final VoidCallback onRefreshRates;
+  final VoidCallback onSyncVault;
   final VoidCallback onOpenAiSettings;
   final VoidCallback onOpenSyncSecurity;
   final VoidCallback onOpenBackup;
   final VoidCallback onOpenReset;
+
+  void _openMenuSheet(BuildContext context, WidgetRef ref) {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      barrierColor: Colors.black.withOpacity(0.72),
+      builder: (sheetContext) {
+        return _ChampHeaderMenuSheet(
+          onOpenSyncSecurity: () {
+            Navigator.of(sheetContext).pop();
+            onOpenSyncSecurity();
+          },
+          onSyncVault: () {
+            Navigator.of(sheetContext).pop();
+            onSyncVault();
+          },
+          onOpenAiSettings: () {
+            Navigator.of(sheetContext).pop();
+            onOpenAiSettings();
+          },
+          onOpenBackup: () {
+            Navigator.of(sheetContext).pop();
+            onOpenBackup();
+          },
+          onRefreshRates: () {
+            Navigator.of(sheetContext).pop();
+            onRefreshRates();
+          },
+          onOpenReset: () {
+            Navigator.of(sheetContext).pop();
+            onOpenReset();
+          },
+        );
+      },
+    );
+  }
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -37,10 +75,8 @@ class ChampHeader extends ConsumerWidget {
     final state = ref.watch(champStateProvider);
     final syncState = ref.watch(ratesSyncStateProvider);
     final vaultSync = ref.watch(vaultSyncStateProvider);
-    final lockEnabled =
-        ref.watch(securityLockProvider.select((s) => s.isEnabled));
-    final hasGeminiKey = ref.watch(geminiApiKeyProvider).isNotEmpty;
-    final notifier = ref.read(champStateProvider.notifier);
+    final hasActiveIndicator =
+        vaultSync.isConnected || vaultSync.isSyncing || syncState.isRefreshing;
 
     return Container(
       width: double.infinity,
@@ -52,21 +88,15 @@ class ChampHeader extends ConsumerWidget {
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 1280),
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
             child: LayoutBuilder(
               builder: (context, constraints) {
                 final isCompact = constraints.maxWidth < 760;
 
-                final actionButtons = _buildActionButtons(
-                  c: c,
-                  isCompact: isCompact,
-                  isDark: state.isDark,
-                  isRefreshing: syncState.isRefreshing,
-                  hasGeminiKey: hasGeminiKey,
-                  isVaultConnected: vaultSync.isConnected,
-                  isVaultSyncing: vaultSync.isSyncing,
-                  isLockEnabled: lockEnabled,
-                  onToggleTheme: notifier.toggleTheme,
+                final menuButton = _HeaderMenuButton(
+                  isBusy: vaultSync.isSyncing || syncState.isRefreshing,
+                  hasActiveDot: hasActiveIndicator,
+                  onTap: () => _openMenuSheet(context, ref),
                 );
 
                 final ratesBadge = _buildRatesBadge(
@@ -76,8 +106,9 @@ class ChampHeader extends ConsumerWidget {
                 );
 
                 if (isCompact) {
-                  // Компактная двухстрочная мобильная шапка для iPhone:
-                  // все 6 иконок (включая DigitalOcean и `{}`) полностью помещаются в 1-й строке без обрезания.
+                  // Чистая двухстрочная мобильная шапка:
+                  // 1-я строка: логотип CHAMP слева + одна кнопка меню `40×40` справа.
+                  // 2-я строка: компактный бейдж курсов USD / EUR / USDT.
                   return Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: <Widget>[
@@ -85,7 +116,7 @@ class ChampHeader extends ConsumerWidget {
                         children: <Widget>[
                           _buildBrand(c: c, isCompact: true),
                           const Spacer(),
-                          ...actionButtons,
+                          menuButton,
                         ],
                       ),
                       const SizedBox(height: 8),
@@ -94,22 +125,14 @@ class ChampHeader extends ConsumerWidget {
                   );
                 }
 
-                // Просторная однострочная шапка для планшетов и macOS/Web.
-                return Wrap(
-                  alignment: WrapAlignment.spaceBetween,
-                  crossAxisAlignment: WrapCrossAlignment.center,
-                  spacing: 12,
-                  runSpacing: 10,
+                // Десктопная однострочная шапка: логотип слева, курсы + кнопка меню справа.
+                return Row(
                   children: <Widget>[
                     _buildBrand(c: c, isCompact: false),
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: <Widget>[
-                        ratesBadge,
-                        const SizedBox(width: 8),
-                        ...actionButtons,
-                      ],
-                    ),
+                    const Spacer(),
+                    ratesBadge,
+                    const SizedBox(width: 10),
+                    menuButton,
                   ],
                 );
               },
@@ -124,59 +147,29 @@ class ChampHeader extends ConsumerWidget {
     required ChampColors c,
     required bool isCompact,
   }) {
-    final logoSize = isCompact ? 30.0 : 36.0;
     return Row(
       mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.baseline,
+      textBaseline: TextBaseline.alphabetic,
       children: <Widget>[
-        Container(
-          width: logoSize,
-          height: logoSize,
-          decoration: BoxDecoration(
-            color: c.accentBg,
-            borderRadius: BorderRadius.circular(7),
-            border: Border.all(color: c.borderStrong),
-          ),
-          alignment: Alignment.center,
-          child: Text(
-            'C',
-            style: ChampTypography.mono(
-              fontSize: isCompact ? 16 : 18,
-              fontWeight: FontWeight.w800,
-              color: c.accentText,
-            ),
+        Text(
+          'CHAMP',
+          style: ChampTypography.brand(
+            fontSize: isCompact ? 18 : 19.5,
+            fontWeight: FontWeight.w800,
+            letterSpacing: 1.1,
+            color: c.textPrimary,
           ),
         ),
-        const SizedBox(width: 8),
-        Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                Text(
-                  'CHAMP',
-                  style: ChampTypography.brand(
-                    fontSize: isCompact ? 15.5 : 17,
-                    fontWeight: FontWeight.w800,
-                    letterSpacing: -0.4,
-                    color: c.textPrimary,
-                  ),
-                ),
-                if (!isCompact) ...[
-                  const SizedBox(width: 8),
-                  const ChampBadge(label: 'FINANCE UA'),
-                ],
-              ],
-            ),
-            if (!isCompact)
-              Text(
-                'Минималистичный контроль капитала',
-                style: TextStyle(
-                  fontSize: 11,
-                  color: c.textSecondary,
-                ),
-              ),
-          ],
+        const SizedBox(width: 6),
+        Text(
+          'FINANCE',
+          style: ChampTypography.brand(
+            fontSize: isCompact ? 11 : 12,
+            fontWeight: FontWeight.w300,
+            letterSpacing: 2.6,
+            color: c.textSecondary,
+          ),
         ),
       ],
     );
@@ -225,9 +218,9 @@ class ChampHeader extends ConsumerWidget {
 
     return ChampCard(
       onTap: onOpenRates,
-      borderRadius: 7,
+      borderRadius: 8,
       padding: EdgeInsets.symmetric(
-        horizontal: isCompact ? 10 : 11,
+        horizontal: isCompact ? 10 : 12,
         vertical: 7,
       ),
       child: isCompact
@@ -239,149 +232,393 @@ class ChampHeader extends ConsumerWidget {
           : content,
     );
   }
+}
 
-  List<Widget> _buildActionButtons({
-    required ChampColors c,
-    required bool isCompact,
-    required bool isDark,
-    required bool isRefreshing,
-    required bool hasGeminiKey,
-    required bool isVaultConnected,
-    required bool isVaultSyncing,
-    required bool isLockEnabled,
-    required VoidCallback onToggleTheme,
-  }) {
-    final gap = isCompact ? 4.0 : 8.0;
-    final btnHeight = isCompact ? 32.0 : 38.0;
-    final btnPad = EdgeInsets.all(isCompact ? 6.0 : 9.0);
-    final iconSize = isCompact ? 14.5 : 17.0;
+/// Единая минималистичная кнопка меню (`40×40`, скругление `12`, тонкая монохромная рамка).
+class _HeaderMenuButton extends StatelessWidget {
+  const _HeaderMenuButton({
+    required this.isBusy,
+    required this.hasActiveDot,
+    required this.onTap,
+  });
 
-    return <Widget>[
-      Tooltip(
-        message: isVaultConnected
-            ? 'DigitalOcean подключён • Face ID / PIN'
-            : 'Сервер DigitalOcean и защита Face ID / PIN',
-        child: ChampOutlineButton(
-          onPressed: onOpenSyncSecurity,
-          minHeight: btnHeight,
-          padding: btnPad,
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              if (isVaultSyncing)
-                SizedBox(
-                  width: iconSize - 2,
-                  height: iconSize - 2,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 1.8,
+  final bool isBusy;
+  final bool hasActiveDot;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.champColors;
+    return Tooltip(
+      message: 'Меню CHAMP',
+      child: Material(
+        color: c.bgSecondary,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: BorderSide(color: c.border),
+        ),
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(12),
+          child: SizedBox(
+            width: 40,
+            height: 40,
+            child: Stack(
+              alignment: Alignment.center,
+              children: <Widget>[
+                if (isBusy)
+                  SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 1.8,
+                      color: c.textPrimary,
+                    ),
+                  )
+                else
+                  Icon(
+                    Icons.menu_rounded,
+                    size: 20,
                     color: c.textPrimary,
                   ),
-                )
-              else
+                if (hasActiveDot && !isBusy)
+                  Positioned(
+                    top: 8,
+                    right: 8,
+                    child: Container(
+                      width: 5,
+                      height: 5,
+                      decoration: BoxDecoration(
+                        color: c.textPrimary,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Нижнее модальное меню CHAMP в строгом монохромном стиле (`#0F0F12` в dark / `#FFFFFF` в light).
+class _ChampHeaderMenuSheet extends ConsumerWidget {
+  const _ChampHeaderMenuSheet({
+    required this.onOpenSyncSecurity,
+    required this.onSyncVault,
+    required this.onOpenAiSettings,
+    required this.onOpenBackup,
+    required this.onRefreshRates,
+    required this.onOpenReset,
+  });
+
+  final VoidCallback onOpenSyncSecurity;
+  final VoidCallback onSyncVault;
+  final VoidCallback onOpenAiSettings;
+  final VoidCallback onOpenBackup;
+  final VoidCallback onRefreshRates;
+  final VoidCallback onOpenReset;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final c = context.champColors;
+    final state = ref.watch(champStateProvider);
+    final ratesSync = ref.watch(ratesSyncStateProvider);
+    final vaultSync = ref.watch(vaultSyncStateProvider);
+    final lockEnabled =
+        ref.watch(securityLockProvider.select((s) => s.isEnabled));
+    final hasGeminiKey = ref.watch(geminiApiKeyProvider).isNotEmpty;
+    final notifier = ref.read(champStateProvider.notifier);
+
+    final isDark = state.isDark;
+    final sheetBg = isDark ? const Color(0xFF0F0F12) : const Color(0xFFFFFFFF);
+    final itemBg = isDark ? const Color(0xFF16161A) : const Color(0xFFFAFAFA);
+
+    final cloudSubtitle = vaultSync.isConnected
+        ? 'Подключено • @${vaultSync.config.username}${lockEnabled ? ' • Face ID' : ''}'
+        : (lockEnabled
+            ? 'Локальный режим • Face ID активен'
+            : 'DigitalOcean Vault и защита Face ID / PIN');
+
+    final syncSubtitle = vaultSync.isSyncing
+        ? 'Выполняется синхронизация...'
+        : (vaultSync.isConnected
+            ? 'Загрузить и отправить изменения на сервер'
+            : 'Подключите сервер для синхронизации');
+
+    final aiSubtitle = hasGeminiKey
+        ? 'Gemini 2.5 Flash активен (текст и чеки)'
+        : 'Локальный режим • Указать ключ Google AI Studio';
+
+    final themeSubtitle = isDark
+        ? 'OLED Dark (Тёмная) — нажать для светлой'
+        : 'Crisp Light (Светлая) — нажать для тёмной';
+
+    final ratesSubtitle = ratesSync.isRefreshing
+        ? 'Обновление курсов НБУ / Monobank...'
+        : 'Курсы: ${state.rates.statusBadgeText}';
+
+    return Container(
+      decoration: BoxDecoration(
+        color: sheetBg,
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
+        border: Border(
+          top: BorderSide(color: c.border),
+          left: BorderSide(color: c.border),
+          right: BorderSide(color: c.border),
+        ),
+      ),
+      child: SafeArea(
+        top: false,
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(18, 12, 18, 20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              // Полоска захвата сверху
+              Center(
+                child: Container(
+                  width: 38,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: c.border,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 14),
+
+              // Заголовок нижнего меню
+              Row(
+                children: <Widget>[
+                  Expanded(
+                    child: Text(
+                      'МЕНЮ CHAMP',
+                      style: ChampTypography.mono(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 1.0,
+                        color: c.textPrimary,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    onPressed: () => Navigator.of(context).pop(),
+                    icon: Icon(
+                      Icons.close_rounded,
+                      size: 18,
+                      color: c.textSecondary,
+                    ),
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(
+                      minWidth: 32,
+                      minHeight: 32,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+
+              // 1) Облако и аккаунт
+              _MenuActionTile(
+                icon: vaultSync.isConnected
+                    ? Icons.cloud_done_outlined
+                    : Icons.cloud_outlined,
+                title: 'Облако и аккаунт',
+                subtitle: cloudSubtitle,
+                badgeLabel: vaultSync.isConnected ? 'ONLINE' : 'LOCAL',
+                badgeInverted: vaultSync.isConnected,
+                tileBackground: itemBg,
+                onTap: onOpenSyncSecurity,
+              ),
+              const SizedBox(height: 8),
+
+              // 2) Синхронизировать данные
+              _MenuActionTile(
+                icon: Icons.sync_rounded,
+                title: 'Синхронизировать данные',
+                subtitle: syncSubtitle,
+                tileBackground: itemBg,
+                onTap: onSyncVault,
+              ),
+              const SizedBox(height: 8),
+
+              // 3) Gemini AI — настройки ключа
+              _MenuActionTile(
+                icon: Icons.auto_awesome_outlined,
+                title: 'Gemini AI — настройки ключа',
+                subtitle: aiSubtitle,
+                badgeLabel: hasGeminiKey ? 'GEMINI' : 'LOCAL',
+                badgeInverted: hasGeminiKey,
+                tileBackground: itemBg,
+                onTap: onOpenAiSettings,
+              ),
+              const SizedBox(height: 8),
+
+              // 4) Тема оформления
+              _MenuActionTile(
+                icon: isDark
+                    ? Icons.light_mode_outlined
+                    : Icons.dark_mode_outlined,
+                title: 'Тема оформления',
+                subtitle: themeSubtitle,
+                tileBackground: itemBg,
+                trailing: Switch(
+                  value: isDark,
+                  onChanged: (_) => notifier.toggleTheme(),
+                ),
+                onTap: notifier.toggleTheme,
+              ),
+              const SizedBox(height: 8),
+
+              // 5) Резервная копия / JSON
+              _MenuActionTile(
+                icon: Icons.data_object_rounded,
+                title: 'Резервная копия / JSON',
+                subtitle: 'Экспорт, импорт и очистка с чистого листа',
+                tileBackground: itemBg,
+                onTap: onOpenBackup,
+              ),
+              const SizedBox(height: 8),
+
+              // 6) Обновить курсы и данные
+              _MenuActionTile(
+                icon: Icons.currency_exchange_rounded,
+                title: 'Обновить курсы и данные',
+                subtitle: ratesSubtitle,
+                tileBackground: itemBg,
+                onTap: onRefreshRates,
+              ),
+
+              const SizedBox(height: 12),
+              Align(
+                alignment: Alignment.center,
+                child: TextButton.icon(
+                  onPressed: onOpenReset,
+                  icon: Icon(
+                    Icons.refresh_rounded,
+                    size: 14,
+                    color: c.textSecondary,
+                  ),
+                  label: Text(
+                    'Сбросить к демо-данным',
+                    style: ChampTypography.mono(
+                      fontSize: 11,
+                      color: c.textSecondary,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _MenuActionTile extends StatelessWidget {
+  const _MenuActionTile({
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    required this.tileBackground,
+    required this.onTap,
+    this.badgeLabel,
+    this.badgeInverted = false,
+    this.trailing,
+  });
+
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final Color tileBackground;
+  final VoidCallback onTap;
+  final String? badgeLabel;
+  final bool badgeInverted;
+  final Widget? trailing;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.champColors;
+    return Material(
+      color: tileBackground,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(color: c.border),
+      ),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(12),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+          child: Row(
+            children: <Widget>[
+              Container(
+                width: 36,
+                height: 36,
+                decoration: BoxDecoration(
+                  color: c.bgPrimary,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: c.border),
+                ),
+                alignment: Alignment.center,
+                child: Icon(icon, size: 18, color: c.textPrimary),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                        color: c.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      subtitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ChampTypography.mono(
+                        fontSize: 10.5,
+                        color: c.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (badgeLabel != null) ...[
+                const SizedBox(width: 8),
+                ChampBadge(
+                  label: badgeLabel!,
+                  inverted: badgeInverted,
+                ),
+              ],
+              if (trailing != null) ...[
+                const SizedBox(width: 8),
+                trailing!,
+              ] else ...[
+                const SizedBox(width: 6),
                 Icon(
-                  isVaultConnected
-                      ? Icons.cloud_done_outlined
-                      : Icons.cloud_outlined,
-                  size: iconSize,
-                ),
-              if (isVaultConnected || isLockEnabled) ...[
-                const SizedBox(width: 2.5),
-                Container(
-                  width: 4,
-                  height: 4,
-                  decoration: BoxDecoration(
-                    color: c.textPrimary,
-                    shape: BoxShape.circle,
-                  ),
+                  Icons.chevron_right_rounded,
+                  size: 18,
+                  color: c.textSecondary,
                 ),
               ],
             ],
           ),
         ),
       ),
-      SizedBox(width: gap),
-      Tooltip(
-        message: isRefreshing
-            ? 'Обновление курсов...'
-            : 'Обновить курсы НБУ / Monobank',
-        child: ChampOutlineButton(
-          onPressed: isRefreshing ? null : onRefreshRates,
-          minHeight: btnHeight,
-          padding: btnPad,
-          child: isRefreshing
-              ? SizedBox(
-                  width: iconSize - 2,
-                  height: iconSize - 2,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 1.8,
-                    color: c.textPrimary,
-                  ),
-                )
-              : Icon(Icons.sync_rounded, size: iconSize),
-        ),
-      ),
-      SizedBox(width: gap),
-      Tooltip(
-        message: hasGeminiKey
-            ? 'Настройки Gemini AI (ключ активен)'
-            : 'Настройки Gemini AI',
-        child: ChampOutlineButton(
-          onPressed: onOpenAiSettings,
-          minHeight: btnHeight,
-          padding: btnPad,
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              Icon(Icons.auto_awesome_outlined, size: iconSize - 0.5),
-              if (hasGeminiKey) ...[
-                const SizedBox(width: 2.5),
-                Container(
-                  width: 4,
-                  height: 4,
-                  decoration: BoxDecoration(
-                    color: c.textPrimary,
-                    shape: BoxShape.circle,
-                  ),
-                ),
-              ],
-            ],
-          ),
-        ),
-      ),
-      SizedBox(width: gap),
-      Tooltip(
-        message: isDark ? 'Crisp Light тема' : 'OLED Dark тема',
-        child: ChampOutlineButton(
-          onPressed: onToggleTheme,
-          minHeight: btnHeight,
-          padding: btnPad,
-          child: Icon(
-            isDark ? Icons.light_mode_outlined : Icons.dark_mode_outlined,
-            size: iconSize,
-          ),
-        ),
-      ),
-      SizedBox(width: gap),
-      Tooltip(
-        message: 'JSON Экспорт / Импорт и очистка данных',
-        child: ChampOutlineButton(
-          onPressed: onOpenBackup,
-          minHeight: btnHeight,
-          padding: btnPad,
-          child: Icon(Icons.data_object_rounded, size: iconSize),
-        ),
-      ),
-      SizedBox(width: gap),
-      Tooltip(
-        message: 'Сбросить к демо-данным',
-        child: ChampOutlineButton(
-          onPressed: onOpenReset,
-          minHeight: btnHeight,
-          padding: btnPad,
-          child: Icon(Icons.refresh_rounded, size: iconSize),
-        ),
-      ),
-    ];
+    );
   }
 }
 

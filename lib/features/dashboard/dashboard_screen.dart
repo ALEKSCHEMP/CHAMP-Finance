@@ -51,6 +51,21 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     _notify(context, outcome.message);
   }
 
+  Future<void> _handleSyncVault(BuildContext context) async {
+    final syncState = ref.read(vaultSyncStateProvider);
+    if (!syncState.isConnected) {
+      await showSyncAndSecurityModal(
+        context,
+        onNotify: (m) => _notify(context, m),
+      );
+      return;
+    }
+    final res =
+        await ref.read(champStateProvider.notifier).syncWithRemoteVault();
+    if (!context.mounted) return;
+    _notify(context, res.message);
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = context.champColors;
@@ -123,6 +138,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                 onNotify: (m) => _notify(context, m),
               ),
               onRefreshRates: () => _handleRefreshRates(context),
+              onSyncVault: () => _handleSyncVault(context),
               onOpenAiSettings: () => showAiSettingsModal(
                 context,
                 onNotify: (m) => _notify(context, m),

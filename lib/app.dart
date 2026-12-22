@@ -4,18 +4,22 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'core/theme/champ_theme.dart';
 import 'features/dashboard/dashboard_screen.dart';
 import 'features/security/biometric_lock_screen.dart';
+import 'features/security/champ_launch_splash.dart';
 import 'services/biometric_auth_service.dart';
 import 'services/champ_state_provider.dart';
 
-/// Корневой виджет CHAMP Finance с мгновенным переключением тем (OLED Dark / Crisp Light),
-/// фоновой синхронизацией курсов валют и удалённого сервера DigitalOcean,
-/// а также защитой входа по Face ID / Touch ID / PIN при запуске и возврате из фона.
+/// Корневой виджет CHAMP Finance с:
+/// - кинетической заставкой `C` -> `CHAMP FINANCE` при каждом запуске приложения;
+/// - мгновенным переключением тем (OLED Dark / Crisp Light);
+/// - фоновой синхронизацией курсов валют и удалённого сервера DigitalOcean;
+/// - защитой входа по Face ID / Touch ID / PIN при запуске и возврате из фона.
 class ChampFinanceApp extends ConsumerStatefulWidget {
   const ChampFinanceApp({
     super.key,
     this.autoSyncRatesOnStart = true,
     this.autoSyncRemoteVaultOnStart = true,
     this.autoPromptBiometrics = true,
+    this.playLaunchAnimation = true,
   });
 
   /// Автоматически запрашивать живые курсы НБУ/Monobank после первого кадра.
@@ -27,6 +31,9 @@ class ChampFinanceApp extends ConsumerStatefulWidget {
   /// Автоматически вызывать системный Face ID / Touch ID при появлении экрана блокировки.
   final bool autoPromptBiometrics;
 
+  /// Проигрывать кинетическую заставку `C` -> `CHAMP FINANCE` при запуске приложения.
+  final bool playLaunchAnimation;
+
   @override
   ConsumerState<ChampFinanceApp> createState() => _ChampFinanceAppState();
 }
@@ -34,10 +41,12 @@ class ChampFinanceApp extends ConsumerStatefulWidget {
 class _ChampFinanceAppState extends ConsumerState<ChampFinanceApp>
     with WidgetsBindingObserver {
   DateTime? _backgroundedAt;
+  late bool _showLaunchSplash;
 
   @override
   void initState() {
     super.initState();
+    _showLaunchSplash = widget.playLaunchAnimation;
     WidgetsBinding.instance.addObserver(this);
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -79,6 +88,13 @@ class _ChampFinanceAppState extends ConsumerState<ChampFinanceApp>
     }
   }
 
+  void _onLaunchSplashFinished() {
+    if (!mounted) return;
+    setState(() {
+      _showLaunchSplash = false;
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final isDark = ref.watch(champStateProvider.select((s) => s.isDark));
@@ -95,10 +111,19 @@ class _ChampFinanceAppState extends ConsumerState<ChampFinanceApp>
       home: Stack(
         fit: StackFit.expand,
         children: <Widget>[
-          const DashboardScreen(),
-          if (isLocked)
+          // Главный экран рендерится под заставкой, чтобы растворение в Фазе 2 было бесшовным.
+          // Если включена защита (isLocked), во время сплеша скрываем дашборд чёрным фоном
+          // до передачи управления экрану Face ID / PIN.
+          if (!isLocked || !_showLaunchSplash) const DashboardScreen(),
+          if (isLocked && _showLaunchSplash)
+            const ColoredBox(color: Color(0xFF000000)),
+          if (isLocked && !_showLaunchSplash)
             BiometricLockScreen(
               autoPromptBiometrics: widget.autoPromptBiometrics,
+            ),
+          if (_showLaunchSplash)
+            ChampLaunchSplash(
+              onCompleted: _onLaunchSplashFinished,
             ),
         ],
       ),
