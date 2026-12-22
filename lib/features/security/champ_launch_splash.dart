@@ -8,17 +8,18 @@ import '../../core/theme/champ_theme.dart';
 import '../../services/biometric_auth_service.dart';
 import 'glass_brand_widgets.dart';
 
-/// Стартовый экран и экран блокировки CHAMP Finance в стиле Monobank:
-/// - На первоначальном кадре — **только глухой OLED-чёрный фон (`#000000`) и строго по центру буква `C`**
-///   (никакой нижней иконки Face ID).
-/// - Все текстовые элементы обёрнуты в `Material(type: MaterialType.transparency)` и
-///   `DefaultTextStyle` с `decoration: TextDecoration.none`.
-/// - Анимация раскрытия (`1200 мс`, `Curves.easeOutCubic`):
-///   - Фаза 1 (`0–250 мс`): по центру стоит только `C`.
-///   - Фаза 2 (`250–950 мс`): `C` плавно сдвигается влево, справа выезжают `HAMP FINANCE` в одну строку.
-///   - Фаза 3 (`950–1200 мс`): фиксация отцентрованного `CHAMP FINANCE`, затем `FadeTransition` в дашборд.
-/// - При `requireAuth: true` буква `C` остаётся по центру кликабельной (тап вызывает системный Face ID / Passkey),
-///   а кнопка «Войти по PIN» появляется минималистично снизу только после отмены системного диалога Face ID.
+/// Лаконичный стартовый экран и экран блокировки CHAMP Finance в стиле Monobank:
+/// - На стартовом кадре — только глухой OLED-чёрный фон (`#000000`) и строго по центру
+///   чистая плоская белая буква `C` (`32 px`, `w800`) без теней, градиентов, блеска и иконок.
+/// - Все тексты обёрнуты в `Material(type: MaterialType.transparency)` и
+///   `DefaultTextStyle(decoration: TextDecoration.none)`.
+/// - Анимация (`1050 мс`, `Curves.easeOutCubic`):
+///   - `0–200 мс`: по центру стоит только `C`.
+///   - `200–800 мс`: `C` плавно сдвигается влево, справа выезжает `HAMP FINANCE` в одну строку.
+///   - `800–1050 мс`: короткая спокойная пауза на отцентрованном `CHAMP FINANCE`,
+///     затем плавный `FadeTransition` в основной экран.
+/// - При `requireAuth: true` тап по `C` или авто-триггер вызывает системный Face ID / Passkey;
+///   кнопка «Войти по PIN» появляется снизу только после отмены системного диалога.
 class ChampLaunchSplash extends ConsumerStatefulWidget {
   const ChampLaunchSplash({
     super.key,
@@ -66,16 +67,16 @@ class _ChampLaunchSplashState extends ConsumerState<ChampLaunchSplash>
 
     _authPassed = !widget.requireAuth;
 
-    // 1. Точная анимация раздвижения C -> CHAMP FINANCE (1200 мс)
+    // 1. Лаконичная однострочная анимация C -> CHAMP FINANCE (1050 мс)
     _revealController = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 1200),
+      duration: const Duration(milliseconds: 1050),
     );
 
-    // 2. Плавный FadeTransition на главный экран (280 мс)
+    // 2. Плавное растворение (FadeTransition) в основной экран (260 мс)
     _exitController = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 280),
+      duration: const Duration(milliseconds: 260),
     );
 
     _exitOpacity = Tween<double>(begin: 1.0, end: 0.0).animate(
@@ -103,11 +104,11 @@ class _ChampLaunchSplashState extends ConsumerState<ChampLaunchSplash>
       if (!widget.requireAuth) {
         _startRevealAndExit();
       } else {
-        // Предзагружаем серверный challenge, чтобы тап по C открывал Safari Face ID мгновенно.
+        // Предзагружаем challenge с сервера, чтобы тап по C мгновенно открывал Safari Face ID.
         ref.read(securityLockProvider.notifier).prefetchPasskeyChallenge();
 
         if (widget.autoPromptBiometrics) {
-          _autoAuthTimer = Timer(const Duration(milliseconds: 250), () {
+          _autoAuthTimer = Timer(const Duration(milliseconds: 200), () {
             if (!mounted) return;
             _triggerBiometrics(userInitiated: false);
           });
@@ -226,9 +227,9 @@ class _ChampLaunchSplashState extends ConsumerState<ChampLaunchSplash>
               child: Stack(
                 fit: StackFit.expand,
                 children: <Widget>[
-                  // Строго по центру: чистая `C`, плавно раздвигающаяся в `CHAMP FINANCE`
+                  // Строго по центру: плоская белая `C`, плавно раскрывающаяся в `CHAMP FINANCE`
                   AnimatedAlign(
-                    duration: const Duration(milliseconds: 260),
+                    duration: const Duration(milliseconds: 240),
                     curve: Curves.easeOutCubic,
                     alignment: _showPinPad
                         ? const Alignment(0.0, -0.72)
@@ -247,13 +248,12 @@ class _ChampLaunchSplashState extends ConsumerState<ChampLaunchSplash>
                     ),
                   ),
 
-                  // Нижняя область появляется ТОЛЬКО при отмене/ошибке Face ID
-                  // (никакой иконки Face ID на стартовом экране!)
+                  // Кнопка «Войти по PIN» появляется снизу ТОЛЬКО при отмене/ошибке Face ID
                   if (widget.requireAuth && !_isRevealing && !_isExiting)
                     Align(
                       alignment: Alignment.bottomCenter,
                       child: AnimatedSwitcher(
-                        duration: const Duration(milliseconds: 220),
+                        duration: const Duration(milliseconds: 200),
                         switchInCurve: Curves.easeOutCubic,
                         switchOutCurve: Curves.easeOutCubic,
                         child: _showPinPad
@@ -455,10 +455,10 @@ class _MinimalActionPill extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Material(
-      color: Colors.white.withOpacity(0.06),
+      color: const Color(0xFF0D0D0D),
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(12),
-        side: BorderSide(color: Colors.white.withOpacity(0.18)),
+        side: const BorderSide(color: Color(0xFF262626)),
       ),
       child: InkWell(
         onTap: onTap,

@@ -2,148 +2,61 @@ import 'package:flutter/material.dart';
 
 import '../../core/theme/champ_theme.dart';
 
-/// Отдельный символ логотипа `CHAMP FINANCE` в сдержанной стеклянной эстетике:
-/// - сбалансированный размер (`36 px` для `CHAMP`, `36 px` облегчённый для `FINANCE`);
-/// - чистый белый/платиновый градиент (`#FFFFFF -> #D4D4D8`) с деликатным верхним бликом;
-/// - без мутного ореола, без размытия и строго `decoration: TextDecoration.none`.
-class GlassLetterGlyph extends StatelessWidget {
-  const GlassLetterGlyph({
-    super.key,
-    required this.letter,
-    required this.opacity,
-    required this.fontSize,
-    required this.fontWeight,
-    required this.isSecondaryWord,
-    this.letterSpacing = 0.0,
-  });
-
-  final String letter;
-  final double opacity;
-  final double fontSize;
-  final FontWeight fontWeight;
-  final bool isSecondaryWord;
-  final double letterSpacing;
-
-  @override
-  Widget build(BuildContext context) {
-    final clampedOpacity = opacity.clamp(0.0, 1.0);
-    final gradientColors = isSecondaryWord
-        ? const <Color>[
-            Color(0xFFF4F4F5),
-            Color(0xFFE4E4E7),
-            Color(0xFFD4D4D8),
-          ]
-        : const <Color>[
-            Color(0xFFFFFFFF),
-            Color(0xFFF4F4F5),
-            Color(0xFFD4D4D8),
-          ];
-
-    final style = ChampTypography.brand(
-      fontSize: fontSize,
-      fontWeight: fontWeight,
-      letterSpacing: letterSpacing,
-      height: 1.0,
-      color: isSecondaryWord
-          ? const Color(0xFFE4E4E7)
-          : const Color(0xFFFFFFFF),
-    ).copyWith(
-      decoration: TextDecoration.none,
-      shadows: <Shadow>[
-        // Лёгкий внутренний верхний блик стекла без мутного ореола
-        Shadow(
-          color: Colors.white.withOpacity(isSecondaryWord ? 0.18 : 0.30),
-          blurRadius: 1.5,
-          offset: const Offset(0, -0.6),
-        ),
-        // Деликатная глубина на OLED-фоне
-        const Shadow(
-          color: Colors.black54,
-          blurRadius: 6,
-          offset: Offset(0, 2),
-        ),
-      ],
-    );
-
-    return Opacity(
-      opacity: clampedOpacity,
-      child: ShaderMask(
-        blendMode: BlendMode.srcIn,
-        shaderCallback: (Rect bounds) {
-          return LinearGradient(
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
-            colors: gradientColors,
-          ).createShader(bounds);
-        },
-        child: Text(
-          letter,
-          maxLines: 1,
-          softWrap: false,
-          style: style,
-        ),
-      ),
-    );
-  }
-}
-
-/// Однострочный логотип в механике Monobank (`C` -> `CHAMP FINANCE`):
-/// - **Фаза 1 (0–250 мс):** строго по центру экрана стоит только чистая буква `C`
-///   (`widthFactor == 0.0`, никаких призраков и наложений слева).
-/// - **Фаза 2 (250–950 мс):** `widthFactor` раскрывается `0.0 -> 1.0` (`Curves.easeOutCubic`),
-///   плавно сдвигая `C` влево ровно на половину ширины `HAMP FINANCE`, а справа поочерёдно
-///   выезжают `H -> A -> M -> P` (`w800`, `#FFFFFF`) и ` FINANCE` (`w300`, `#E4E4E7`).
-/// - **Фаза 3 (950–1200 мс):** фиксация идеально отцентрованной строки `CHAMP FINANCE`.
+/// Строгий лаконичный однострочный логотип CHAMP Finance в стиле Monobank:
+/// - Полностью плоский чистый цвет (`#FFFFFF` и `#E4E4E7`), без теней, свечения,
+///   `ShaderMask`, `BoxShadow`, градиентов и размытия.
+/// - **0–200 мс:** строго по центру экрана одна чистая белая буква `C` (`32 px`, `w800`).
+/// - **200–800 мс:** `C` плавно сдвигается влево ровно на ширину раскрывающегося текста,
+///   а справа в одну горизонтальную строку выезжает `HAMP FINANCE` через
+///   `ClipRect` + `SizeTransition(axis: Axis.horizontal, axisAlignment: -1.0)` + `FadeTransition`:
+///   - `CHAMP` — `#FFFFFF`, `FontWeight.w800`, `28 px`, `letterSpacing: 1.2`;
+///   - ` FINANCE` — `#E4E4E7`, `FontWeight.w400`, `28 px`, `letterSpacing: 2.0`.
+/// - **800–1050 мс:** короткая спокойная пауза на отцентрованном логотипе `CHAMP FINANCE`.
 class MonobankRevealWordmark extends StatelessWidget {
   const MonobankRevealWordmark({
     super.key,
     required this.animation,
   });
 
-  /// Нормализованный прогресс (`0.0 .. 1.0`, длительность контроллера `1200 мс`).
+  /// Нормализованный прогресс (`0.0 .. 1.0`, длительность контроллера `1050 мс`).
   final Animation<double> animation;
 
-  static const double _fontSize = 36.0;
-  static const double _phase2Start = 250.0 / 1200.0; // 0.2083
-  static const double _phase2End = 950.0 / 1200.0; // 0.7917
+  static const Color _pureWhite = Color(0xFFFFFFFF);
+  static const Color _financeGray = Color(0xFFE4E4E7);
 
-  static const List<String> _champTail = <String>['H', 'A', 'M', 'P'];
-  static const List<String> _financeLetters = <String>[
-    'F',
-    'I',
-    'N',
-    'A',
-    'N',
-    'C',
-    'E',
-  ];
-
-  double _phase2Progress(double t) {
-    if (t <= _phase2Start) return 0.0;
-    if (t >= _phase2End) return 1.0;
-    final raw = (t - _phase2Start) / (_phase2End - _phase2Start);
-    return Curves.easeOutCubic.transform(raw);
-  }
-
-  /// Поочерёдное проявление (staggered opacity) каждой буквы строго внутри Фазы 2.
-  double _letterOpacity(double expand, int index, int totalCount) {
-    if (expand <= 0.0) return 0.0;
-    if (expand >= 1.0) return 1.0;
-    // Каждая буква начинает проявляться, когда ClipRect доходит до её позиции
-    final start = (index / totalCount) * 0.72;
-    final end = (start + 0.28).clamp(0.0, 1.0);
-    if (expand <= start) return 0.0;
-    if (expand >= end) return 1.0;
-    return Curves.easeOutCubic.transform((expand - start) / (end - start));
-  }
+  static const double _revealStart = 200.0 / 1050.0;
+  static const double _revealEnd = 800.0 / 1050.0;
+  static const double _fadeEnd = 740.0 / 1050.0;
 
   @override
   Widget build(BuildContext context) {
+    final revealAnimation = CurvedAnimation(
+      parent: animation,
+      curve: const Interval(
+        _revealStart,
+        _revealEnd,
+        curve: Curves.easeOutCubic,
+      ),
+    );
+
+    final fadeAnimation = CurvedAnimation(
+      parent: animation,
+      curve: const Interval(
+        _revealStart,
+        _fadeEnd,
+        curve: Curves.easeOutCubic,
+      ),
+    );
+
     return AnimatedBuilder(
       animation: animation,
       builder: (context, _) {
-        final expand = _phase2Progress(animation.value);
-        final totalTailLetters = _champTail.length + _financeLetters.length;
+        final t = revealAnimation.value;
+        // На старте (0–200 мс) чистая буква C имеет размер 32 px и нулевой tracking,
+        // затем в фазе раскрытия (200–800 мс) плавно выравнивается к 28 px и tracking 1.2
+        // для идеального слияния в единое слово CHAMP.
+        final cFontSize = 32.0 - 4.0 * t;
+        final cLetterSpacing = 1.2 * t;
 
         return Padding(
           padding: const EdgeInsets.symmetric(horizontal: 24),
@@ -155,58 +68,58 @@ class MonobankRevealWordmark extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.baseline,
               textBaseline: TextBaseline.alphabetic,
               children: <Widget>[
-                // Якорная буква `C`: на Фазе 1 стоит строго по центру,
-                // затем плавно сдвигается влево ровно на ширину раскрытия.
-                const GlassLetterGlyph(
-                  letter: 'C',
-                  opacity: 1.0,
-                  fontSize: _fontSize,
-                  fontWeight: FontWeight.w800,
-                  isSecondaryWord: false,
-                  letterSpacing: 0.5,
+                // Якорная чистая белая буква `C`
+                Text(
+                  'C',
+                  key: const ValueKey<String>('monobank_anchor_c'),
+                  maxLines: 1,
+                  softWrap: false,
+                  style: ChampTypography.brand(
+                    fontSize: cFontSize,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: cLetterSpacing,
+                    height: 1.0,
+                    color: _pureWhite,
+                  ).copyWith(decoration: TextDecoration.none),
                 ),
 
-                // Раскрывающийся хвост `HAMP FINANCE` строго справа от `C`
+                // Справа в ту же строку выезжает и проявляется `HAMP FINANCE`
                 ClipRect(
-                  child: Align(
-                    alignment: Alignment.centerLeft,
-                    widthFactor: expand,
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.baseline,
-                      textBaseline: TextBaseline.alphabetic,
-                      children: <Widget>[
-                        // `H` -> `A` -> `M` -> `P` (FontWeight.w800, #FFFFFF)
-                        for (var i = 0; i < _champTail.length; i++)
-                          GlassLetterGlyph(
-                            letter: _champTail[i],
-                            opacity: _letterOpacity(expand, i, totalTailLetters),
-                            fontSize: _fontSize,
-                            fontWeight: FontWeight.w800,
-                            isSecondaryWord: false,
-                            letterSpacing: 0.5,
-                          ),
-
-                        // Пробел между CHAMP и FINANCE
-                        const SizedBox(width: 12),
-
-                        // `F` -> `I` -> `N` -> `A` -> `N` -> `C` -> `E` (FontWeight.w300, #E4E4E7)
-                        for (var j = 0; j < _financeLetters.length; j++)
-                          GlassLetterGlyph(
-                            letter: _financeLetters[j],
-                            opacity: _letterOpacity(
-                              expand,
-                              _champTail.length + j,
-                              totalTailLetters,
+                  child: SizeTransition(
+                    axis: Axis.horizontal,
+                    axisAlignment: -1.0,
+                    sizeFactor: revealAnimation,
+                    child: FadeTransition(
+                      opacity: fadeAnimation,
+                      child: Text.rich(
+                        TextSpan(
+                          children: <InlineSpan>[
+                            TextSpan(
+                              text: 'HAMP',
+                              style: ChampTypography.brand(
+                                fontSize: 28,
+                                fontWeight: FontWeight.w800,
+                                letterSpacing: 1.2,
+                                height: 1.0,
+                                color: _pureWhite,
+                              ).copyWith(decoration: TextDecoration.none),
                             ),
-                            fontSize: _fontSize,
-                            fontWeight: FontWeight.w300,
-                            isSecondaryWord: true,
-                            letterSpacing: j == _financeLetters.length - 1
-                                ? 0.0
-                                : 2.6,
-                          ),
-                      ],
+                            TextSpan(
+                              text: ' FINANCE',
+                              style: ChampTypography.brand(
+                                fontSize: 28,
+                                fontWeight: FontWeight.w400,
+                                letterSpacing: 2.0,
+                                height: 1.0,
+                                color: _financeGray,
+                              ).copyWith(decoration: TextDecoration.none),
+                            ),
+                          ],
+                        ),
+                        key: const ValueKey<String>('monobank_tail_text'),
+                        maxLines: 1,
+                        softWrap: false,
+                      ),
                     ),
                   ),
                 ),

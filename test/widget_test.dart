@@ -13,29 +13,61 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
-/// Проверяет, что внутри заданного контейнера есть `Material` и ни один `Text`
-/// не имеет текстовых подчёркиваний (исключает жёлтое двойное подчёркивание Flutter).
-void _expectNoTextUnderlines(WidgetTester tester, Finder scope) {
+/// Проверяет, что внутри заданного контейнера есть `Material`, отсутствуют
+/// `ShaderMask`/`BackdropFilter` и ни один `Text`/`TextSpan` не имеет подчёркиваний.
+void _expectFlatNoUnderlines(WidgetTester tester, Finder scope) {
   expect(
     find.descendant(of: scope, matching: find.byType(Material)),
     findsAtLeastNWidgets(1),
+  );
+  expect(
+    find.descendant(of: scope, matching: find.byType(ShaderMask)),
+    findsNothing,
+  );
+  expect(
+    find.descendant(of: scope, matching: find.byType(BackdropFilter)),
+    findsNothing,
   );
   final texts = tester.widgetList<Text>(
     find.descendant(of: scope, matching: find.byType(Text)),
   );
   expect(texts, isNotEmpty);
+
+  void checkSpan(InlineSpan span) {
+    if (span is TextSpan) {
+      if (span.text != null && span.text!.isNotEmpty) {
+        expect(
+          span.style?.decoration,
+          TextDecoration.none,
+          reason: 'TextSpan "${span.text}" не должен иметь подчёркивания',
+        );
+        expect(span.style?.shadows, isNull);
+      }
+      if (span.children != null) {
+        for (final child in span.children!) {
+          checkSpan(child);
+        }
+      }
+    }
+  }
+
   for (final text in texts) {
-    expect(
-      text.style?.decoration,
-      TextDecoration.none,
-      reason: 'Текст "${text.data}" не должен иметь подчёркивания',
-    );
+    if (text.textSpan != null) {
+      checkSpan(text.textSpan!);
+    } else {
+      expect(
+        text.style?.decoration,
+        TextDecoration.none,
+        reason: 'Текст "${text.data}" не должен иметь подчёркивания',
+      );
+      expect(text.style?.shadows, isNull);
+    }
   }
 }
 
 void main() {
   testWidgets(
-      'CHAMP Finance показывает чистую букву C по центру без иконки Face ID, раздвигает C -> CHAMP FINANCE в одну строку без подчёркиваний и рендерит единую кнопку меню',
+      'CHAMP Finance показывает плоскую белую C по центру без блеска и иконки Face ID, раздвигает C -> CHAMP FINANCE в одну строку и рендерит единую кнопку меню',
       (WidgetTester tester) async {
     SharedPreferences.setMockInitialValues(<String, Object>{});
     final prefs = await SharedPreferences.getInstance();
@@ -59,7 +91,7 @@ void main() {
       ),
     );
 
-    // 1-й кадр (Фаза 1, 0–250 мс): чистая буква C строго по центру экрана, никакой нижней иконки Face ID.
+    // 1-й кадр (0–200 мс): плоская белая C (32 px) строго по центру экрана, без теней/блеска и без иконки Face ID.
     await tester.pump();
     final splashFinder = find.byType(ChampLaunchSplash);
     expect(splashFinder, findsOneWidget);
@@ -67,71 +99,38 @@ void main() {
     expect(find.text('Face ID'), findsNothing);
     expect(find.text('Вход'), findsNothing);
     expect(find.text('Войти по PIN'), findsNothing);
-    _expectNoTextUnderlines(tester, splashFinder);
+    _expectFlatNoUnderlines(tester, splashFinder);
 
     final rowFinder = find.byKey(const ValueKey<String>('monobank_wordmark_row'));
-    final phase1Glyphs = tester
-        .widgetList<GlassLetterGlyph>(
-          find.descendant(
-            of: splashFinder,
-            matching: find.byType(GlassLetterGlyph),
-          ),
-        )
-        .toList();
-    expect(phase1Glyphs.length, 12);
-    expect(phase1Glyphs.map((g) => g.letter).join(), 'CHAMPFINANCE');
-    expect(phase1Glyphs.first.opacity, 1.0); // C видна с первого кадра
-    for (var i = 1; i < phase1Glyphs.length; i++) {
-      expect(phase1Glyphs[i].opacity, 0.0); // Хвост полностью скрыт на Фазе 1
-    }
+    final cFinder = find.byKey(const ValueKey<String>('monobank_anchor_c'));
+    final tailFinder = find.byKey(const ValueKey<String>('monobank_tail_text'));
 
-    final cFinder = find
-        .descendant(of: rowFinder, matching: find.byType(GlassLetterGlyph))
-        .first;
-    final hFinder = find
-        .descendant(of: rowFinder, matching: find.byType(GlassLetterGlyph))
-        .at(1);
+    final cWidgetStart = tester.widget<Text>(cFinder);
+    expect(cWidgetStart.style?.fontSize, 32.0);
+    expect(cWidgetStart.style?.fontWeight, FontWeight.w800);
+    expect(cWidgetStart.style?.color, const Color(0xFFFFFFFF));
+
     final phase1CRect = tester.getRect(cFinder);
     // Буква C стоит строго по центру ширины 1280 (640 px).
     expect((phase1CRect.center.dx - 640.0).abs(), lessThan(1.5));
 
-    // Фаза 2 (середина раздвижения, 550 мс): C сдвигается влево, справа поочерёдно выезжают буквы.
-    await tester.pump(const Duration(milliseconds: 550));
+    // Фаза 2 (середина раскрытия, 500 мс): C сдвинулась влево, справа в одну строку выезжает HAMP FINANCE.
+    await tester.pump(const Duration(milliseconds: 500));
     final phase2CRect = tester.getRect(cFinder);
     expect(phase2CRect.left, lessThan(phase1CRect.left));
-    final phase2Glyphs = tester
-        .widgetList<GlassLetterGlyph>(
-          find.descendant(
-            of: splashFinder,
-            matching: find.byType(GlassLetterGlyph),
-          ),
-        )
-        .toList();
-    expect(phase2Glyphs[1].opacity, greaterThan(0.3)); // H уже проявилась
-    expect(phase2Glyphs.last.opacity, lessThan(phase2Glyphs[1].opacity)); // E идёт позже (staggered)
 
-    // Фаза 3 (1050 мс): цельная строка CHAMP FINANCE зафиксирована строго по центру экрана без наложений.
-    await tester.pump(const Duration(milliseconds: 500));
+    // Фаза 3 (900 мс): спокойная пауза на собранном отцентрованном логотипе CHAMP FINANCE в один ряд.
+    await tester.pump(const Duration(milliseconds: 400));
     expect(splashFinder, findsOneWidget);
-    final phase3Glyphs = tester
-        .widgetList<GlassLetterGlyph>(
-          find.descendant(
-            of: splashFinder,
-            matching: find.byType(GlassLetterGlyph),
-          ),
-        )
-        .toList();
-    for (final glyph in phase3Glyphs) {
-      expect(glyph.opacity, 1.0);
-    }
     final phase3RowRect = tester.getRect(rowFinder);
     final phase3CRect = tester.getRect(cFinder);
-    final phase3HRect = tester.getRect(hFinder);
+    final phase3TailRect = tester.getRect(tailFinder);
     expect((phase3RowRect.center.dx - 640.0).abs(), lessThan(1.5));
     expect(phase3CRect.left, lessThan(phase1CRect.left));
-    expect(phase3HRect.left, greaterThanOrEqualTo(phase3CRect.right - 1.0));
+    expect(phase3TailRect.left, greaterThanOrEqualTo(phase3CRect.right - 1.0));
+    expect((phase3TailRect.center.dy - phase3CRect.center.dy).abs(), lessThan(3.0));
 
-    // После завершения Фазы 3 и FadeTransition открыт дашборд.
+    // После завершения паузы (1050 мс) и FadeTransition открыт дашборд.
     await tester.pumpAndSettle();
     expect(find.byType(ChampLaunchSplash), findsNothing);
 
@@ -352,24 +351,22 @@ void main() {
     expect(find.text('Вход'), findsNothing);
     expect(find.text('Войти по PIN'), findsNothing);
     expect(fakeAuth.calls, 0);
-    _expectNoTextUnderlines(tester, splashFinder);
+    _expectFlatNoUnderlines(tester, splashFinder);
 
     final rowFinder = find.byKey(const ValueKey<String>('monobank_wordmark_row'));
-    final cFinder = find
-        .descendant(of: rowFinder, matching: find.byType(GlassLetterGlyph))
-        .first;
+    final cFinder = find.byKey(const ValueKey<String>('monobank_anchor_c'));
     final initialCRect = tester.getRect(cFinder);
     expect((initialCRect.center.dx - 187.5).abs(), lessThan(1.5));
 
-    // Через 260 мс автоматически запускается системный Face ID, кнопок всё ещё нет.
-    await tester.pump(const Duration(milliseconds: 260));
+    // Через 220 мс автоматически запускается системный Face ID, кнопок всё ещё нет.
+    await tester.pump(const Duration(milliseconds: 220));
     expect(fakeAuth.calls, 1);
     expect(find.text('Войти по PIN'), findsNothing);
 
     // Face ID пройден -> проигрывается раздвижение C -> CHAMP FINANCE в одну строку и переход в дашборд.
     authCompleter.complete((ok: true, errorMessage: null));
     await tester.pump();
-    await tester.pump(const Duration(milliseconds: 1050));
+    await tester.pump(const Duration(milliseconds: 900));
     expect(splashFinder, findsOneWidget);
     final expandedRowRect = tester.getRect(rowFinder);
     expect((expandedRowRect.center.dx - 187.5).abs(), lessThan(1.5));
@@ -424,17 +421,17 @@ void main() {
     expect(lockFinder, findsOneWidget);
     expect(find.text('Face ID'), findsNothing);
     expect(find.text('Войти по PIN'), findsNothing);
-    _expectNoTextUnderlines(tester, lockFinder);
+    _expectFlatNoUnderlines(tester, lockFinder);
 
-    // Ждём 250-мс автозапуск и отмену системного Face ID.
-    await tester.pump(const Duration(milliseconds: 300));
+    // Ждём 200-мс автозапуск и отмену системного Face ID.
+    await tester.pump(const Duration(milliseconds: 250));
     await tester.pumpAndSettle();
 
     // После отмены Face ID снизу минималистично появляется «Войти по PIN», иконки Face ID нет.
     expect(fakeAuth.calls, 1);
     expect(find.text('Войти по PIN'), findsOneWidget);
     expect(find.text('Face ID'), findsNothing);
-    _expectNoTextUnderlines(tester, lockFinder);
+    _expectFlatNoUnderlines(tester, lockFinder);
 
     // Тап по центральной букве `C` повторно запускает Face ID с user-gesture.
     await tester.tap(find.byType(MonobankRevealWordmark));
@@ -444,7 +441,7 @@ void main() {
     // Открываем монохромную PIN-клавиатуру, проверяем отсутствие подчёркиваний и вводим 2580.
     await tester.tap(find.text('Войти по PIN'));
     await tester.pumpAndSettle();
-    _expectNoTextUnderlines(tester, lockFinder);
+    _expectFlatNoUnderlines(tester, lockFinder);
 
     await tester.tap(find.text('2'));
     await tester.tap(find.text('5'));

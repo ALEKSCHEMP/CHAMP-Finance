@@ -38,8 +38,7 @@
       overflow: hidden;
     }
 
-    /* Мгновенный сплеш с чистой буквой C до первого кадра Flutter,
-       строго совпадающий по размеру (36px) и позиции с Flutter-экраном */
+    /* Мгновенный сплеш с чистой плоской белой буквой C (32px) до первого кадра Flutter */
     #champ-splash {
       position: fixed;
       inset: 0;
@@ -49,17 +48,18 @@
       align-items: center;
       justify-content: center;
       pointer-events: none;
-      transition: opacity 90ms ease-out;
+      transition: opacity 80ms ease-out;
     }
 
     #champ-splash span {
       color: #FFFFFF;
       font-family: -apple-system, BlinkMacSystemFont, "Inter", "SF Pro Display", "Roboto", sans-serif;
-      font-size: 36px;
+      font-size: 32px;
       font-weight: 800;
       letter-spacing: 0;
       line-height: 1;
       text-decoration: none;
+      text-shadow: none;
       user-select: none;
       -webkit-user-select: none;
     }
@@ -75,7 +75,10 @@
   <script>
     // 1. Убираем HTML-сплеш сразу после отрисовки первого кадра Flutter
     (function () {
+      var CHAMP_PWA_VERSION = '2026-12-22-monobank-flat-v4';
+      var VERSION_KEY = 'champ_pwa_build_version';
       var flutterReady = false;
+      var reloading = false;
 
       function hideSplash() {
         if (flutterReady) return;
@@ -85,7 +88,7 @@
         el.classList.add('champ-hidden');
         setTimeout(function () {
           if (el && el.parentNode) el.parentNode.removeChild(el);
-        }, 110);
+        }, 100);
       }
 
       window.addEventListener('flutter-first-frame', hideSplash, { once: true });
@@ -94,54 +97,110 @@
       var observer = new MutationObserver(function () {
         if (document.querySelector('flutter-view, flt-glass-pane')) {
           observer.disconnect();
-          setTimeout(hideSplash, 40);
+          setTimeout(hideSplash, 30);
         }
       });
       observer.observe(document.body, { childList: true, subtree: true });
 
-      // 2. Принудительное обновление Service Worker при загрузке и возврате PWA из фона,
-      // чтобы iOS PWA не держал устаревший кэш main.dart.js
-      function checkServiceWorkerUpdates() {
-        if (!('serviceWorker' in navigator)) return;
-        navigator.serviceWorker.getRegistrations().then(function (regs) {
-          for (var i = 0; i < regs.length; i++) {
-            try {
-              regs[i].update();
-            } catch (_) {}
-          }
-        }).catch(function () {});
+      // 2. Принудительная очистка устаревших кэшей Service Worker при новой версии сборки,
+      // чтобы iPhone PWA («На экран „Домой“») сразу загружал свежий билд
+      function purgeOldCaches() {
+        if (!('caches' in window)) return Promise.resolve(false);
+        return caches.keys().then(function (keys) {
+          if (!keys || !keys.length) return false;
+          return Promise.all(keys.map(function (k) {
+            return caches.delete(k);
+          })).then(function () { return true; });
+        }).catch(function () { return false; });
       }
 
-      window.addEventListener('load', checkServiceWorkerUpdates);
+      function updateServiceWorkers(forceReloadOnWaiting) {
+        if (!('serviceWorker' in navigator)) return Promise.resolve(false);
+        return navigator.serviceWorker.getRegistrations().then(function (regs) {
+          var tasks = [];
+          for (var i = 0; i < regs.length; i++) {
+            (function (reg) {
+              try {
+                if (reg.waiting && forceReloadOnWaiting) {
+                  try { reg.waiting.postMessage({ type: 'SKIP_WAITING' }); } catch (_) {}
+                }
+                reg.addEventListener('updatefound', function () {
+                  var installing = reg.installing;
+                  if (!installing) return;
+                  installing.addEventListener('statechange', function () {
+                    if (installing.state === 'installed' && navigator.serviceWorker.controller) {
+                      purgeOldCaches().finally(function () {
+                        safeReloadOnce('champ_sw_update_reloaded_' + CHAMP_PWA_VERSION);
+                      });
+                    }
+                  });
+                });
+                tasks.push(reg.update().catch(function () {}));
+              } catch (_) {}
+            })(regs[i]);
+          }
+          return Promise.all(tasks).then(function () { return regs.length > 0; });
+        }).catch(function () { return false; });
+      }
+
+      function safeReloadOnce(guardKey) {
+        if (reloading) return;
+        try {
+          if (sessionStorage.getItem(guardKey) === '1') return;
+          sessionStorage.setItem(guardKey, '1');
+        } catch (_) {}
+        reloading = true;
+        window.location.reload();
+      }
+
+      // Проверка смены версии билда сразу при старте
+      (function checkBuildVersionUpgrade() {
+        var storedVersion = null;
+        try {
+          storedVersion = localStorage.getItem(VERSION_KEY);
+        } catch (_) {}
+
+        if (storedVersion !== CHAMP_PWA_VERSION) {
+          try {
+            localStorage.setItem(VERSION_KEY, CHAMP_PWA_VERSION);
+          } catch (_) {}
+
+          Promise.all([
+            purgeOldCaches(),
+            updateServiceWorkers(true)
+          ]).then(function (results) {
+            var hadOldCaches = Boolean(results[0]);
+            var hadRegistrations = Boolean(results[1]);
+            // Если это обновление с предыдущей версии в PWA — один раз перезагружаем свежий main.dart.js
+            if (storedVersion !== null && (hadOldCaches || hadRegistrations)) {
+              safeReloadOnce('champ_version_reloaded_' + CHAMP_PWA_VERSION);
+            }
+          }).catch(function () {});
+        }
+      })();
+
+      window.addEventListener('load', function () {
+        updateServiceWorkers(true);
+      });
       document.addEventListener('visibilitychange', function () {
         if (document.visibilityState === 'visible') {
-          checkServiceWorkerUpdates();
+          updateServiceWorkers(true);
         }
       });
 
       if ('serviceWorker' in navigator) {
-        var reloading = false;
         navigator.serviceWorker.addEventListener('controllerchange', function () {
-          if (reloading) return;
-          try {
-            if (sessionStorage.getItem('champ_sw_reloaded') === '1') return;
-            sessionStorage.setItem('champ_sw_reloaded', '1');
-          } catch (_) {}
-          reloading = true;
-          window.location.reload();
+          purgeOldCaches().finally(function () {
+            safeReloadOnce('champ_sw_controller_reloaded_' + CHAMP_PWA_VERSION);
+          });
         });
       }
 
-      // 3. Аварийное самовосстановление: если старый кэш SW заблокировал старт Flutter > 9 сек,
+      // 3. Аварийное самовосстановление: если старый кэш SW заблокировал старт Flutter > 8 сек,
       // один раз очищаем старый SW/кэш и перезагружаем свежую сборку
       setTimeout(function () {
         if (flutterReady) return;
-        try {
-          if (sessionStorage.getItem('champ_cache_recovered') === '1') return;
-          sessionStorage.setItem('champ_cache_recovered', '1');
-        } catch (_) {}
-
-        var tasks = [];
+        var tasks = [purgeOldCaches()];
         if ('serviceWorker' in navigator) {
           tasks.push(
             navigator.serviceWorker.getRegistrations().then(function (regs) {
@@ -149,17 +208,10 @@
             }).catch(function () {})
           );
         }
-        if ('caches' in window) {
-          tasks.push(
-            caches.keys().then(function (keys) {
-              return Promise.all(keys.map(function (k) { return caches.delete(k); }));
-            }).catch(function () {})
-          );
-        }
         Promise.all(tasks).finally(function () {
-          window.location.reload();
+          safeReloadOnce('champ_cache_recovered_' + CHAMP_PWA_VERSION);
         });
-      }, 9000);
+      }, 8000);
     })();
   </script>
 
