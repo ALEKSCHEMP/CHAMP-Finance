@@ -11,8 +11,9 @@
   <!-- Полноэкранный viewport с поддержкой SafeArea под Dynamic Island и нижний индикатор iOS -->
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
 
-  <!-- Динамический theme-color (синхронизируется с активной темой Flutter: #FFFFFF / #000000) -->
-  <meta name="theme-color" content="#000000" id="champ-theme-color">
+  <!-- Адаптивный theme-color под тему системы iOS до запуска Flutter (синхронизируется через JS) -->
+  <meta name="theme-color" content="#FFFFFF" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
 
   <!-- Мета-теги и иконки для полноэкранного режима PWA на iOS (относительные пути для /CHAMP-Finance/) -->
   <meta name="apple-mobile-web-app-capable" content="yes">
@@ -83,7 +84,7 @@
 
   <script>
     // Синхронизация цвета системных областей iOS PWA (html, body, meta[name="theme-color"])
-    // при старте и при переключении темы внутри Flutter
+    // при старте, при смене системной темы iOS и при переключении темы внутри Flutter
     window.champSyncThemeColor = function (isDark) {
       var bg = isDark ? '#000000' : '#FFFFFF';
       try {
@@ -93,25 +94,55 @@
         if (document.body) {
           document.body.style.backgroundColor = bg;
         }
-        var meta = document.querySelector('meta[name="theme-color"]');
-        if (!meta) {
-          meta = document.createElement('meta');
+        var metas = document.querySelectorAll('meta[name="theme-color"]');
+        if (metas && metas.length > 0) {
+          for (var i = 0; i < metas.length; i++) {
+            metas[i].setAttribute('content', bg);
+          }
+        } else {
+          var meta = document.createElement('meta');
           meta.setAttribute('name', 'theme-color');
+          meta.setAttribute('content', bg);
           document.head.appendChild(meta);
         }
-        meta.setAttribute('content', bg);
       } catch (_) {}
     };
 
-    // Начальная синхронизация цвета до отрисовки Flutter с учётом выбора пользователя или темы системы iOS
+    // Начальная синхронизация и подписка на изменение системной темы iOS в реальном времени
     (function initSystemThemeColor() {
-      try {
-        var raw = localStorage.getItem('flutter.champ_finance_theme_mode_v1');
-        var saved = raw ? raw.replace(/"/g, '').trim().toLowerCase() : 'system';
-        var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
-        var isDark = saved === 'dark' ? true : (saved === 'light' ? false : prefersDark);
-        window.champSyncThemeColor(isDark);
-      } catch (_) {}
+      function resolveSavedMode() {
+        try {
+          var raw = localStorage.getItem('flutter.champ_finance_theme_mode_v1');
+          return raw ? raw.replace(/"/g, '').trim().toLowerCase() : 'system';
+        } catch (_) {
+          return 'system';
+        }
+      }
+
+      function applyCurrentTheme() {
+        try {
+          var saved = resolveSavedMode();
+          var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+          var isDark = saved === 'dark' ? true : (saved === 'light' ? false : prefersDark);
+          window.champSyncThemeColor(isDark);
+        } catch (_) {}
+      }
+
+      applyCurrentTheme();
+
+      if (window.matchMedia) {
+        var mq = window.matchMedia('(prefers-color-scheme: dark)');
+        var onChange = function () {
+          if (resolveSavedMode() === 'system') {
+            applyCurrentTheme();
+          }
+        };
+        if (typeof mq.addEventListener === 'function') {
+          mq.addEventListener('change', onChange);
+        } else if (typeof mq.addListener === 'function') {
+          mq.addListener(onChange);
+        }
+      }
     })();
   </script>
 </head>
@@ -121,7 +152,7 @@
   <script>
     // 1. Убираем HTML-сплеш сразу после отрисовки первого кадра Flutter
     (function () {
-      var CHAMP_PWA_VERSION = '2026-12-22-capsule-theme3-v5';
+      var CHAMP_PWA_VERSION = '2026-12-22-capsule52-ios-system-v6';
       var VERSION_KEY = 'champ_pwa_build_version';
       var flutterReady = false;
       var reloading = false;
@@ -199,7 +230,7 @@
         window.location.reload();
       }
 
-      // Проверка смены версии билда сразу при старте
+      // Проверка смены версии билда сразу при старте (включая апгрейд со старого кэша без VERSION_KEY)
       (function checkBuildVersionUpgrade() {
         var storedVersion = null;
         try {
@@ -217,8 +248,8 @@
           ]).then(function (results) {
             var hadOldCaches = Boolean(results[0]);
             var hadRegistrations = Boolean(results[1]);
-            // Если это обновление с предыдущей версии в PWA — один раз перезагружаем свежий main.dart.js
-            if (storedVersion !== null && (hadOldCaches || hadRegistrations)) {
+            // Если были старые кэши или зарегистрированный SW — один раз перезагружаем свежий main.dart.js
+            if (hadOldCaches || (storedVersion !== null && hadRegistrations)) {
               safeReloadOnce('champ_version_reloaded_' + CHAMP_PWA_VERSION);
             }
           }).catch(function () {});

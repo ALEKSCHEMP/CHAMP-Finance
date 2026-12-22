@@ -165,7 +165,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
               child: SingleChildScrollView(
                 padding: EdgeInsets.only(
                   top: 20,
-                  bottom: isMobileNav ? (bottomSafePadding + 76) : 24,
+                  bottom: isMobileNav ? (bottomSafePadding + 74) : 24,
                 ),
                 child: Center(
                   child: ConstrainedBox(
@@ -403,7 +403,7 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
 }
 
 /// Компактная центрированная мини-капсула навигации для мобильных экранов (`width < 768`):
-/// - Высота `54 px`, полное скругление `28 px`, поля от краёв экрана не менее `32 px`.
+/// - Высота `52 px`, полное скругление `28 px`, поля от краёв экрана не менее `32 px`.
 /// - Полупрозрачное матовое стекло (`BackdropFilter` blur `18`), лента контента мягко
 ///   просвечивает под капсулой без чёрной полосы в зоне Home Indicator.
 /// - 4 компактные кнопки (Обзор, Кошельки, Цели, Аналитика): иконка `18 px` + подпись `10 px`,
@@ -456,7 +456,7 @@ class _ChampBottomNavBar extends StatelessWidget {
             child: BackdropFilter(
               filter: ui.ImageFilter.blur(sigmaX: 18, sigmaY: 18),
               child: Container(
-                height: 54,
+                height: 52,
                 padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 4),
                 decoration: BoxDecoration(
                   color: capsuleBg,
@@ -544,8 +544,8 @@ class _BottomNavItem extends StatelessWidget {
           child: AnimatedContainer(
             duration: const Duration(milliseconds: 180),
             curve: Curves.easeOutCubic,
-            height: 44,
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+            height: 42,
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
             decoration: BoxDecoration(
               color: pillColor,
               borderRadius: BorderRadius.circular(20),

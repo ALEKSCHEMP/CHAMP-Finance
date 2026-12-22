@@ -260,11 +260,11 @@ void main() {
     await tester.tap(find.byIcon(Icons.close_rounded));
     await tester.pumpAndSettle();
 
-    // Компактная мини-капсула навигации (height: 54, отступы >= 32 px, строго по центру).
+    // Компактная мини-капсула навигации (height: 52, отступы >= 32 px, строго по центру).
     final capsuleFinder = find.byKey(const ValueKey<String>('champ_nav_capsule'));
     expect(capsuleFinder, findsOneWidget);
     final capsuleRect = tester.getRect(capsuleFinder);
-    expect(capsuleRect.height, closeTo(54.0, 0.5));
+    expect(capsuleRect.height, closeTo(52.0, 0.5));
     expect(capsuleRect.left, greaterThanOrEqualTo(31.5));
     expect(375.0 - capsuleRect.right, greaterThanOrEqualTo(31.5));
     expect((capsuleRect.center.dx - 187.5).abs(), lessThan(1.5));
@@ -351,11 +351,11 @@ void main() {
     expect(scaffold.extendBody, isTrue);
     expect(scaffold.extendBodyBehindAppBar, isFalse);
 
-    // Компактная центрированная мини-капсула навигации: высота 54, поля >= 32 px, ровно по центру 430 px (215 px).
+    // Компактная центрированная мини-капсула навигации: высота 52, поля >= 32 px, ровно по центру 430 px (215 px).
     final capsuleFinder = find.byKey(const ValueKey<String>('champ_nav_capsule'));
     expect(capsuleFinder, findsOneWidget);
     final capsuleRect = tester.getRect(capsuleFinder);
-    expect(capsuleRect.height, closeTo(54.0, 0.5));
+    expect(capsuleRect.height, closeTo(52.0, 0.5));
     expect(capsuleRect.left, greaterThanOrEqualTo(32.0));
     expect(430.0 - capsuleRect.right, greaterThanOrEqualTo(32.0));
     expect((capsuleRect.center.dx - 215.0).abs(), lessThan(1.5));
@@ -380,6 +380,63 @@ void main() {
     expect(
       tester.widget<MaterialApp>(find.byType(MaterialApp)).themeMode,
       ThemeMode.dark,
+    );
+  });
+
+  testWidgets(
+      'ThemeMode.system: мигрирует со старого isDarkMode/dark JSON и мгновенно реагирует на смену системной яркости iOS',
+      (WidgetTester tester) async {
+    // Эмулируем старые данные пользователя до миграции (isDarkMode: true и старый JSON с "theme": "dark").
+    SharedPreferences.setMockInitialValues(<String, Object>{
+      'isDarkMode': true,
+      StorageService.storageKey:
+          '{"theme":"dark","baseCurrency":"UAH","analyticsTab":"categories","accounts":[{"id":"mono_black","name":"Monobank Black","bank":"monobank","type":"credit","currency":"UAH","balance":1000,"creditLimit":1000}],"transactions":[]}',
+    });
+    final prefs = await SharedPreferences.getInstance();
+
+    tester.view.physicalSize = const Size(375, 812);
+    tester.view.devicePixelRatio = 1.0;
+    tester.platformDispatcher.platformBrightnessTestValue = Brightness.light;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+      tester.platformDispatcher.clearPlatformBrightnessTestValue();
+    });
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          storageServiceProvider.overrideWithValue(StorageService(prefs)),
+        ],
+        child: const ChampFinanceApp(
+          autoSyncRatesOnStart: false,
+          autoSyncRemoteVaultOnStart: false,
+          playLaunchAnimation: false,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 1. Старая настройка мигрирована в ThemeMode.system, старый ключ удалён.
+    expect(
+      tester.widget<MaterialApp>(find.byType(MaterialApp)).themeMode,
+      ThemeMode.system,
+    );
+    expect(prefs.containsKey('isDarkMode'), isFalse);
+    expect(prefs.getString(StorageService.themeModeKey), 'system');
+
+    // 2. При светлой системной теме Scaffold получает белый фон #FFFFFF.
+    expect(
+      tester.widget<Scaffold>(find.byType(Scaffold)).backgroundColor,
+      const Color(0xFFFFFFFF),
+    );
+
+    // 3. Мгновенная смена системной темы iOS на тёмную -> фон становится #000000 без перезапуска.
+    tester.platformDispatcher.platformBrightnessTestValue = Brightness.dark;
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<Scaffold>(find.byType(Scaffold)).backgroundColor,
+      const Color(0xFF000000),
     );
   });
 

@@ -73,6 +73,20 @@ class _ChampFinanceAppState extends ConsumerState<ChampFinanceApp>
   }
 
   @override
+  void didChangePlatformBrightness() {
+    super.didChangePlatformBrightness();
+    final mode = ref.read(champStateProvider).themeMode;
+    if (mode == ThemeMode.system) {
+      final platformBrightness =
+          WidgetsBinding.instance.platformDispatcher.platformBrightness;
+      syncWebThemeColor(isDark: platformBrightness == Brightness.dark);
+      if (mounted) {
+        setState(() {});
+      }
+    }
+  }
+
+  @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     final lockState = ref.read(securityLockProvider);
     if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
@@ -117,6 +131,7 @@ class _ChampFinanceAppState extends ConsumerState<ChampFinanceApp>
       themeAnimationCurve: Curves.easeOutCubic,
       builder: (context, child) {
         return _SystemThemeBridge(
+          themeMode: themeMode,
           child: child ?? const SizedBox.shrink(),
         );
       },
@@ -144,8 +159,12 @@ class _ChampFinanceAppState extends ConsumerState<ChampFinanceApp>
 /// а также `SystemUiOverlayStyle` на нативных платформах при любом изменении
 /// активной яркости темы (ручном переключении или смене системной темы iOS).
 class _SystemThemeBridge extends StatefulWidget {
-  const _SystemThemeBridge({required this.child});
+  const _SystemThemeBridge({
+    required this.themeMode,
+    required this.child,
+  });
 
+  final ThemeMode themeMode;
   final Widget child;
 
   @override
@@ -154,6 +173,17 @@ class _SystemThemeBridge extends StatefulWidget {
 
 class _SystemThemeBridgeState extends State<_SystemThemeBridge> {
   Brightness? _lastSyncedBrightness;
+
+  Brightness _resolveEffectiveBrightness(BuildContext context) {
+    switch (widget.themeMode) {
+      case ThemeMode.light:
+        return Brightness.light;
+      case ThemeMode.dark:
+        return Brightness.dark;
+      case ThemeMode.system:
+        return MediaQuery.platformBrightnessOf(context);
+    }
+  }
 
   void _syncForBrightness(Brightness brightness) {
     if (_lastSyncedBrightness == brightness) return;
@@ -176,12 +206,20 @@ class _SystemThemeBridgeState extends State<_SystemThemeBridge> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    _syncForBrightness(Theme.of(context).brightness);
+    _syncForBrightness(_resolveEffectiveBrightness(context));
+  }
+
+  @override
+  void didUpdateWidget(covariant _SystemThemeBridge oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.themeMode != widget.themeMode) {
+      _syncForBrightness(_resolveEffectiveBrightness(context));
+    }
   }
 
   @override
   Widget build(BuildContext context) {
-    _syncForBrightness(Theme.of(context).brightness);
+    _syncForBrightness(_resolveEffectiveBrightness(context));
     return widget.child;
   }
 }

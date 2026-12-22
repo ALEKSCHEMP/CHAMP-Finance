@@ -219,7 +219,7 @@ class StorageService {
   }
 
   /// Загружает сохранённый пользователем режим темы (`system` / `light` / `dark`),
-  /// либо возвращает `null`, если режим ещё не задавался вручную.
+  /// либо возвращает `null`, если режим ещё не задавался вручную в новом 3-режимном формате.
   ThemeMode? loadSavedThemeMode() {
     final raw = _prefs.getString(themeModeKey);
     if (raw == null || raw.trim().isEmpty) return null;
@@ -233,19 +233,32 @@ class StorageService {
 
   /// Загружает состояние приложения, подставляя последний успешный кэш курсов,
   /// чтобы расчет Net Worth работал мгновенно даже без интернета.
+  ///
+  /// Миграция на `ThemeMode.system`: если в `SharedPreferences` ещё нет ключа
+  /// `themeModeKey` (обновление со старой версии со старым `isDarkMode` или
+  /// `"theme": "dark"` в JSON), настройка автоматически сбрасывается в
+  /// `ThemeMode.system`, чтобы приложение сразу реагировало на тему iOS.
   ChampAppState loadState() {
     final cachedRates = loadCachedRates();
-    final savedThemeMode = loadSavedThemeMode();
+    var savedThemeMode = loadSavedThemeMode();
+
+    // Одноразовая миграция со старого булева флага / старого JSON на ThemeMode.system.
+    if (savedThemeMode == null) {
+      if (_prefs.containsKey('isDarkMode')) {
+        _prefs.remove('isDarkMode');
+      }
+      savedThemeMode = ThemeMode.system;
+      saveThemeMode(ThemeMode.system);
+    }
+
     final raw = _prefs.getString(storageKey);
 
     if (raw != null && raw.isNotEmpty) {
       try {
         final decoded = jsonDecode(raw);
         if (decoded is Map<String, dynamic>) {
-          var loaded = _migrateCreditCards(ChampAppState.fromJson(decoded));
-          if (savedThemeMode != null) {
-            loaded = loaded.copyWith(themeMode: savedThemeMode);
-          }
+          final loaded = _migrateCreditCards(ChampAppState.fromJson(decoded))
+              .copyWith(themeMode: savedThemeMode);
           if (loaded.accounts.isNotEmpty) {
             if (cachedRates != null &&
                 _isNewerOrMissing(cachedRates, loaded.rates)) {
@@ -261,10 +274,7 @@ class StorageService {
       }
     }
 
-    var defaults = createDefaultState();
-    if (savedThemeMode != null) {
-      defaults = defaults.copyWith(themeMode: savedThemeMode);
-    }
+    final defaults = createDefaultState().copyWith(themeMode: savedThemeMode);
     if (cachedRates != null) {
       return defaults.copyWith(
         rates: cachedRates.copyWith(isOfflineCache: true),
