@@ -327,10 +327,12 @@ void main() {
     tester.view.physicalSize = const Size(430, 932);
     tester.view.devicePixelRatio = 1.0;
     tester.view.padding = const FakeViewPadding(top: 59, bottom: 34);
+    tester.view.viewPadding = const FakeViewPadding(top: 59, bottom: 34);
     addTearDown(() {
       tester.view.resetPhysicalSize();
       tester.view.resetDevicePixelRatio();
       tester.view.resetPadding();
+      tester.view.resetViewPadding();
     });
 
     await tester.pumpWidget(
@@ -351,6 +353,12 @@ void main() {
     expect(scaffold.extendBody, isTrue);
     expect(scaffold.extendBodyBehindAppBar, isFalse);
 
+    // Скролл-лента дашборда доходит до самого нижнего физического края дисплея (932 px) без обрезки SafeArea.
+    final scrollRect = tester.getRect(
+      find.byKey(const ValueKey<String>('dashboard_scroll_view')),
+    );
+    expect(scrollRect.bottom, closeTo(932.0, 0.5));
+
     // Компактная центрированная мини-капсула навигации: высота 52, поля >= 32 px, ровно по центру 430 px (215 px).
     final capsuleFinder = find.byKey(const ValueKey<String>('champ_nav_capsule'));
     expect(capsuleFinder, findsOneWidget);
@@ -359,8 +367,8 @@ void main() {
     expect(capsuleRect.left, greaterThanOrEqualTo(32.0));
     expect(430.0 - capsuleRect.right, greaterThanOrEqualTo(32.0));
     expect((capsuleRect.center.dx - 215.0).abs(), lessThan(1.5));
-    // Нижний край капсулы прижат над Home Indicator (bottom = 34).
-    expect(932.0 - capsuleRect.bottom, closeTo(34.0, 2.0));
+    // Капсула сидит максимально низко над Home Indicator: (34 * 0.45).clamp(8, 18) = 15.3 px.
+    expect(932.0 - capsuleRect.bottom, closeTo(15.3, 1.0));
 
     // Переключение вкладок и светлой/тёмной темы на 430x932 без переполнений.
     await tester.tap(find.text('Кошельки'));

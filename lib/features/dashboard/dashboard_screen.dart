@@ -127,92 +127,108 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
 
     final footer = _buildFooter(context, c);
 
-    final bottomSafePadding = MediaQuery.of(context).padding.bottom;
+    final viewPaddingBottom = MediaQuery.of(context).viewPadding.bottom;
 
     return Scaffold(
       backgroundColor: c.bgPrimary,
       extendBody: true,
       extendBodyBehindAppBar: false,
-      body: SafeArea(
-        bottom: !isMobileNav,
-        child: Column(
-          children: <Widget>[
-            ChampHeader(
-              onOpenRates: () => showRatesModal(
-                context,
-                onNotify: (m) => _notify(context, m),
-              ),
-              onRefreshRates: () => _handleRefreshRates(context),
-              onSyncVault: () => _handleSyncVault(context),
-              onOpenAiSettings: () => showAiSettingsModal(
-                context,
-                onNotify: (m) => _notify(context, m),
-              ),
-              onOpenSyncSecurity: () => showSyncAndSecurityModal(
-                context,
-                onNotify: (m) => _notify(context, m),
-              ),
-              onOpenBackup: () => showDataManagementModal(
-                context,
-                onNotify: (m) => _notify(context, m),
-              ),
-              onOpenReset: () => showResetConfirmModal(
-                context,
-                onNotify: (m) => _notify(context, m),
-              ),
-            ),
-            Expanded(
-              child: SingleChildScrollView(
-                padding: EdgeInsets.only(
-                  top: 20,
-                  bottom: isMobileNav ? (bottomSafePadding + 74) : 24,
+      body: Stack(
+        fit: StackFit.expand,
+        children: <Widget>[
+          SafeArea(
+            bottom: false,
+            child: Column(
+              children: <Widget>[
+                ChampHeader(
+                  onOpenRates: () => showRatesModal(
+                    context,
+                    onNotify: (m) => _notify(context, m),
+                  ),
+                  onRefreshRates: () => _handleRefreshRates(context),
+                  onSyncVault: () => _handleSyncVault(context),
+                  onOpenAiSettings: () => showAiSettingsModal(
+                    context,
+                    onNotify: (m) => _notify(context, m),
+                  ),
+                  onOpenSyncSecurity: () => showSyncAndSecurityModal(
+                    context,
+                    onNotify: (m) => _notify(context, m),
+                  ),
+                  onOpenBackup: () => showDataManagementModal(
+                    context,
+                    onNotify: (m) => _notify(context, m),
+                  ),
+                  onOpenReset: () => showResetConfirmModal(
+                    context,
+                    onNotify: (m) => _notify(context, m),
+                  ),
                 ),
-                child: Center(
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 1280),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 16),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: <Widget>[
-                          // Интерактивный баннер предложения отложить % с нового дохода
-                          incomePromptBanner,
-                          if (isMobileNav)
-                            _buildMobileTabContent(
-                              netWorthCard: netWorthCard,
-                              smartInputCard: smartInputCard,
-                              accountsSection: accountsSection,
-                              goalsPanel: goalsPanel,
-                              analyticsPanel: analyticsPanel,
-                              transactionsSection: transactionsSection,
-                              footer: footer,
-                            )
-                          else
-                            _buildDesktopDashboard(
-                              netWorthCard: netWorthCard,
-                              smartInputCard: smartInputCard,
-                              accountsSection: accountsSection,
-                              goalsPanel: goalsPanel,
-                              analyticsPanel: analyticsPanel,
-                              transactionsSection: transactionsSection,
-                              footer: footer,
+                Expanded(
+                  child: MediaQuery.removePadding(
+                    context: context,
+                    removeBottom: true,
+                    child: SingleChildScrollView(
+                      key: const ValueKey<String>('dashboard_scroll_view'),
+                      padding: EdgeInsets.only(
+                        top: 20,
+                        bottom: isMobileNav
+                            ? (viewPaddingBottom + 84)
+                            : (viewPaddingBottom + 24),
+                      ),
+                      child: Center(
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 1280),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 16),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: <Widget>[
+                                // Интерактивный баннер предложения отложить % с нового дохода
+                                incomePromptBanner,
+                                if (isMobileNav)
+                                  _buildMobileTabContent(
+                                    netWorthCard: netWorthCard,
+                                    smartInputCard: smartInputCard,
+                                    accountsSection: accountsSection,
+                                    goalsPanel: goalsPanel,
+                                    analyticsPanel: analyticsPanel,
+                                    transactionsSection: transactionsSection,
+                                    footer: footer,
+                                  )
+                                else
+                                  _buildDesktopDashboard(
+                                    netWorthCard: netWorthCard,
+                                    smartInputCard: smartInputCard,
+                                    accountsSection: accountsSection,
+                                    goalsPanel: goalsPanel,
+                                    analyticsPanel: analyticsPanel,
+                                    transactionsSection: transactionsSection,
+                                    footer: footer,
+                                  ),
+                              ],
                             ),
-                        ],
+                          ),
+                        ),
                       ),
                     ),
                   ),
                 ),
+              ],
+            ),
+          ),
+
+          // Плавающая компактная капсула навигации поверх прокручиваемой ленты
+          if (isMobileNav)
+            Align(
+              alignment: Alignment.bottomCenter,
+              child: _ChampBottomNavBar(
+                currentIndex: _mobileTabIndex,
+                onTap: (index) => setState(() => _mobileTabIndex = index),
               ),
             ),
-          ],
-        ),
+        ],
       ),
-      bottomNavigationBar: isMobileNav
-          ? _ChampBottomNavBar(
-              currentIndex: _mobileTabIndex,
-              onTap: (index) => setState(() => _mobileTabIndex = index),
-            )
-          : null,
     );
   }
 
@@ -420,8 +436,10 @@ class _ChampBottomNavBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final bottomPadding = MediaQuery.of(context).padding.bottom;
-    final bottomOffset = bottomPadding > 0 ? bottomPadding : 10.0;
+    final viewPaddingBottom = MediaQuery.of(context).viewPadding.bottom;
+    final bottomOffset = viewPaddingBottom > 0
+        ? (viewPaddingBottom * 0.45).clamp(8.0, 18.0)
+        : 12.0;
 
     final capsuleBg =
         isDark ? const Color(0xCC121216) : const Color(0xD9FFFFFF);

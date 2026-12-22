@@ -29,7 +29,7 @@
   <link rel="manifest" href="manifest.json">
 
   <style>
-    /* Полноэкранный фон без мёртвых зон и чёрной полосы в зоне Home Indicator на iPhone PWA */
+    /* Полноэкранный фон без мёртвых зон и нижней обрезки в зоне Home Indicator на iPhone PWA */
     html, body {
       margin: 0;
       padding: 0;
@@ -37,6 +37,11 @@
       height: 100%;
       min-height: 100dvh;
       overflow: hidden;
+    }
+
+    body {
+      position: fixed;
+      inset: 0;
     }
 
     @media (prefers-color-scheme: light) {
@@ -152,7 +157,7 @@
   <script>
     // 1. Убираем HTML-сплеш сразу после отрисовки первого кадра Flutter
     (function () {
-      var CHAMP_PWA_VERSION = '2026-12-22-capsule52-ios-system-v6';
+      var CHAMP_PWA_VERSION = '2026-12-22-edge-to-edge-v7';
       var VERSION_KEY = 'champ_pwa_build_version';
       var flutterReady = false;
       var reloading = false;
