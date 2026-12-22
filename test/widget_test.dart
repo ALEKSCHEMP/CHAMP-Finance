@@ -260,7 +260,13 @@ void main() {
     await tester.tap(find.byIcon(Icons.close_rounded));
     await tester.pumpAndSettle();
 
-    // Компактная мини-капсула навигации (height: 52, отступы >= 32 px, строго по центру).
+    // Скролл-лента дашборда доходит до самого нижнего края 812 px без обрезки SafeArea.
+    final scrollRect375 = tester.getRect(
+      find.byKey(const ValueKey<String>('dashboard_scroll_view')),
+    );
+    expect(scrollRect375.bottom, closeTo(812.0, 0.5));
+
+    // Компактная мини-капсула навигации (height: 52, отступы >= 32 px, строго по центру, bottom: 12).
     final capsuleFinder = find.byKey(const ValueKey<String>('champ_nav_capsule'));
     expect(capsuleFinder, findsOneWidget);
     final capsuleRect = tester.getRect(capsuleFinder);
@@ -268,6 +274,7 @@ void main() {
     expect(capsuleRect.left, greaterThanOrEqualTo(31.5));
     expect(375.0 - capsuleRect.right, greaterThanOrEqualTo(31.5));
     expect((capsuleRect.center.dx - 187.5).abs(), lessThan(1.5));
+    expect(812.0 - capsuleRect.bottom, closeTo(12.0, 0.5));
 
     // Нижняя мини-капсула содержит 4 компактные вкладки.
     expect(find.text('Обзор'), findsOneWidget);
@@ -367,13 +374,25 @@ void main() {
     expect(capsuleRect.left, greaterThanOrEqualTo(32.0));
     expect(430.0 - capsuleRect.right, greaterThanOrEqualTo(32.0));
     expect((capsuleRect.center.dx - 215.0).abs(), lessThan(1.5));
-    // Капсула сидит максимально низко над Home Indicator: (34 * 0.45).clamp(8, 18) = 15.3 px.
-    expect(932.0 - capsuleRect.bottom, closeTo(15.3, 1.0));
+    // Капсула сидит максимально низко над Home Indicator (bottom = 16 при viewPadding.bottom > 0).
+    expect(932.0 - capsuleRect.bottom, closeTo(16.0, 0.5));
 
-    // Переключение вкладок и светлой/тёмной темы на 430x932 без переполнений.
+    // Проверяем кликабельность всех 4 вкладок внутри Stack поверх Scaffold без переполнений.
     await tester.tap(find.text('Кошельки'));
     await tester.pumpAndSettle();
     expect(find.text('СЧЕТА И КОШЕЛЬКИ (7)'), findsOneWidget);
+
+    await tester.tap(find.text('Цели'));
+    await tester.pumpAndSettle();
+    expect(find.text('ЦЕЛИ (1)'), findsOneWidget);
+
+    await tester.tap(find.text('Аналитика'));
+    await tester.pumpAndSettle();
+    expect(find.text('АНАЛИТИКА И СТРУКТУРА КАПИТАЛА'), findsOneWidget);
+
+    await tester.tap(find.text('Обзор'));
+    await tester.pumpAndSettle();
+    expect(find.text('− Расход'), findsOneWidget);
 
     await tester.tap(find.byIcon(Icons.menu_rounded));
     await tester.pumpAndSettle();

@@ -128,53 +128,52 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     final footer = _buildFooter(context, c);
 
     final viewPaddingBottom = MediaQuery.of(context).viewPadding.bottom;
+    final capsuleBottomOffset = viewPaddingBottom > 0 ? 16.0 : 12.0;
 
-    return Scaffold(
-      backgroundColor: c.bgPrimary,
-      extendBody: true,
-      extendBodyBehindAppBar: false,
-      body: Stack(
-        fit: StackFit.expand,
-        children: <Widget>[
-          SafeArea(
-            bottom: false,
-            child: Column(
-              children: <Widget>[
-                ChampHeader(
-                  onOpenRates: () => showRatesModal(
-                    context,
-                    onNotify: (m) => _notify(context, m),
+    return Stack(
+      fit: StackFit.expand,
+      children: <Widget>[
+        MediaQuery.removePadding(
+          context: context,
+          removeBottom: true,
+          child: Scaffold(
+            backgroundColor: c.bgPrimary,
+            extendBody: true,
+            extendBodyBehindAppBar: false,
+            body: SafeArea(
+              bottom: false,
+              child: Column(
+                children: <Widget>[
+                  ChampHeader(
+                    onOpenRates: () => showRatesModal(
+                      context,
+                      onNotify: (m) => _notify(context, m),
+                    ),
+                    onRefreshRates: () => _handleRefreshRates(context),
+                    onSyncVault: () => _handleSyncVault(context),
+                    onOpenAiSettings: () => showAiSettingsModal(
+                      context,
+                      onNotify: (m) => _notify(context, m),
+                    ),
+                    onOpenSyncSecurity: () => showSyncAndSecurityModal(
+                      context,
+                      onNotify: (m) => _notify(context, m),
+                    ),
+                    onOpenBackup: () => showDataManagementModal(
+                      context,
+                      onNotify: (m) => _notify(context, m),
+                    ),
+                    onOpenReset: () => showResetConfirmModal(
+                      context,
+                      onNotify: (m) => _notify(context, m),
+                    ),
                   ),
-                  onRefreshRates: () => _handleRefreshRates(context),
-                  onSyncVault: () => _handleSyncVault(context),
-                  onOpenAiSettings: () => showAiSettingsModal(
-                    context,
-                    onNotify: (m) => _notify(context, m),
-                  ),
-                  onOpenSyncSecurity: () => showSyncAndSecurityModal(
-                    context,
-                    onNotify: (m) => _notify(context, m),
-                  ),
-                  onOpenBackup: () => showDataManagementModal(
-                    context,
-                    onNotify: (m) => _notify(context, m),
-                  ),
-                  onOpenReset: () => showResetConfirmModal(
-                    context,
-                    onNotify: (m) => _notify(context, m),
-                  ),
-                ),
-                Expanded(
-                  child: MediaQuery.removePadding(
-                    context: context,
-                    removeBottom: true,
+                  Expanded(
                     child: SingleChildScrollView(
                       key: const ValueKey<String>('dashboard_scroll_view'),
                       padding: EdgeInsets.only(
                         top: 20,
-                        bottom: isMobileNav
-                            ? (viewPaddingBottom + 84)
-                            : (viewPaddingBottom + 24),
+                        bottom: isMobileNav ? 96 : 24,
                       ),
                       child: Center(
                         child: ConstrainedBox(
@@ -213,22 +212,26 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
                       ),
                     ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
+        ),
 
-          // Плавающая компактная капсула навигации поверх прокручиваемой ленты
-          if (isMobileNav)
-            Align(
-              alignment: Alignment.bottomCenter,
+        // Плавающая стеклянная капсула навигации поверх Scaffold (как в YouTube)
+        if (isMobileNav)
+          Positioned(
+            left: 0,
+            right: 0,
+            bottom: capsuleBottomOffset,
+            child: Center(
               child: _ChampBottomNavBar(
                 currentIndex: _mobileTabIndex,
                 onTap: (index) => setState(() => _mobileTabIndex = index),
               ),
             ),
-        ],
-      ),
+          ),
+      ],
     );
   }
 
@@ -419,9 +422,9 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
 }
 
 /// Компактная центрированная мини-капсула навигации для мобильных экранов (`width < 768`):
-/// - Высота `52 px`, полное скругление `28 px`, поля от краёв экрана не менее `32 px`.
-/// - Полупрозрачное матовое стекло (`BackdropFilter` blur `18`), лента контента мягко
-///   просвечивает под капсулой без чёрной полосы в зоне Home Indicator.
+/// - Высота `52 px`, скругление `30 px`, горизонтальные поля от краёв экрана не менее `32 px`.
+/// - Полупрозрачное матовое стекло (`BackdropFilter` blur `22`), лента контента плавно
+///   просвечивает под капсулой и вокруг неё до самого нижнего края дисплея (как в YouTube).
 /// - 4 компактные кнопки (Обзор, Кошельки, Цели, Аналитика): иконка `18 px` + подпись `10 px`,
 ///   активная вкладка выделяется внутренней пилюлей `BorderRadius.circular(20)`.
 class _ChampBottomNavBar extends StatelessWidget {
@@ -436,10 +439,6 @@ class _ChampBottomNavBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final viewPaddingBottom = MediaQuery.of(context).viewPadding.bottom;
-    final bottomOffset = viewPaddingBottom > 0
-        ? (viewPaddingBottom * 0.45).clamp(8.0, 18.0)
-        : 12.0;
 
     final capsuleBg =
         isDark ? const Color(0xCC121216) : const Color(0xD9FFFFFF);
@@ -449,75 +448,67 @@ class _ChampBottomNavBar extends StatelessWidget {
         isDark ? const Color(0x55000000) : const Color(0x14000000);
 
     return Padding(
-      padding: EdgeInsets.only(
-        left: 32,
-        right: 32,
-        bottom: bottomOffset,
-      ),
-      child: Align(
-        alignment: Alignment.bottomCenter,
-        heightFactor: 1.0,
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(28),
-            boxShadow: <BoxShadow>[
-              BoxShadow(
-                color: capsuleShadow,
-                blurRadius: 18,
-                offset: const Offset(0, 6),
+      padding: const EdgeInsets.symmetric(horizontal: 32),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(30),
+          boxShadow: <BoxShadow>[
+            BoxShadow(
+              color: capsuleShadow,
+              blurRadius: 20,
+              offset: const Offset(0, 6),
+            ),
+          ],
+        ),
+        child: ClipRRect(
+          key: const ValueKey<String>('champ_nav_capsule'),
+          borderRadius: BorderRadius.circular(30),
+          child: BackdropFilter(
+            filter: ui.ImageFilter.blur(sigmaX: 22, sigmaY: 22),
+            child: Container(
+              height: 52,
+              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 4),
+              decoration: BoxDecoration(
+                color: capsuleBg,
+                borderRadius: BorderRadius.circular(30),
+                border: Border.all(color: capsuleBorder, width: 1),
               ),
-            ],
-          ),
-          child: ClipRRect(
-            key: const ValueKey<String>('champ_nav_capsule'),
-            borderRadius: BorderRadius.circular(28),
-            child: BackdropFilter(
-              filter: ui.ImageFilter.blur(sigmaX: 18, sigmaY: 18),
-              child: Container(
-                height: 52,
-                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 4),
-                decoration: BoxDecoration(
-                  color: capsuleBg,
-                  borderRadius: BorderRadius.circular(28),
-                  border: Border.all(color: capsuleBorder, width: 1),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    _BottomNavItem(
-                      label: 'Обзор',
-                      icon: Icons.dashboard_outlined,
-                      activeIcon: Icons.dashboard_rounded,
-                      selected: currentIndex == 0,
-                      isDark: isDark,
-                      onTap: () => onTap(0),
-                    ),
-                    _BottomNavItem(
-                      label: 'Кошельки',
-                      icon: Icons.account_balance_wallet_outlined,
-                      activeIcon: Icons.account_balance_wallet_rounded,
-                      selected: currentIndex == 1,
-                      isDark: isDark,
-                      onTap: () => onTap(1),
-                    ),
-                    _BottomNavItem(
-                      label: 'Цели',
-                      icon: Icons.flag_outlined,
-                      activeIcon: Icons.flag_rounded,
-                      selected: currentIndex == 2,
-                      isDark: isDark,
-                      onTap: () => onTap(2),
-                    ),
-                    _BottomNavItem(
-                      label: 'Аналитика',
-                      icon: Icons.pie_chart_outline_rounded,
-                      activeIcon: Icons.pie_chart_rounded,
-                      selected: currentIndex == 3,
-                      isDark: isDark,
-                      onTap: () => onTap(3),
-                    ),
-                  ],
-                ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  _BottomNavItem(
+                    label: 'Обзор',
+                    icon: Icons.dashboard_outlined,
+                    activeIcon: Icons.dashboard_rounded,
+                    selected: currentIndex == 0,
+                    isDark: isDark,
+                    onTap: () => onTap(0),
+                  ),
+                  _BottomNavItem(
+                    label: 'Кошельки',
+                    icon: Icons.account_balance_wallet_outlined,
+                    activeIcon: Icons.account_balance_wallet_rounded,
+                    selected: currentIndex == 1,
+                    isDark: isDark,
+                    onTap: () => onTap(1),
+                  ),
+                  _BottomNavItem(
+                    label: 'Цели',
+                    icon: Icons.flag_outlined,
+                    activeIcon: Icons.flag_rounded,
+                    selected: currentIndex == 2,
+                    isDark: isDark,
+                    onTap: () => onTap(2),
+                  ),
+                  _BottomNavItem(
+                    label: 'Аналитика',
+                    icon: Icons.pie_chart_outline_rounded,
+                    activeIcon: Icons.pie_chart_rounded,
+                    selected: currentIndex == 3,
+                    isDark: isDark,
+                    onTap: () => onTap(3),
+                  ),
+                ],
               ),
             ),
           ),
