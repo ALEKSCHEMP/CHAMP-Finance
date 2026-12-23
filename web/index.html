@@ -122,7 +122,7 @@
   <script>
     // 1. Бесшовное удаление HTML-сплеша при готовности Flutter и автообновление кэша PWA
     (function () {
-      var CHAMP_PWA_VERSION = '2026-12-22-standalone-noblink-v9';
+      var CHAMP_PWA_VERSION = '2026-12-23-vision25-voice-payout-v10';
       var VERSION_KEY = 'champ_pwa_build_version';
       var flutterReady = false;
       var reloading = false;
@@ -480,6 +480,364 @@
       }
 
       return { isSupported, registerPasskey, authenticatePasskey };
+    })();
+  </script>
+
+  <script>
+    // Двухступенчатый движок голосового AI-ввода для iOS Safari PWA и Desktop:
+    // 1) Основной режим: getUserMedia + MediaRecorder (audio/mp4 для iOS Safari, audio/webm для Chrome/Desktop)
+    //    -> base64 напрямую в gemini-2.5-flash;
+    // 2) Резервный режим (Fallback): webkitSpeechRecognition / SpeechRecognition (ru-RU / uk-UA).
+    window.champVoiceRecorder = (function () {
+      var activeMode = null; // 'media_recorder' | 'speech_recognition'
+      var mediaRecorder = null;
+      var mediaStream = null;
+      var audioChunks = [];
+      var activeMimeType = 'audio/mp4';
+
+      var recognition = null;
+      var finalTranscript = '';
+      var interimTranscript = '';
+      var speechError = null;
+
+      function pickSupportedMimeType() {
+        if (typeof MediaRecorder === 'undefined') return '';
+        var candidates = [
+          'audio/mp4',
+          'audio/mp4;codecs=mp4a.40.2',
+          'audio/webm;codecs=opus',
+          'audio/webm',
+          'audio/ogg;codecs=opus'
+        ];
+        if (typeof MediaRecorder.isTypeSupported !== 'function') {
+          return 'audio/mp4';
+        }
+        for (var i = 0; i < candidates.length; i++) {
+          try {
+            if (MediaRecorder.isTypeSupported(candidates[i])) {
+              return candidates[i];
+            }
+          } catch (_) {}
+        }
+        return '';
+      }
+
+      function normalizeMimeType(raw) {
+        if (!raw) return 'audio/mp4';
+        var base = String(raw).split(';')[0].trim().toLowerCase();
+        if (base === 'audio/mp4' || base === 'audio/x-m4a' || base === 'video/mp4') {
+          return 'audio/mp4';
+        }
+        if (base === 'audio/webm' || base === 'audio/ogg' || base === 'audio/wav') {
+          return base;
+        }
+        return 'audio/mp4';
+      }
+
+      function cleanupStream() {
+        try {
+          if (mediaStream) {
+            var tracks = mediaStream.getTracks();
+            for (var i = 0; i < tracks.length; i++) {
+              try { tracks[i].stop(); } catch (_) {}
+            }
+          }
+        } catch (_) {}
+        mediaStream = null;
+        mediaRecorder = null;
+      }
+
+      function mapMicError(err) {
+        var name = (err && err.name) ? String(err.name) : 'UnknownError';
+        if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'SecurityError') {
+          return {
+            ok: false,
+            errorCode: 'PermissionDenied',
+            errorMessage: 'Доступ к микрофону запрещён. Разрешите микрофон в Настройках iOS → Safari → Микрофон.'
+          };
+        }
+        if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+          return {
+            ok: false,
+            errorCode: 'NotFound',
+            errorMessage: 'Микрофон не найден на этом устройстве.'
+          };
+        }
+        return {
+          ok: false,
+          errorCode: name,
+          errorMessage: 'Не удалось запустить запись голоса (' + name + ').'
+        };
+      }
+
+      function startSpeechRecognition() {
+        var SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+        if (!SpeechRec) {
+          return Promise.resolve(JSON.stringify({
+            ok: false,
+            errorCode: 'NotSupported',
+            errorMessage: 'Голосовой ввод не поддерживается этим браузером. Используйте текстовый ввод.'
+          }));
+        }
+
+        try {
+          finalTranscript = '';
+          interimTranscript = '';
+          speechError = null;
+
+          recognition = new SpeechRec();
+          recognition.lang = 'ru-RU';
+          recognition.interimResults = true;
+          recognition.continuous = true;
+          recognition.maxAlternatives = 1;
+
+          recognition.onresult = function (event) {
+            var finals = '';
+            var interims = '';
+            for (var i = 0; i < event.results.length; i++) {
+              var res = event.results[i];
+              if (!res || !res[0]) continue;
+              if (res.isFinal) {
+                finals += res[0].transcript + ' ';
+              } else {
+                interims += res[0].transcript + ' ';
+              }
+            }
+            if (finals.trim()) finalTranscript = finals.trim();
+            interimTranscript = interims.trim();
+          };
+
+          recognition.onerror = function (event) {
+            var errCode = (event && event.error) ? String(event.error) : 'unknown';
+            if (errCode === 'not-allowed' || errCode === 'service-not-allowed') {
+              speechError = 'Доступ к микрофону запрещён. Разрешите микрофон в Настройках iOS → Safari → Микрофон.';
+            } else if (errCode !== 'no-speech' && errCode !== 'aborted') {
+              speechError = 'Ошибка распознавания речи (' + errCode + ').';
+            }
+          };
+
+          recognition.start();
+          activeMode = 'speech_recognition';
+          return Promise.resolve(JSON.stringify({
+            ok: true,
+            mode: 'speech_recognition',
+            mimeType: ''
+          }));
+        } catch (err) {
+          recognition = null;
+          activeMode = null;
+          return Promise.resolve(JSON.stringify(mapMicError(err)));
+        }
+      }
+
+      function startRecording(preferSpeechOnly) {
+        if (!window.isSecureContext) {
+          return Promise.resolve(JSON.stringify({
+            ok: false,
+            errorCode: 'InsecureContext',
+            errorMessage: 'Голосовой ввод доступен только по защищённому HTTPS-соединению.'
+          }));
+        }
+
+        cancelRecording();
+
+        var hasMediaRecorder = Boolean(
+          navigator.mediaDevices &&
+          typeof navigator.mediaDevices.getUserMedia === 'function' &&
+          typeof window.MediaRecorder !== 'undefined'
+        );
+
+        if (preferSpeechOnly || !hasMediaRecorder) {
+          return startSpeechRecognition();
+        }
+
+        return navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
+          mediaStream = stream;
+          audioChunks = [];
+          var picked = pickSupportedMimeType();
+          try {
+            mediaRecorder = picked
+              ? new MediaRecorder(stream, { mimeType: picked })
+              : new MediaRecorder(stream);
+            activeMimeType = normalizeMimeType(mediaRecorder.mimeType || picked || 'audio/mp4');
+          } catch (_) {
+            cleanupStream();
+            return startSpeechRecognition();
+          }
+
+          mediaRecorder.ondataavailable = function (event) {
+            if (event && event.data && event.data.size > 0) {
+              audioChunks.push(event.data);
+            }
+          };
+
+          mediaRecorder.start(250);
+          activeMode = 'media_recorder';
+          return JSON.stringify({
+            ok: true,
+            mode: 'media_recorder',
+            mimeType: activeMimeType
+          });
+        }).catch(function (err) {
+          cleanupStream();
+          var name = (err && err.name) ? String(err.name) : '';
+          // Если пользователь явно запретил микрофон — сразу показываем понятное сообщение.
+          if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'SecurityError') {
+            return JSON.stringify(mapMicError(err));
+          }
+          // Иначе пробуем резервный SpeechRecognition.
+          return startSpeechRecognition();
+        });
+      }
+
+      function stopRecording() {
+        if (activeMode === 'media_recorder' && mediaRecorder) {
+          var rec = mediaRecorder;
+          var mime = activeMimeType;
+          activeMode = null;
+
+          return new Promise(function (resolve) {
+            var settled = false;
+            function finishWithBlob() {
+              if (settled) return;
+              settled = true;
+              cleanupStream();
+              if (!audioChunks.length) {
+                resolve(JSON.stringify({
+                  ok: false,
+                  errorCode: 'EmptyAudio',
+                  errorMessage: 'Запись слишком короткая. Проговорите команду чуть дольше.'
+                }));
+                return;
+              }
+              try {
+                var blob = new Blob(audioChunks, { type: mime });
+                audioChunks = [];
+                var reader = new FileReader();
+                reader.onloadend = function () {
+                  var dataUrl = typeof reader.result === 'string' ? reader.result : '';
+                  var commaIdx = dataUrl.indexOf(',');
+                  var base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : '';
+                  if (!base64) {
+                    resolve(JSON.stringify({
+                      ok: false,
+                      errorCode: 'EncodeError',
+                      errorMessage: 'Не удалось обработать аудиозапись.'
+                    }));
+                    return;
+                  }
+                  resolve(JSON.stringify({
+                    ok: true,
+                    mode: 'audio',
+                    mimeType: normalizeMimeType(blob.type || mime),
+                    audioBase64: base64
+                  }));
+                };
+                reader.onerror = function () {
+                  resolve(JSON.stringify({
+                    ok: false,
+                    errorCode: 'ReadError',
+                    errorMessage: 'Ошибка чтения аудиозаписи.'
+                  }));
+                };
+                reader.readAsDataURL(blob);
+              } catch (_) {
+                resolve(JSON.stringify({
+                  ok: false,
+                  errorCode: 'BlobError',
+                  errorMessage: 'Не удалось сформировать аудиофайл.'
+                }));
+              }
+            }
+
+            rec.onstop = finishWithBlob;
+            try {
+              if (rec.state !== 'inactive') {
+                rec.stop();
+              } else {
+                finishWithBlob();
+              }
+            } catch (_) {
+              finishWithBlob();
+            }
+
+            setTimeout(finishWithBlob, 2500);
+          });
+        }
+
+        if (activeMode === 'speech_recognition' && recognition) {
+          var sr = recognition;
+          activeMode = null;
+          return new Promise(function (resolve) {
+            var settled = false;
+            function finishSpeech() {
+              if (settled) return;
+              settled = true;
+              recognition = null;
+              var text = (finalTranscript || interimTranscript || '').trim();
+              if (speechError && !text) {
+                resolve(JSON.stringify({
+                  ok: false,
+                  errorCode: 'SpeechError',
+                  errorMessage: speechError
+                }));
+                return;
+              }
+              if (!text) {
+                resolve(JSON.stringify({
+                  ok: false,
+                  errorCode: 'EmptySpeech',
+                  errorMessage: 'Речь не распознана. Попробуйте говорить чуть чётче.'
+                }));
+                return;
+              }
+              resolve(JSON.stringify({
+                ok: true,
+                mode: 'transcript',
+                transcript: text
+              }));
+            }
+
+            sr.onend = finishSpeech;
+            try { sr.stop(); } catch (_) { finishSpeech(); }
+            setTimeout(finishSpeech, 1200);
+          });
+        }
+
+        return Promise.resolve(JSON.stringify({
+          ok: false,
+          errorCode: 'NotRecording',
+          errorMessage: 'Запись не активна.'
+        }));
+      }
+
+      function cancelRecording() {
+        activeMode = null;
+        audioChunks = [];
+        try {
+          if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+            mediaRecorder.onstop = null;
+            mediaRecorder.stop();
+          }
+        } catch (_) {}
+        cleanupStream();
+        try {
+          if (recognition) {
+            recognition.onend = null;
+            recognition.abort();
+          }
+        } catch (_) {}
+        recognition = null;
+        finalTranscript = '';
+        interimTranscript = '';
+        speechError = null;
+      }
+
+      return {
+        startRecording: startRecording,
+        stopRecording: stopRecording,
+        cancelRecording: cancelRecording
+      };
     })();
   </script>
   <script src="flutter_bootstrap.js" async></script>

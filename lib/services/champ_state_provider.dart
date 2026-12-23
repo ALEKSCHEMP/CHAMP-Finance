@@ -9,6 +9,12 @@ import 'gemini_ai_service.dart';
 import 'rates_service.dart';
 import 'remote_vault_service.dart';
 import 'storage_service.dart';
+import 'voice_recorder_bridge.dart';
+
+/// Провайдер моста голосовой записи (Web MediaRecorder / SpeechRecognition).
+final voiceRecorderBridgeProvider = Provider<VoiceRecorderBridge>((ref) {
+  return const VoiceRecorderBridge();
+});
 
 /// Провайдер локального хранилища; переопределяется в `main.dart` и тестах.
 final storageServiceProvider = Provider<StorageService>((ref) {
@@ -474,8 +480,10 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
 
     if (shouldApplyRemote) {
       _remotePushDebounce?.cancel();
-      state = remoteEnvelope.data;
-      await storage.saveState(remoteEnvelope.data);
+      final migratedRemote =
+          StorageService.migrateAccounts(remoteEnvelope.data);
+      state = migratedRemote;
+      await storage.saveState(migratedRemote);
       await storage.saveLocalUpdatedAt(remoteEnvelope.updatedAt);
 
       syncNotifier.setResult(

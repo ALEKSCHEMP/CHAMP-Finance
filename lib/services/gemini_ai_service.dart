@@ -86,19 +86,27 @@ class GeminiParsedTransaction {
   }
 }
 
-/// Результат разбора текста или изображения (чека / банковской выписки).
+/// Результат разбора текста, аудиозаписи или изображения (чека / банковской выписки).
 class AiParseResult {
   const AiParseResult({
     required this.transactions,
     required this.usedGemini,
     this.fallbackReason,
     this.documentKind = ReceiptDocumentKind.unknown,
+    this.transcript,
+    this.usedModel,
   });
 
   final List<GeminiParsedTransaction> transactions;
   final bool usedGemini;
   final String? fallbackReason;
   final ReceiptDocumentKind documentKind;
+
+  /// Расшифровка голосовой команды (заполняется при анализе аудио через Gemini).
+  final String? transcript;
+
+  /// Фактически использованная модель Gemini (например `gemini-2.5-flash`).
+  final String? usedModel;
 
   bool get isEmpty => transactions.isEmpty;
   bool get isNotEmpty => transactions.isNotEmpty;
@@ -119,9 +127,10 @@ class AiConnectionCheckResult {
 ///
 /// Поддерживает:
 /// 1. Разбор одной или нескольких транзакций из естественного языка (`parseNaturalLanguageTransactions`).
-/// 2. Мультимодальный анализ товарных чеков (с группировкой по подразделам) и скриншотов
-///    банковских выписок (`parseReceiptImage`) с учетом пользовательских разделов и подразделов.
-/// 3. Бесшовный автоматический откат на локальный `SmartInputParser` при отсутствии ключа или сети.
+/// 2. Мультимодальный анализ фото чеков и скриншотов мобильного банкинга (`parseReceiptImage`)
+///    с автоматическим фолбэком модели через `GET /v1beta/models` при HTTP 404/400.
+/// 3. Прямой AI-разбор голосовых записей (`parseVoiceAudio`) с возвратом расшифровки и транзакций.
+/// 4. Бесшовный автоматический откат на локальный `SmartInputParser` при отсутствии ключа или сети.
 class GeminiAiService {
   GeminiAiService({
     http.Client? httpClient,
@@ -136,9 +145,41 @@ class GeminiAiService {
 
   static const String modelName = 'gemini-2.5-flash';
 
-  static final Uri generateContentUri = Uri.parse(
-    'https://generativelanguage.googleapis.com/v1beta/models/$modelName:generateContent',
-  );
+  /// Приоритетный список моделей для авто-фолбэка при получении HTTP 404/400.
+  static const List<String> fallbackModelPriority = <String>[
+    'gemini-2.5-flash',
+    'gemini-2.5-pro',
+    'gemini-2.0-flash',
+    'gemini-2.0-flash-lite',
+    'gemini-1.5-flash',
+  ];
+
+  static final Uri generateContentUri = buildGenerateContentUri(modelName);
+
+  /// Кэшированная подтверждённая рабочая модель в рамках сессии.
+  String _activeModel = modelName;
+
+  /// Текущая активная модель Gemini (может автоматически обновиться при фолбэке).
+  String get activeModel => _activeModel;
+
+  /// Формирует эндпоинт `generateContent` для заданной модели (с `?key=` при передаче ключа).
+  static Uri buildGenerateContentUri(String model, {String? apiKey}) {
+    final cleanModel = model.replaceFirst(RegExp(r'^models/'), '').trim();
+    final base =
+        'https://generativelanguage.googleapis.com/v1beta/models/$cleanModel:generateContent';
+    final trimmedKey = (apiKey ?? '').trim();
+    if (trimmedKey.isEmpty) {
+      return Uri.parse(base);
+    }
+    return Uri.parse('$base?key=${Uri.encodeQueryComponent(trimmedKey)}');
+  }
+
+  /// Формирует эндпоинт списка доступных моделей `GET /v1beta/models?key=...`.
+  static Uri buildListModelsUri(String apiKey) {
+    return Uri.parse(
+      'https://generativelanguage.googleapis.com/v1beta/models?key=${Uri.encodeQueryComponent(apiKey.trim())}',
+    );
+  }
 
   String _resolveApiKey([String? overrideKey]) {
     if (overrideKey != null) return overrideKey.trim();
@@ -148,6 +189,159 @@ class GeminiAiService {
 
   /// Проверяет, задан ли пользовательский API-ключ Gemini.
   bool get hasApiKey => _resolveApiKey().isNotEmpty;
+
+  /// Выполняет POST к `generateContent` для активной модели; если сервер вернул
+  /// HTTP 404 или 400 (устаревшее/недоступное имя модели), автоматически запрашивает
+  /// `GET /v1beta/models`, выбирает первую доступную модель по приоритету
+  /// (`gemini-2.5-flash` -> `gemini-2.5-pro` -> `gemini-2.0-flash`) и повторяет запрос.
+  Future<({http.Response response, String model})> _postWithModelFallback({
+    required Map<String, dynamic> body,
+    required String apiKey,
+    required Duration timeout,
+  }) async {
+    final encodedBody = jsonEncode(body);
+    const headers = <String, String>{
+      'Content-Type': 'application/json',
+    };
+
+    var currentModel = _activeModel;
+    var response = await _client
+        .post(
+          buildGenerateContentUri(currentModel, apiKey: apiKey),
+          headers: headers,
+          body: encodedBody,
+        )
+        .timeout(timeout);
+
+    if (response.statusCode == 200) {
+      return (response: response, model: currentModel);
+    }
+
+    if (response.statusCode == 404 || response.statusCode == 400) {
+      final discovered = await _discoverFallbackModel(
+        apiKey: apiKey,
+        failedModel: currentModel,
+        timeout: timeout,
+      );
+      if (discovered != null && discovered.isNotEmpty) {
+        currentModel = discovered;
+        _activeModel = discovered;
+        response = await _client
+            .post(
+              buildGenerateContentUri(currentModel, apiKey: apiKey),
+              headers: headers,
+              body: encodedBody,
+            )
+            .timeout(timeout);
+        if (response.statusCode == 200) {
+          return (response: response, model: currentModel);
+        }
+      }
+
+      // Если API отклонил строгий responseSchema (HTTP 400), повторяем с responseMimeType JSON без схемы.
+      if (response.statusCode == 400 && body['generationConfig'] is Map) {
+        final relaxedGenConfig = Map<String, dynamic>.from(
+          body['generationConfig'] as Map<String, dynamic>,
+        )..remove('responseSchema');
+        final relaxedBody = <String, dynamic>{
+          ...body,
+          'generationConfig': relaxedGenConfig,
+        };
+        final retryResponse = await _client
+            .post(
+              buildGenerateContentUri(currentModel, apiKey: apiKey),
+              headers: headers,
+              body: jsonEncode(relaxedBody),
+            )
+            .timeout(timeout);
+        return (response: retryResponse, model: currentModel);
+      }
+    }
+
+    return (response: response, model: currentModel);
+  }
+
+  /// Запрашивает `GET /v1beta/models?key=...` и выбирает лучшую доступную модель
+  /// с поддержкой `generateContent` по приоритету (`gemini-2.5-flash` -> `gemini-2.5-pro` -> `gemini-2.0-flash`).
+  Future<String?> _discoverFallbackModel({
+    required String apiKey,
+    required String failedModel,
+    required Duration timeout,
+  }) async {
+    try {
+      final res = await _client
+          .get(buildListModelsUri(apiKey))
+          .timeout(timeout);
+      if (res.statusCode != 200) return null;
+      final bodyText = utf8.decode(res.bodyBytes, allowMalformed: true);
+      return selectBestAvailableModel(
+        bodyText,
+        excludeModel: failedModel,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Выбирает оптимальную модель из ответа `GET /v1beta/models` по приоритету.
+  static String? selectBestAvailableModel(
+    String rawModelsJson, {
+    String? excludeModel,
+  }) {
+    try {
+      final decoded = jsonDecode(rawModelsJson);
+      if (decoded is! Map<String, dynamic>) return null;
+      final rawModels = decoded['models'];
+      if (rawModels is! List<dynamic>) return null;
+
+      final normalizedExclude =
+          (excludeModel ?? '').replaceFirst(RegExp(r'^models/'), '').trim();
+      final available = <String>[];
+
+      for (final item in rawModels) {
+        if (item is! Map<String, dynamic>) continue;
+        final rawName = (item['name'] as String? ?? '').trim();
+        if (rawName.isEmpty) continue;
+        final methods = item['supportedGenerationMethods'];
+        final supportsGenerate = methods is List<dynamic> &&
+            methods.any((m) => m.toString() == 'generateContent');
+        if (!supportsGenerate) continue;
+        final shortName = rawName.replaceFirst(RegExp(r'^models/'), '').trim();
+        if (shortName.isNotEmpty) {
+          available.add(shortName);
+        }
+      }
+
+      if (available.isEmpty) return null;
+
+      // 1. Сначала ищем точное или префиксное совпадение по приоритетному списку (исключая упавшую).
+      for (final preferred in fallbackModelPriority) {
+        for (final candidate in available) {
+          if (candidate == normalizedExclude) continue;
+          if (candidate == preferred || candidate.startsWith('$preferred-')) {
+            return candidate;
+          }
+        }
+      }
+
+      // 2. Любая доступная модель Gemini с generateContent, отличная от упавшей.
+      for (final candidate in available) {
+        if (candidate == normalizedExclude) continue;
+        if (candidate.startsWith('gemini-')) {
+          return candidate;
+        }
+      }
+
+      // 3. Если других нет, возвращаем первую из приоритетных (даже если совпадала).
+      for (final preferred in fallbackModelPriority) {
+        if (available.contains(preferred)) return preferred;
+      }
+
+      return available.first;
+    } catch (_) {
+      return null;
+    }
+  }
 
   /// Извлекает одну или несколько транзакций из текстовой фразы пользователя.
   /// При отсутствии API-ключа или сбое сети автоматически откатывается на `SmartInputParser`.
@@ -180,26 +374,22 @@ class GeminiAiService {
         accounts,
         categoryTree: categoryTree,
       );
-      final response = await _client
-          .post(
-            generateContentUri,
-            headers: <String, String>{
-              'Content-Type': 'application/json',
-              'x-goog-api-key': apiKey,
-            },
-            body: jsonEncode(body),
-          )
-          .timeout(timeout);
+      final call = await _postWithModelFallback(
+        body: body,
+        apiKey: apiKey,
+        timeout: timeout,
+      );
 
-      if (response.statusCode != 200) {
+      if (call.response.statusCode != 200) {
         return _fallbackLocalParse(
           trimmed,
           accounts,
-          reason: 'Gemini API вернул код ${response.statusCode}',
+          reason: 'Gemini API вернул код ${call.response.statusCode}',
         );
       }
 
-      final bodyText = utf8.decode(response.bodyBytes, allowMalformed: true);
+      final bodyText =
+          utf8.decode(call.response.bodyBytes, allowMalformed: true);
       final parsed = parseTransactionsResponseJson(
         bodyText,
         accounts,
@@ -213,7 +403,11 @@ class GeminiAiService {
         );
       }
 
-      return AiParseResult(transactions: parsed, usedGemini: true);
+      return AiParseResult(
+        transactions: parsed,
+        usedGemini: true,
+        usedModel: call.model,
+      );
     } catch (_) {
       return _fallbackLocalParse(
         trimmed,
@@ -223,8 +417,111 @@ class GeminiAiService {
     }
   }
 
-  /// Мультимодально анализирует фото товарного чека или скриншот банковской выписки
-  /// через Gemini Vision (`gemini-2.5-flash`) с разбивкой по разделам и подразделам.
+  /// Прямой AI-разбор голосовой записи (аудио base64) через `gemini-2.5-flash`:
+  /// распознаёт русскую/украинскую речь, возвращает расшифровку (`transcript`)
+  /// и структурированный массив транзакций с маппингом на счета пользователя.
+  Future<AiParseResult> parseVoiceAudio(
+    Uint8List audioBytes,
+    String mimeType,
+    List<Account> accounts, {
+    Map<String, List<String>>? categoryTree,
+    Duration timeout = const Duration(seconds: 25),
+  }) async {
+    if (audioBytes.isEmpty) {
+      return const AiParseResult(
+        transactions: <GeminiParsedTransaction>[],
+        usedGemini: false,
+        fallbackReason: 'Аудиозапись пуста. Попробуйте сказать фразу ещё раз.',
+      );
+    }
+
+    final apiKey = _resolveApiKey();
+    if (apiKey.isEmpty) {
+      return const AiParseResult(
+        transactions: <GeminiParsedTransaction>[],
+        usedGemini: false,
+        fallbackReason:
+            'Для прямого AI-разбора голоса укажите API-ключ Gemini в настройках AI',
+      );
+    }
+
+    try {
+      final body = buildVoiceRequestBody(
+        audioBytes,
+        mimeType,
+        accounts,
+        categoryTree: categoryTree,
+      );
+      final call = await _postWithModelFallback(
+        body: body,
+        apiKey: apiKey,
+        timeout: timeout,
+      );
+
+      if (call.response.statusCode != 200) {
+        return AiParseResult(
+          transactions: const <GeminiParsedTransaction>[],
+          usedGemini: false,
+          fallbackReason:
+              'Gemini Audio недоступен (HTTP ${call.response.statusCode})',
+        );
+      }
+
+      final bodyText =
+          utf8.decode(call.response.bodyBytes, allowMalformed: true);
+      final parsedVoice = parseVoiceResponseJson(
+        bodyText,
+        accounts,
+        categoryTree: categoryTree,
+      );
+
+      if (parsedVoice.transactions.isEmpty &&
+          (parsedVoice.transcript != null &&
+              parsedVoice.transcript!.trim().isNotEmpty)) {
+        // Если модель вернула расшифровку, но не собрала массив — пробуем локальный парсер.
+        final localFallback = _fallbackLocalParse(
+          parsedVoice.transcript!,
+          accounts,
+          reason: 'Операции извлечены локально из расшифровки речи',
+        );
+        return AiParseResult(
+          transactions: localFallback.transactions,
+          usedGemini: false,
+          transcript: parsedVoice.transcript,
+          usedModel: call.model,
+          fallbackReason: localFallback.isEmpty
+              ? 'Не удалось распознать сумму в фразе: «${parsedVoice.transcript}»'
+              : null,
+        );
+      }
+
+      if (parsedVoice.transactions.isEmpty) {
+        return AiParseResult(
+          transactions: const <GeminiParsedTransaction>[],
+          usedGemini: false,
+          transcript: parsedVoice.transcript,
+          fallbackReason:
+              'Не удалось распознать транзакцию в голосовой записи. Назовите сумму и покупку.',
+        );
+      }
+
+      return AiParseResult(
+        transactions: parsedVoice.transactions,
+        usedGemini: true,
+        transcript: parsedVoice.transcript,
+        usedModel: call.model,
+      );
+    } catch (_) {
+      return const AiParseResult(
+        transactions: <GeminiParsedTransaction>[],
+        usedGemini: false,
+        fallbackReason: 'Ошибка сети при отправке голоса в Gemini AI',
+      );
+    }
+  }
+
+  /// Мультимодально анализирует фото товарного чека или скриншот мобильного банкинга
+  /// (Monobank, Приват24, WhiteBIT) через `gemini-2.5-flash` с авто-фолбэком модели при HTTP 404/400.
   Future<AiParseResult> parseReceiptImage(
     Uint8List imageBytes,
     String mimeType,
@@ -257,27 +554,23 @@ class GeminiAiService {
         accounts,
         categoryTree: categoryTree,
       );
-      final response = await _client
-          .post(
-            generateContentUri,
-            headers: <String, String>{
-              'Content-Type': 'application/json',
-              'x-goog-api-key': apiKey,
-            },
-            body: jsonEncode(body),
-          )
-          .timeout(timeout);
+      final call = await _postWithModelFallback(
+        body: body,
+        apiKey: apiKey,
+        timeout: timeout,
+      );
 
-      if (response.statusCode != 200) {
+      if (call.response.statusCode != 200) {
         return AiParseResult(
           transactions: const <GeminiParsedTransaction>[],
           usedGemini: false,
           fallbackReason:
-              'Gemini Vision недоступен (HTTP ${response.statusCode})',
+              'Gemini Vision недоступен (HTTP ${call.response.statusCode})',
         );
       }
 
-      final bodyText = utf8.decode(response.bodyBytes, allowMalformed: true);
+      final bodyText =
+          utf8.decode(call.response.bodyBytes, allowMalformed: true);
       final parsedDoc = parseReceiptDocumentResponseJson(
         bodyText,
         accounts,
@@ -296,6 +589,7 @@ class GeminiAiService {
         transactions: parsedDoc.transactions,
         usedGemini: true,
         documentKind: parsedDoc.documentKind,
+        usedModel: call.model,
       );
     } catch (_) {
       return const AiParseResult(
@@ -306,7 +600,7 @@ class GeminiAiService {
     }
   }
 
-  /// Проверяет работоспособность указанного API-ключа Gemini.
+  /// Проверяет работоспособность указанного API-ключа Gemini (с поддержкой авто-фолбэка модели).
   Future<AiConnectionCheckResult> testConnection(
     String apiKey, {
     Duration timeout = const Duration(seconds: 10),
@@ -320,46 +614,43 @@ class GeminiAiService {
     }
 
     try {
-      final response = await _client
-          .post(
-            generateContentUri,
-            headers: <String, String>{
-              'Content-Type': 'application/json',
-              'x-goog-api-key': trimmed,
-            },
-            body: jsonEncode(<String, dynamic>{
-              'contents': <Map<String, dynamic>>[
-                <String, dynamic>{
-                  'parts': <Map<String, dynamic>>[
-                    <String, dynamic>{'text': 'Ответь одним словом: OK'},
-                  ],
-                },
+      final call = await _postWithModelFallback(
+        body: <String, dynamic>{
+          'contents': <Map<String, dynamic>>[
+            <String, dynamic>{
+              'parts': <Map<String, dynamic>>[
+                <String, dynamic>{'text': 'Ответь одним словом: OK'},
               ],
-              'generationConfig': <String, dynamic>{
-                'maxOutputTokens': 8,
-                'temperature': 0.0,
-              },
-            }),
-          )
-          .timeout(timeout);
+            },
+          ],
+          'generationConfig': <String, dynamic>{
+            'maxOutputTokens': 8,
+            'temperature': 0.0,
+          },
+        },
+        apiKey: trimmed,
+        timeout: timeout,
+      );
 
-      if (response.statusCode == 200) {
-        return const AiConnectionCheckResult(
+      if (call.response.statusCode == 200) {
+        return AiConnectionCheckResult(
           ok: true,
-          message: 'Подключение к Gemini 2.5 Flash успешно установлено',
+          message: 'Подключение к ${call.model} успешно установлено',
         );
       }
-      if (response.statusCode == 400 ||
-          response.statusCode == 401 ||
-          response.statusCode == 403) {
+      if (call.response.statusCode == 400 ||
+          call.response.statusCode == 401 ||
+          call.response.statusCode == 403) {
         return AiConnectionCheckResult(
           ok: false,
-          message: 'Ключ отклонен API Gemini (HTTP ${response.statusCode})',
+          message:
+              'Ключ отклонен API Gemini (HTTP ${call.response.statusCode})',
         );
       }
       return AiConnectionCheckResult(
         ok: false,
-        message: 'Сервер Gemini ответил ошибкой HTTP ${response.statusCode}',
+        message:
+            'Сервер Gemini ответил ошибкой HTTP ${call.response.statusCode}',
       );
     } catch (_) {
       return const AiConnectionCheckResult(
@@ -367,6 +658,42 @@ class GeminiAiService {
         message: 'Не удалось подключиться к Gemini API. Проверьте интернет.',
       );
     }
+  }
+
+  /// Разбирает JSON-ответ Gemini Audio: извлекает расшифровку (`transcript`) и транзакции.
+  static ({
+    String? transcript,
+    List<GeminiParsedTransaction> transactions,
+  }) parseVoiceResponseJson(
+    String rawResponseBody,
+    List<Account> accounts, {
+    Map<String, List<String>>? categoryTree,
+  }) {
+    final structuredJson = _extractStructuredJsonText(rawResponseBody);
+    if (structuredJson == null) {
+      return (
+        transcript: null,
+        transactions: const <GeminiParsedTransaction>[],
+      );
+    }
+
+    final decoded = jsonDecode(structuredJson);
+    String? transcript;
+    if (decoded is Map<String, dynamic>) {
+      final rawText = (decoded['transcript'] as String?) ??
+          (decoded['text'] as String?) ??
+          (decoded['speech'] as String?);
+      if (rawText != null && rawText.trim().isNotEmpty) {
+        transcript = rawText.trim();
+      }
+    }
+
+    final txs = parseTransactionsResponseJson(
+      rawResponseBody,
+      accounts,
+      categoryTree: categoryTree,
+    );
+    return (transcript: transcript, transactions: txs);
   }
 
   /// Разбирает полный JSON-ответ Gemini API с одной или несколькими транзакциями.
@@ -454,10 +781,11 @@ class GeminiAiService {
     if (decoded is Map<String, dynamic>) {
       final kind = ReceiptDocumentKind.fromRaw(
         (decoded['documentType'] as String?) ??
-            (decoded['document_type'] as String?),
+            (decoded['document_type'] as String?) ??
+            (decoded['documentKind'] as String?),
       );
 
-      // 2. Новый структурированный формат: {documentType, items: [...]} или {transactions: [...]}
+      // 2. Структурированный формат: {documentType, items: [...]} или {transactions: [...]}
       final listRaw = decoded['items'] ?? decoded['transactions'];
       if (listRaw is List<dynamic>) {
         final result = <GeminiParsedTransaction>[];
@@ -745,6 +1073,26 @@ class GeminiAiService {
     return lines.join('\n');
   }
 
+  /// Правила синонимов ПриватБанка и остальных карт для системных промптов Gemini.
+  static const String _accountSynonymsPromptRules = '''
+Правила сопоставления счетов (строго соблюдай):
+- «приват выплат», «карта для выплат», «для выплат», «дебетовая приват», «зарплатная приват» -> accountId="privat_payout" («ПриватБанк • Для выплат»).
+- «приват кредитка», «универсальная», «с кредитной приват», «кредитка приват» -> accountId="privat_credit" («ПриватБанк Универсальная»).
+- Если сказано просто «приват» / «приватбанк» без упоминания кредита или конверта -> по умолчанию используй дебетовую accountId="privat_payout" («ПриватБанк • Для выплат»).
+- «конверт» / «копилка» -> accountId="privat_envelope" («ПриватБанк Конверт»).
+- «моно черная» / «моно блэк» / просто «моно» -> accountId="mono_black" («Monobank Black»).
+- «моно белая» / «белая карта» -> accountId="mono_white" («Monobank White»).
+- «наличные» / «нал» / «кеш» -> accountId="cash_uah" (для UAH) или accountId="cash_eur" (для EUR).
+- «whitebit» / «вайтбит» / «usdt» / «крипта» -> accountId="whitebit_usdt" («WhiteBIT USDT»).
+''';
+
+  static Account? _findAccountById(List<Account> accounts, String id) {
+    for (final acc in accounts) {
+      if (acc.id == id) return acc;
+    }
+    return null;
+  }
+
   static Account _resolveAccount({
     required String? hint,
     required ChampCurrency currency,
@@ -770,7 +1118,32 @@ class GeminiAiService {
           return acc;
         }
       }
-      // 2. Частичное совпадение по названию счета или банка.
+
+      // 2. Точные синонимы ПриватБанка: разделяем «Для выплат» (дебетовая) и «Универсальная» (кредитка).
+      final mentionsPrivat = RegExp(r'(приват|privat)').hasMatch(normalized);
+      if (RegExp(r'(выплат|виплат|зарплат|дебетов)').hasMatch(normalized) &&
+          (mentionsPrivat ||
+              RegExp(r'(выплат|виплат)').hasMatch(normalized))) {
+        final payout = _findAccountById(accounts, 'privat_payout');
+        if (payout != null) return payout;
+      }
+      if (RegExp(r'(универсальн|універсальн|кредит)').hasMatch(normalized)) {
+        final credit = _findAccountById(accounts, 'privat_credit');
+        if (credit != null) return credit;
+      }
+      if (RegExp(r'(конверт|копилк)').hasMatch(normalized)) {
+        final envelope = _findAccountById(accounts, 'privat_envelope');
+        if (envelope != null) return envelope;
+      }
+      if (mentionsPrivat) {
+        // Просто «приват» без уточнения -> дебетовая «ПриватБанк • Для выплат» (если есть в списке).
+        final payout = _findAccountById(accounts, 'privat_payout');
+        if (payout != null) return payout;
+        final credit = _findAccountById(accounts, 'privat_credit');
+        if (credit != null) return credit;
+      }
+
+      // 3. Частичное совпадение по названию счета или банка.
       for (final acc in accounts) {
         final nameLower = acc.name.toLowerCase();
         final bankLower = acc.bank.toLowerCase();
@@ -782,12 +1155,12 @@ class GeminiAiService {
       }
     }
 
-    // 3. Подбор по валюте (например EUR -> Наличные EUR, USDT -> WhiteBIT USDT).
+    // 4. Подбор по валюте (например EUR -> Наличные EUR, USDT -> WhiteBIT USDT).
     for (final acc in accounts) {
       if (acc.currency == currency) return acc;
     }
 
-    // 4. Счет по умолчанию.
+    // 5. Счет по умолчанию.
     return accounts.firstWhere(
       (a) => a.id == 'mono_black',
       orElse: () => accounts.first,
@@ -862,7 +1235,8 @@ $categoriesDesc
 
 Категории доходов: ${kIncomeCategories.join(', ')}.
 
-Правила:
+$_accountSynonymsPromptRules
+Дополнительные правила:
 - Если во фразе несколько трат/доходов/переводов (например «Кофе 125 грн моно черная и такси 210 грн приват»), верни каждую операцию отдельным элементом массива transactions.
 - Для расходов подбирай раздел (category) и подраздел (subCategory) в первую очередь из дерева пользователя; если подходящего подраздела нет, предложи лаконичный новый подраздел на русском языке.
 - Выбирай accountId строго из списка доступных счетов. Если счет не указан явно, используй mono_black для UAH, cash_eur для EUR, whitebit_usdt для USDT.
@@ -927,8 +1301,107 @@ $categoriesDesc
     };
   }
 
+  /// Формирует тело мультимодального аудио-запроса для `gemini-2.5-flash`
+  /// (`inlineData: { mimeType, data }`) с расшифровкой речи и извлечением транзакций.
+  static Map<String, dynamic> buildVoiceRequestBody(
+    Uint8List audioBytes,
+    String mimeType,
+    List<Account> accounts, {
+    Map<String, List<String>>? categoryTree,
+  }) {
+    final today = MoneyFormatter.formatIsoDate(DateTime.now());
+    final accountsDesc = accounts
+        .map(
+          (a) =>
+              'id="${a.id}", name="${a.name}", bank="${a.bank}", currency="${a.currency.code}", type="${a.type.name}"',
+        )
+        .join('\n');
+    final categoriesDesc = _formatCategoryTreeForPrompt(categoryTree);
+
+    final prompt = '''
+Ты голосовой финансовый AI-ассистент приложения CHAMP Finance.
+Прослушай прикреплённую голосовую команду пользователя на русском или украинском языке:
+1) В поле `transcript` верни точную и аккуратную текстовую расшифровку сказанного пользователем.
+2) В массив `transactions` извлеки ВСЕ финансовые операции (расходы, доходы, переводы), упомянутые в речи.
+Сегодняшняя дата: $today.
+
+Доступные счета пользователя:
+$accountsDesc
+
+Дерево разделов и подразделов расходов пользователя:
+$categoriesDesc
+
+Категории доходов: ${kIncomeCategories.join(', ')}.
+
+$_accountSynonymsPromptRules
+Дополнительные правила:
+- Выбирай accountId строго из списка счетов пользователя. Если счёт не назван, используй mono_black для UAH, cash_eur для EUR, whitebit_usdt для USDT.
+- Подбирай category и subCategory из дерева пользователя; при необходимости создай лаконичный новый подраздел.
+- Валюта строго одна из: UAH, USD, EUR, USDT. Тип строго один из: expense, income, transfer.
+''';
+
+    return <String, dynamic>{
+      'contents': <Map<String, dynamic>>[
+        <String, dynamic>{
+          'parts': <Map<String, dynamic>>[
+            <String, dynamic>{'text': prompt},
+            <String, dynamic>{
+              'inlineData': <String, dynamic>{
+                'mimeType': mimeType,
+                'data': base64Encode(audioBytes),
+              },
+            },
+          ],
+        },
+      ],
+      'generationConfig': <String, dynamic>{
+        'temperature': 0.1,
+        'responseMimeType': 'application/json',
+        'responseSchema': <String, dynamic>{
+          'type': 'OBJECT',
+          'properties': <String, dynamic>{
+            'transcript': <String, dynamic>{'type': 'STRING'},
+            'transactions': <String, dynamic>{
+              'type': 'ARRAY',
+              'items': <String, dynamic>{
+                'type': 'OBJECT',
+                'properties': <String, dynamic>{
+                  'amount': <String, dynamic>{'type': 'NUMBER'},
+                  'currency': <String, dynamic>{
+                    'type': 'STRING',
+                    'enum': <String>['UAH', 'USD', 'EUR', 'USDT'],
+                  },
+                  'type': <String, dynamic>{
+                    'type': 'STRING',
+                    'enum': <String>['expense', 'income', 'transfer'],
+                  },
+                  'category': <String, dynamic>{'type': 'STRING'},
+                  'subCategory': <String, dynamic>{'type': 'STRING'},
+                  'accountId': <String, dynamic>{'type': 'STRING'},
+                  'accountName': <String, dynamic>{'type': 'STRING'},
+                  'toAccountId': <String, dynamic>{'type': 'STRING'},
+                  'description': <String, dynamic>{'type': 'STRING'},
+                  'date': <String, dynamic>{'type': 'STRING'},
+                },
+                'required': <String>[
+                  'amount',
+                  'currency',
+                  'type',
+                  'category',
+                  'accountName',
+                  'description',
+                ],
+              },
+            },
+          },
+          'required': <String>['transcript', 'transactions'],
+        },
+      },
+    };
+  }
+
   /// Формирует тело мультимодального запроса в Gemini Vision (`gemini-2.5-flash`)
-  /// для распознавания фото товарных чеков (с группировкой по подразделам) и скриншотов выписок.
+  /// для распознавания фото бумажных чеков и скриншотов мобильного банкинга (Monobank, Приват24, WhiteBIT).
   static Map<String, dynamic> buildReceiptRequestBody(
     Uint8List imageBytes,
     String mimeType,
@@ -937,7 +1410,10 @@ $categoriesDesc
   }) {
     final today = MoneyFormatter.formatIsoDate(DateTime.now());
     final accountsDesc = accounts
-        .map((a) => 'id="${a.id}", name="${a.name}", currency="${a.currency.code}"')
+        .map(
+          (a) =>
+              'id="${a.id}", name="${a.name}", bank="${a.bank}", currency="${a.currency.code}", type="${a.type.name}"',
+        )
         .join('\n');
     final categoriesDesc = _formatCategoryTreeForPrompt(categoryTree);
 
@@ -952,17 +1428,18 @@ $accountsDesc
 Текущие разделы и подразделы расходов пользователя:
 $categoriesDesc
 
+$_accountSynonymsPromptRules
 Инструкции по типу документа:
 1. Определи тип изображения (`documentType`):
-   - `receipt` — если это фото/скан товарного или фискального чека (супермаркет, аптека, кофейня, АЗС и т.д.).
+   - `receipt` — если это фото/скан бумажного или электронного товарного/фискального чека (супермаркет, аптека, кофейня, АЗС и т.д.).
      В этом случае разбери товарные позиции чека и СГРУППИРУЙ однородные товары по подразделам внутри раздела (например: «Продукты» -> «Мясо и птица», «Продукты» -> «Кофе и напитки», «Продукты» -> «Молочные продукты»), учитывая скидки так, чтобы сумма групп соответствовала итогу чека. В поле `title` укажи краткое название магазина и группы товаров (например: «Сільпо: курица, говядина»).
-   - `bank_statement` — если это скриншот банковской выписки / истории операций (Monobank, ПриватБанк, Revolut и др.).
-     В этом случае извлеки КАЖДУЮ расходную операцию отдельной записью: дату (`YYYY-MM-DD`), сумму (положительным числом), валюту (`UAH`/`USD`/`EUR`/`USDT`), название мерчанта/операции (`title`), раздел (`category`) и подраздел (`subCategory`). Входящие пополнения и заголовки интерфейса не включай.
+   - `bank_statement` — если это скриншот мобильного банкинга / выписки (Monobank, Приват24, WhiteBIT, Revolut и др.).
+     В этом случае извлеки КАЖДУЮ расходную операцию отдельной записью: дату (`YYYY-MM-DD`), сумму (положительным числом), валюту (`UAH`/`USD`/`EUR`/`USDT`), название мерчанта/операции (`title`), раздел (`category`), подраздел (`subCategory`) и подходящую карту/счёт (`accountId`). Входящие пополнения и заголовки интерфейса не включай.
 
 Правила категоризации:
 - В первую очередь используй существующие разделы и подразделы пользователя из списка выше.
 - Если среди существующих нет подходящего подраздела, создай новый лаконичный и логичный подраздел на русском языке (1–3 слова).
-- Если на изображении виден банк/карта (например Monobank Black или ПриватБанк), подбери подходящий `accountId` из списка счетов, иначе `mono_black` для UAH.
+- Если на скриншоте виден конкретный банк/карта (Monobank Black/White, Приват24 «Для выплат» или «Универсальная», WhiteBIT), обязательно подбери точный `accountId` из списка счетов.
 - Дату приводи строго к формату `YYYY-MM-DD`; если год не указан, используй текущий год из сегодняшней даты ($today).
 ''';
 
@@ -972,8 +1449,8 @@ $categoriesDesc
           'parts': <Map<String, dynamic>>[
             <String, dynamic>{'text': prompt},
             <String, dynamic>{
-              'inline_data': <String, dynamic>{
-                'mime_type': mimeType,
+              'inlineData': <String, dynamic>{
+                'mimeType': mimeType,
                 'data': base64Encode(imageBytes),
               },
             },

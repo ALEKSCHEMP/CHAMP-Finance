@@ -78,11 +78,22 @@ class SmartInputParser {
       detectedCurrency = ChampCurrency.uah;
     }
 
-    // 4. Detect target/source account
+    // 4. Определение счёта списания / зачисления
     var accountId = 'mono_black';
     final hasWhiteBit =
         RegExp(r'(whitebit|вайтбит|бирж)', caseSensitive: false)
             .hasMatch(lower);
+    final hasPrivat =
+        RegExp(r'(приват|privat)', caseSensitive: false).hasMatch(lower);
+    final hasCreditKeyword = RegExp(
+      r'(кредитк|кредитн|кредит|универсальн|універсальн)',
+      caseSensitive: false,
+    ).hasMatch(lower);
+    final hasPayoutKeyword = RegExp(
+      r'(выплат|виплат|дебетов|зарплатн)',
+      caseSensitive: false,
+    ).hasMatch(lower);
+
     if (RegExp(r'(бел|біл|white)', caseSensitive: false).hasMatch(lower) &&
         !hasWhiteBit) {
       accountId = 'mono_white';
@@ -92,10 +103,17 @@ class SmartInputParser {
     } else if (RegExp(r'(конверт|копилка)', caseSensitive: false)
         .hasMatch(lower)) {
       accountId = 'privat_envelope';
-    } else if (RegExp(r'(приват|privat|кредит|универсальн)',
-            caseSensitive: false)
-        .hasMatch(lower)) {
+    } else if (hasPayoutKeyword &&
+        (hasPrivat ||
+            RegExp(r'(выплат|виплат)', caseSensitive: false).hasMatch(lower))) {
+      // «приват выплат», «карта для выплат», «дебетовая приват», «зарплатная приват»
+      accountId = 'privat_payout';
+    } else if (hasCreditKeyword) {
+      // «приват кредитка», «универсальная», «с кредитной приват»
       accountId = 'privat_credit';
+    } else if (hasPrivat) {
+      // Просто «приват» без упоминания кредита -> дебетовая «ПриватБанк • Для выплат»
+      accountId = 'privat_payout';
     } else if (hasWhiteBit ||
         RegExp(r'(крипт|usdt)', caseSensitive: false).hasMatch(lower)) {
       accountId = 'whitebit_usdt';

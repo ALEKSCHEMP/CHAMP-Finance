@@ -22,26 +22,33 @@ void main() {
     SharedPreferences.setMockInitialValues(<String, Object>{});
   });
 
-  group('StorageService и 7 предзаполненных UA-счетов', () {
-    test('загружает 7 счетов и точно рассчитывает Net Worth с учетом кредитного лимита',
+  group('StorageService и 8 предзаполненных UA-счетов', () {
+    test('загружает 8 счетов (включая ПриватБанк • Для выплат) и точно рассчитывает Net Worth с учетом кредитного лимита',
         () async {
       final prefs = await SharedPreferences.getInstance();
       final storage = StorageService(prefs);
       final state = storage.loadState();
 
-      expect(state.accounts.length, 7);
+      expect(state.accounts.length, 8);
       expect(
         state.accounts.map((a) => a.id).toList(),
         <String>[
           'mono_black',
           'mono_white',
           'privat_credit',
+          'privat_payout',
           'privat_envelope',
           'cash_uah',
           'cash_eur',
           'whitebit_usdt',
         ],
       );
+
+      final privatPayout = state.accountById('privat_payout')!;
+      expect(privatPayout.name, 'ПриватБанк • Для выплат');
+      expect(privatPayout.isCredit, isFalse);
+      expect(privatPayout.currency, ChampCurrency.uah);
+      expect(privatPayout.balance, 0.0);
 
       final privat = state.accountById('privat_credit')!;
       expect(privat.usedCredit, 8500.0);
@@ -109,13 +116,28 @@ void main() {
       expect(parsed.detectedCurrency, ChampCurrency.usdt);
     });
 
-    test('распознает такси по карте ПриватБанка', () {
-      final parsed = SmartInputParser.parse('Такси 210 грн приват');
-      expect(parsed, isNotNull);
-      expect(parsed!.type, TransactionType.expense);
-      expect(parsed.amount, 210.0);
-      expect(parsed.accountId, 'privat_credit');
-      expect(parsed.category, 'Транспорт и такси');
+    test('распознает «приват» и синонимы карты для выплат на дебетовую privat_payout, а кредитку — на privat_credit', () {
+      for (final phrase in <String>[
+        'Такси 210 грн приват',
+        'Такси 210 грн приват выплат',
+        'Такси 210 грн карта для выплат',
+        'Такси 210 грн дебетовая приват',
+        'Зарплата 25000 грн зарплатная приват',
+      ]) {
+        final parsed = SmartInputParser.parse(phrase);
+        expect(parsed, isNotNull, reason: phrase);
+        expect(parsed!.accountId, 'privat_payout', reason: phrase);
+      }
+
+      for (final phrase in <String>[
+        'Такси 210 грн приват кредитка',
+        'Продукты 500 грн универсальная',
+        'Кофе 95 грн с кредитной приват',
+      ]) {
+        final parsed = SmartInputParser.parse(phrase);
+        expect(parsed, isNotNull, reason: phrase);
+        expect(parsed!.accountId, 'privat_credit', reason: phrase);
+      }
     });
 
     test('распознает перевод в ПриватБанк Конверт', () {
@@ -558,7 +580,7 @@ void main() {
     });
 
     test(
-        'resetToCleanSlate обнуляет балансы 7 счетов, кредитный долг, историю и оставляет базовую цель «Резервный фонд» с 0.0',
+        'resetToCleanSlate обнуляет балансы 8 счетов, кредитный долг, историю и оставляет базовую цель «Резервный фонд» с 0.0',
         () async {
       final prefs = await SharedPreferences.getInstance();
       final storage = StorageService(prefs);
@@ -571,7 +593,7 @@ void main() {
 
       // Убеждаемся, что изначально загружены демо-данные.
       final before = container.read(champStateProvider);
-      expect(before.accounts.length, 7);
+      expect(before.accounts.length, 8);
       expect(before.transactions, isNotEmpty);
       expect(before.goals.first.currentAmount, greaterThan(0));
       expect(before.totalDebtInBase, greaterThan(0));
@@ -580,7 +602,7 @@ void main() {
       await container.read(champStateProvider.notifier).resetToCleanSlate();
 
       final clean = container.read(champStateProvider);
-      expect(clean.accounts.length, 7);
+      expect(clean.accounts.length, 8);
       for (final acc in clean.accounts) {
         expect(acc.balance, 0.0, reason: 'Баланс счета ${acc.name} должен быть 0');
         expect(acc.usedCredit, 0.0, reason: 'Кредитный долг ${acc.name} должен быть 0');
@@ -602,7 +624,7 @@ void main() {
       addTearDown(restartedContainer.dispose);
 
       final reloaded = restartedContainer.read(champStateProvider);
-      expect(reloaded.accounts.length, 7);
+      expect(reloaded.accounts.length, 8);
       for (final acc in reloaded.accounts) {
         expect(acc.balance, 0.0);
         expect(acc.usedCredit, 0.0);
@@ -636,9 +658,9 @@ void main() {
       await storage.saveGeminiApiKey('AIza-test-key-123');
       final accounts = StorageService.createDefaultState().accounts;
 
-      String? sentHeaderKey;
+      String? sentQueryKey;
       final mockClient = MockClient((http.Request request) async {
-        sentHeaderKey = request.headers['x-goog-api-key'];
+        sentQueryKey = request.url.queryParameters['key'];
         expect(
           request.url.toString(),
           contains('models/gemini-2.5-flash:generateContent'),
@@ -702,11 +724,11 @@ void main() {
       addTearDown(service.dispose);
 
       final result = await service.parseNaturalLanguageTransactions(
-        'Кофе 125.5 грн с моно черной, такси 210 грн приват и пришло 450 USDT на WhiteBIT',
+        'Кофе 125.5 грн с моно черной, такси 210 грн приват кредитка и пришло 450 USDT на WhiteBIT',
         accounts,
       );
 
-      expect(sentHeaderKey, 'AIza-test-key-123');
+      expect(sentQueryKey, 'AIza-test-key-123');
       expect(result.usedGemini, isTrue);
       expect(result.transactions.length, 3);
 
@@ -784,12 +806,12 @@ void main() {
       expect(result.transactions.first.description, contains('Сільпо'));
       expect(result.transactions.first.date, '2026-12-19');
 
-      // Проверяем, что байты изображения переданы в inline_data в формате base64.
+      // Проверяем, что байты изображения переданы в каноническом inlineData (camelCase) в формате base64.
       final parts = ((capturedBody!['contents'] as List<dynamic>).first
           as Map<String, dynamic>)['parts'] as List<dynamic>;
       final inlineData =
-          (parts[1] as Map<String, dynamic>)['inline_data'] as Map<String, dynamic>;
-      expect(inlineData['mime_type'], 'image/jpeg');
+          (parts[1] as Map<String, dynamic>)['inlineData'] as Map<String, dynamic>;
+      expect(inlineData['mimeType'], 'image/jpeg');
       expect(inlineData['data'], base64Encode(fakeImage));
     });
 
@@ -824,7 +846,7 @@ void main() {
       expect(noKeyResult.transactions[0].amount, 125.0);
       expect(noKeyResult.transactions[0].accountId, 'mono_black');
       expect(noKeyResult.transactions[1].amount, 210.0);
-      expect(noKeyResult.transactions[1].accountId, 'privat_credit');
+      expect(noKeyResult.transactions[1].accountId, 'privat_payout');
 
       // 2. Ключ задан, но сеть недоступна -> бесшовный fallback без исключений.
       await storage.saveGeminiApiKey('AIza-offline-key');
@@ -1299,7 +1321,7 @@ void main() {
       );
 
       expect(restored.updatedAt, updatedAt);
-      expect(restored.data.accounts.length, 7);
+      expect(restored.data.accounts.length, 8);
       expect(restored.data.goals.length, baseState.goals.length);
       expect(restored.data.subCategoriesFor('Питомцы'), contains('Корм'));
       final syncedTx = restored.data.transactions
@@ -1498,6 +1520,272 @@ void main() {
       // Верный PIN разблокирует.
       expect(lockNotifier.unlockWithPin('2580'), isTrue);
       expect(container.read(securityLockProvider).isLocked, isFalse);
+    });
+  });
+
+  group(
+      'Gemini Vision 404 авто-фолбэк, AI голосовой ввод и мягкая миграция ПриватБанк • Для выплат',
+      () {
+    test(
+        'Vision автоматически переходит на доступную модель через GET /v1beta/models при HTTP 404 и распознаёт выписку',
+        () async {
+      final prefs = await SharedPreferences.getInstance();
+      final storage = StorageService(prefs);
+      await storage.saveGeminiApiKey('AIza-fallback-404');
+      final accounts = StorageService.createDefaultState().accounts;
+
+      final requestedUrls = <String>[];
+      final mockClient = MockClient((http.Request request) async {
+        requestedUrls.add('${request.method} ${request.url.path}');
+        expect(request.url.queryParameters['key'], 'AIza-fallback-404');
+
+        // 1. Первичный вызов gemini-2.5-flash имитирует 404 Not Found.
+        if (request.method == 'POST' &&
+            request.url.path.contains('models/gemini-2.5-flash:generateContent')) {
+          return http.Response('{"error":{"code":404,"message":"not found"}}', 404);
+        }
+
+        // 2. Авто-обнаружение доступных моделей через GET /v1beta/models.
+        if (request.method == 'GET' && request.url.path == '/v1beta/models') {
+          return http.Response.bytes(
+            utf8.encode(
+              jsonEncode(<String, dynamic>{
+                'models': <Map<String, dynamic>>[
+                  <String, dynamic>{
+                    'name': 'models/embedding-001',
+                    'supportedGenerationMethods': <String>['embedContent'],
+                  },
+                  <String, dynamic>{
+                    'name': 'models/gemini-2.0-flash',
+                    'supportedGenerationMethods': <String>['generateContent'],
+                  },
+                  <String, dynamic>{
+                    'name': 'models/gemini-2.5-pro',
+                    'supportedGenerationMethods': <String>['generateContent'],
+                  },
+                ],
+              }),
+            ),
+            200,
+            headers: const <String, String>{
+              'content-type': 'application/json; charset=utf-8',
+            },
+          );
+        }
+
+        // 3. Повторный запрос должен пойти на gemini-2.5-pro (выше приоритет, чем gemini-2.0-flash).
+        if (request.method == 'POST' &&
+            request.url.path.contains('models/gemini-2.5-pro:generateContent')) {
+          final statementJson = jsonEncode(<String, dynamic>{
+            'documentKind': 'bank_statement',
+            'transactions': <Map<String, dynamic>>[
+              <String, dynamic>{
+                'amount': 485.0,
+                'currency': 'UAH',
+                'type': 'expense',
+                'category': 'Продукты',
+                'subCategory': 'Овощи и фрукты',
+                'accountName': 'ПриватБанк • Для выплат',
+                'merchant': 'Сільпо',
+                'description': 'Сільпо (выписка Приват24)',
+                'date': '2026-12-23',
+              },
+              <String, dynamic>{
+                'amount': 120.0,
+                'currency': 'USDT',
+                'type': 'income',
+                'category': 'Зарплата / Фриланс',
+                'accountId': 'whitebit_usdt',
+                'merchant': 'WhiteBIT',
+                'description': 'Пополнение USDT',
+                'date': '2026-12-23',
+              },
+            ],
+          });
+
+          return http.Response.bytes(
+            utf8.encode(
+              jsonEncode(<String, dynamic>{
+                'candidates': <Map<String, dynamic>>[
+                  <String, dynamic>{
+                    'content': <String, dynamic>{
+                      'parts': <Map<String, dynamic>>[
+                        <String, dynamic>{'text': statementJson},
+                      ],
+                    },
+                  },
+                ],
+              }),
+            ),
+            200,
+            headers: const <String, String>{
+              'content-type': 'application/json; charset=utf-8',
+            },
+          );
+        }
+
+        return http.Response('Unexpected request: ${request.url}', 500);
+      });
+
+      final service = GeminiAiService(
+        httpClient: mockClient,
+        storageService: storage,
+      );
+      addTearDown(service.dispose);
+
+      final fakePng = Uint8List.fromList(<int>[0x89, 0x50, 0x4E, 0x47, 1, 2, 3]);
+      final result = await service.parseReceiptImage(
+        fakePng,
+        'image/png',
+        accounts,
+      );
+
+      expect(result.usedGemini, isTrue);
+      expect(result.usedModel, 'gemini-2.5-pro');
+      expect(service.activeModel, 'gemini-2.5-pro');
+      expect(result.documentKind, ReceiptDocumentKind.bankStatement);
+      expect(result.transactions.length, 2);
+      expect(result.transactions[0].accountId, 'privat_payout');
+      expect(result.transactions[0].amount, 485.0);
+      expect(result.transactions[0].subCategory, 'Овощи и фрукты');
+      expect(result.transactions[1].accountId, 'whitebit_usdt');
+      expect(result.transactions[1].currency, ChampCurrency.usdt);
+      expect(
+        requestedUrls,
+        <String>[
+          'POST /v1beta/models/gemini-2.5-flash:generateContent',
+          'GET /v1beta/models',
+          'POST /v1beta/models/gemini-2.5-pro:generateContent',
+        ],
+      );
+    });
+
+    test(
+        'parseVoiceAudio отправляет аудио в inlineData, возвращает transcript и корректно различает приват выплат vs кредитку',
+        () async {
+      final prefs = await SharedPreferences.getInstance();
+      final storage = StorageService(prefs);
+      await storage.saveGeminiApiKey('AIza-voice-key');
+      final accounts = StorageService.createDefaultState().accounts;
+
+      Map<String, dynamic>? capturedBody;
+      final mockClient = MockClient((http.Request request) async {
+        capturedBody = jsonDecode(request.body) as Map<String, dynamic>;
+        final voiceJson = jsonEncode(<String, dynamic>{
+          'transcript':
+              'Заправил авто 1450 грн с карты для выплат приват и кофе 110 грн с приват кредитки',
+          'transactions': <Map<String, dynamic>>[
+            <String, dynamic>{
+              'amount': 1450,
+              'currency': 'UAH',
+              'type': 'expense',
+              'category': 'Транспорт и такси',
+              'subCategory': 'Топливо',
+              'accountName': 'карта для выплат приват',
+              'description': 'Заправка авто',
+            },
+            <String, dynamic>{
+              'amount': 110,
+              'currency': 'UAH',
+              'type': 'expense',
+              'category': 'Кафе и рестораны',
+              'accountName': 'приват кредитка',
+              'description': 'Кофе',
+            },
+          ],
+        });
+
+        return http.Response.bytes(
+          utf8.encode(
+            jsonEncode(<String, dynamic>{
+              'candidates': <Map<String, dynamic>>[
+                <String, dynamic>{
+                  'content': <String, dynamic>{
+                    'parts': <Map<String, dynamic>>[
+                      <String, dynamic>{'text': voiceJson},
+                    ],
+                  },
+                },
+              ],
+            }),
+          ),
+          200,
+          headers: const <String, String>{
+            'content-type': 'application/json; charset=utf-8',
+          },
+        );
+      });
+
+      final service = GeminiAiService(
+        httpClient: mockClient,
+        storageService: storage,
+      );
+      addTearDown(service.dispose);
+
+      final fakeAudio = Uint8List.fromList(<int>[0x00, 0x00, 0x00, 0x20, 0x66, 0x74, 0x79, 0x70]);
+      final result = await service.parseVoiceAudio(
+        fakeAudio,
+        'audio/mp4',
+        accounts,
+      );
+
+      expect(result.usedGemini, isTrue);
+      expect(result.transcript, contains('карты для выплат приват'));
+      expect(result.transactions.length, 2);
+      expect(result.transactions[0].accountId, 'privat_payout');
+      expect(result.transactions[0].amount, 1450.0);
+      expect(result.transactions[0].subCategory, 'Топливо');
+      expect(result.transactions[1].accountId, 'privat_credit');
+      expect(result.transactions[1].amount, 110.0);
+
+      final parts = ((capturedBody!['contents'] as List<dynamic>).first
+          as Map<String, dynamic>)['parts'] as List<dynamic>;
+      final inlineData =
+          (parts[1] as Map<String, dynamic>)['inlineData'] as Map<String, dynamic>;
+      expect(inlineData['mimeType'], 'audio/mp4');
+      expect(inlineData['data'], base64Encode(fakeAudio));
+    });
+
+    test(
+        'мягкая миграция добавляет «ПриватБанк • Для выплат» (0.0 UAH) в старый снимок из 7 счетов без перезаписи существующих балансов',
+        () async {
+      // Формируем старый снимок из 7 счетов (до добавления privat_payout) с кастомными балансами.
+      final legacyState = StorageService.createDefaultState();
+      final legacySevenAccounts = legacyState.accounts
+          .where((a) => a.id != 'privat_payout')
+          .map((a) => a.id == 'mono_white' ? a.copyWith(balance: 98765.43) : a)
+          .toList();
+      expect(legacySevenAccounts.length, 7);
+
+      final legacyJson = jsonEncode(
+        legacyState.copyWith(accounts: legacySevenAccounts).toJson(),
+      );
+
+      SharedPreferences.setMockInitialValues(<String, Object>{
+        StorageService.storageKey: legacyJson,
+      });
+      final prefs = await SharedPreferences.getInstance();
+      final storage = StorageService(prefs);
+
+      // 1. Загрузка из локального хранилища мягко добавляет 8-ю карту.
+      final loaded = storage.loadState();
+      expect(loaded.accounts.length, 8);
+      final payoutIdx =
+          loaded.accounts.indexWhere((a) => a.id == 'privat_payout');
+      final creditIdx =
+          loaded.accounts.indexWhere((a) => a.id == 'privat_credit');
+      expect(payoutIdx, creditIdx + 1);
+      expect(loaded.accounts[payoutIdx].name, 'ПриватБанк • Для выплат');
+      expect(loaded.accounts[payoutIdx].balance, 0.0);
+      expect(loaded.accounts[payoutIdx].isCredit, isFalse);
+      // Баланс существующих счетов не затронут.
+      expect(loaded.accountById('mono_white')!.balance, 98765.43);
+
+      // 2. Импорт старого JSON также мягко добавляет 8-ю карту.
+      final imported = storage.importJson(legacyJson);
+      expect(imported.accounts.length, 8);
+      expect(imported.accountById('privat_payout')!.balance, 0.0);
+      expect(imported.accountById('mono_white')!.balance, 98765.43);
     });
   });
 }

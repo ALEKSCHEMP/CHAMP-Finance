@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:champ_finance/app.dart';
 import 'package:champ_finance/core/theme/champ_theme.dart';
@@ -7,10 +9,14 @@ import 'package:champ_finance/features/security/champ_launch_splash.dart';
 import 'package:champ_finance/features/security/glass_brand_widgets.dart';
 import 'package:champ_finance/services/biometric_auth_service.dart';
 import 'package:champ_finance/services/champ_state_provider.dart';
+import 'package:champ_finance/services/gemini_ai_service.dart';
 import 'package:champ_finance/services/storage_service.dart';
+import 'package:champ_finance/services/voice_recorder_bridge.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// Проверяет, что внутри заданного контейнера есть `Material`, отсутствуют
@@ -135,11 +141,13 @@ void main() {
     expect(find.byType(ChampLaunchSplash), findsNothing);
 
     expect(find.text('CHAMP'), findsOneWidget);
-    expect(find.text('СЧЕТА И КОШЕЛЬКИ (7)'), findsOneWidget);
+    expect(find.text('СЧЕТА И КОШЕЛЬКИ (8)'), findsOneWidget);
     expect(find.text('Monobank Black'), findsAtLeastNWidgets(1));
     expect(find.text('ПриватБанк Универсальная'), findsAtLeastNWidgets(1));
+    expect(find.text('ПриватБанк • Для выплат'), findsAtLeastNWidgets(1));
     expect(find.text('ПриватБанк Конверт'), findsAtLeastNWidgets(1));
     expect(find.text('WhiteBIT USDT'), findsAtLeastNWidgets(1));
+    expect(find.byKey(const ValueKey<String>('smart_input_mic_button')), findsOneWidget);
 
     // В шапке отображается только одна кнопка меню (без 6 отдельных иконок).
     expect(find.byIcon(Icons.menu_rounded), findsOneWidget);
@@ -290,12 +298,13 @@ void main() {
     await tester.tap(find.text('Отмена'));
     await tester.pumpAndSettle();
 
-    // Переключаемся на вкладку «Кошельки»: видим 7 счетов и обе кредитные карты.
+    // Переключаемся на вкладку «Кошельки»: видим 8 счетов, обе кредитные карты и дебетовую «ПриватБанк • Для выплат».
     await tester.tap(find.text('Кошельки'));
     await tester.pumpAndSettle();
-    expect(find.text('СЧЕТА И КОШЕЛЬКИ (7)'), findsOneWidget);
+    expect(find.text('СЧЕТА И КОШЕЛЬКИ (8)'), findsOneWidget);
     expect(find.text('Monobank Black'), findsOneWidget);
     expect(find.text('ПриватБанк Универсальная'), findsOneWidget);
+    expect(find.text('ПриватБанк • Для выплат'), findsOneWidget);
     expect(find.text('КРЕДИТКА'), findsNWidgets(2));
 
     // Нажимаем на Monobank Black -> открывается модалка с полями кредитной карты.
@@ -380,7 +389,7 @@ void main() {
     // Проверяем кликабельность всех 4 вкладок внутри Stack поверх Scaffold без переполнений.
     await tester.tap(find.text('Кошельки'));
     await tester.pumpAndSettle();
-    expect(find.text('СЧЕТА И КОШЕЛЬКИ (7)'), findsOneWidget);
+    expect(find.text('СЧЕТА И КОШЕЛЬКИ (8)'), findsOneWidget);
 
     await tester.tap(find.text('Цели'));
     await tester.pumpAndSettle();
@@ -650,6 +659,201 @@ void main() {
     expect(find.byType(BiometricLockScreen), findsNothing);
     expect(find.text('− Расход'), findsOneWidget);
   });
+
+  testWidgets(
+      'SmartInputCard: голосовой AI-ввод (пульсация, таймер, MediaRecorder -> Gemini, SpeechRecognition fallback и отказ микрофона)',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    final prefs = await SharedPreferences.getInstance();
+    final storage = StorageService(prefs);
+    await storage.saveGeminiApiKey('AIza-widget-voice-key');
+
+    final mockClient = MockClient((http.Request request) async {
+      final reqBody = request.body;
+      final isAudioRequest = reqBody.contains('inlineData');
+      final payload = isAudioRequest
+          ? jsonEncode(<String, dynamic>{
+              'transcript': 'Обед 320 грн с карты для выплат приват',
+              'transactions': <Map<String, dynamic>>[
+                <String, dynamic>{
+                  'amount': 320,
+                  'currency': 'UAH',
+                  'type': 'expense',
+                  'category': 'Кафе и рестораны',
+                  'accountName': 'ПриватБанк • Для выплат',
+                  'description': 'Обед',
+                },
+              ],
+            })
+          : jsonEncode(<String, dynamic>{
+              'transactions': <Map<String, dynamic>>[
+                <String, dynamic>{
+                  'amount': 185,
+                  'currency': 'UAH',
+                  'type': 'expense',
+                  'category': 'Транспорт и такси',
+                  'accountName': 'ПриватБанк • Для выплат',
+                  'description': 'Такси',
+                },
+              ],
+            });
+      return http.Response.bytes(
+        utf8.encode(
+          jsonEncode(<String, dynamic>{
+            'candidates': <Map<String, dynamic>>[
+              <String, dynamic>{
+                'content': <String, dynamic>{
+                  'parts': <Map<String, dynamic>>[
+                    <String, dynamic>{'text': payload},
+                  ],
+                },
+              },
+            ],
+          }),
+        ),
+        200,
+        headers: const <String, String>{
+          'content-type': 'application/json; charset=utf-8',
+        },
+      );
+    });
+    final geminiService = GeminiAiService(
+      httpClient: mockClient,
+      storageService: storage,
+    );
+    addTearDown(geminiService.dispose);
+
+    final fakeVoice = _FakeVoiceRecorderBridge(
+      nextStart: const VoiceStartResult(
+        ok: true,
+        mode: VoiceCaptureMode.mediaRecorder,
+        mimeType: 'audio/mp4',
+      ),
+      nextStop: VoiceStopResult(
+        ok: true,
+        audioBytes: Uint8List.fromList(<int>[1, 2, 3, 4]),
+        mimeType: 'audio/mp4',
+      ),
+    );
+
+    tester.view.physicalSize = const Size(375, 812);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          storageServiceProvider.overrideWithValue(storage),
+          geminiAiServiceProvider.overrideWithValue(geminiService),
+          voiceRecorderBridgeProvider.overrideWithValue(fakeVoice),
+        ],
+        child: const ChampFinanceApp(
+          autoSyncRatesOnStart: false,
+          autoSyncRemoteVaultOnStart: false,
+          playLaunchAnimation: false,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 1. На мобильном экране видна монохромная кнопка микрофона.
+    final micFinder = find.byKey(const ValueKey<String>('smart_input_mic_button'));
+    expect(micFinder, findsOneWidget);
+    expect(find.byIcon(Icons.mic_none_rounded), findsOneWidget);
+
+    // 2. Тап по микрофону запускает запись с таймером и кнопками Отмена / Готово без overflow на 375px.
+    await tester.ensureVisible(micFinder);
+    await tester.tap(micFinder);
+    await tester.pump();
+    expect(
+      find.byKey(const ValueKey<String>('smart_input_recording_bar')),
+      findsOneWidget,
+    );
+    expect(find.text('0:00'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 2));
+    expect(find.text('0:02'), findsOneWidget);
+
+    // 3. Тап по «Готово» отправляет аудио в Gemini 2.5 Flash, подставляет транскрипт и добавляет расход на privat_payout.
+    await tester.tap(find.text('Готово'));
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey<String>('smart_input_recording_bar')),
+      findsNothing,
+    );
+    expect(
+      find.text('Обед 320 грн с карты для выплат приват'),
+      findsOneWidget,
+    );
+    final afterAudioTx = storage.loadState().transactions.first;
+    expect(afterAudioTx.accountId, 'privat_payout');
+    expect(afterAudioTx.amount, 320.0);
+
+    // 4. При отказе доступа к микрофону в iOS Safari показывается аккуратное уведомление без падения.
+    fakeVoice.nextStart = const VoiceStartResult(
+      ok: false,
+      errorCode: 'NotAllowedError',
+      errorMessage: 'Доступ к микрофону запрещён в Safari.',
+    );
+    await tester.tap(micFinder);
+    await tester.pumpAndSettle();
+    expect(find.text('Доступ к микрофону запрещён в Safari.'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey<String>('smart_input_recording_bar')),
+      findsNothing,
+    );
+
+    // 5. Резервный режим SpeechRecognition: подставляет текст, запускает AI-парсер и сохраняет операцию на privat_payout.
+    fakeVoice.nextStart = const VoiceStartResult(
+      ok: true,
+      mode: VoiceCaptureMode.speechRecognition,
+    );
+    fakeVoice.nextStop = const VoiceStopResult(
+      ok: true,
+      transcript: 'Такси 185 грн приват выплат',
+    );
+    await tester.tap(micFinder);
+    await tester.pump();
+    expect(
+      find.byKey(const ValueKey<String>('smart_input_recording_bar')),
+      findsOneWidget,
+    );
+    await tester.tap(find.text('Готово'));
+    await tester.pumpAndSettle();
+    final afterSpeechTx = storage.loadState().transactions.first;
+    expect(afterSpeechTx.accountId, 'privat_payout');
+    expect(afterSpeechTx.amount, 185.0);
+  });
+}
+
+class _FakeVoiceRecorderBridge extends VoiceRecorderBridge {
+  _FakeVoiceRecorderBridge({
+    required this.nextStart,
+    required this.nextStop,
+  });
+
+  VoiceStartResult nextStart;
+  VoiceStopResult nextStop;
+  int cancelCalls = 0;
+
+  @override
+  Future<VoiceStartResult> startRecording({
+    bool preferSpeechOnly = false,
+  }) async {
+    return nextStart;
+  }
+
+  @override
+  Future<VoiceStopResult> stopRecording() async {
+    return nextStop;
+  }
+
+  @override
+  void cancelRecording() {
+    cancelCalls++;
+  }
 }
 
 class _FakeBiometricAuthService extends BiometricAuthService {

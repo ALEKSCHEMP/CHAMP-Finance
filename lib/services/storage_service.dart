@@ -91,6 +91,15 @@ class StorageService {
           subtitle: 'Кредитная карта',
         ),
         Account(
+          id: 'privat_payout',
+          name: 'ПриватБанк • Для выплат',
+          bank: 'PrivatBank',
+          type: AccountType.card,
+          currency: ChampCurrency.uah,
+          balance: 0.00,
+          subtitle: 'Дебетовая карта',
+        ),
+        Account(
           id: 'privat_envelope',
           name: 'ПриватБанк Конверт',
           bank: 'PrivatBank',
@@ -197,9 +206,22 @@ class StorageService {
     );
   }
 
-  /// Гарантирует, что Monobank Black и ПриватБанк Универсальная имеют тип кредитной карты,
-  /// сохраняя ранее введенные пользователем балансы без искажения долга при миграции.
-  static ChampAppState _migrateCreditCards(ChampAppState state) {
+  /// Шаблон дебетовой карты «ПриватБанк • Для выплат» для мягкой миграции существующих кошельков.
+  static const Account privatPayoutDefaultAccount = Account(
+    id: 'privat_payout',
+    name: 'ПриватБанк • Для выплат',
+    bank: 'PrivatBank',
+    type: AccountType.card,
+    currency: ChampCurrency.uah,
+    balance: 0.00,
+    subtitle: 'Дебетовая карта',
+  );
+
+  /// Мягкая миграция счетов для локальных, импортируемых и облачных данных:
+  /// 1. Гарантирует, что Monobank Black и ПриватБанк Универсальная имеют тип кредитной карты.
+  /// 2. Автоматически добавляет «ПриватБанк • Для выплат» (0.0 UAH) рядом с
+  ///    «ПриватБанк Универсальная», если его ещё нет, без перезаписи балансов остальных карт.
+  static ChampAppState migrateAccounts(ChampAppState state) {
     var changed = false;
     final migratedAccounts = state.accounts.map((acc) {
       final isCoreCreditCard =
@@ -214,6 +236,26 @@ class StorageService {
       }
       return acc;
     }).toList();
+
+    final hasPrivatPayout = migratedAccounts.any(
+      (a) =>
+          a.id == 'privat_payout' ||
+          a.name.toLowerCase().contains('для выплат') ||
+          a.name.toLowerCase().contains('для виплат'),
+    );
+    if (!hasPrivatPayout && migratedAccounts.isNotEmpty) {
+      changed = true;
+      final privatCreditIdx =
+          migratedAccounts.indexWhere((a) => a.id == 'privat_credit');
+      if (privatCreditIdx != -1) {
+        migratedAccounts.insert(
+          privatCreditIdx + 1,
+          privatPayoutDefaultAccount,
+        );
+      } else {
+        migratedAccounts.add(privatPayoutDefaultAccount);
+      }
+    }
 
     return changed ? state.copyWith(accounts: migratedAccounts) : state;
   }
@@ -257,7 +299,7 @@ class StorageService {
       try {
         final decoded = jsonDecode(raw);
         if (decoded is Map<String, dynamic>) {
-          final loaded = _migrateCreditCards(ChampAppState.fromJson(decoded))
+          final loaded = migrateAccounts(ChampAppState.fromJson(decoded))
               .copyWith(themeMode: savedThemeMode);
           if (loaded.accounts.isNotEmpty) {
             if (cachedRates != null &&
@@ -456,7 +498,7 @@ class StorageService {
         'Ожидается JSON-объект состояния CHAMP Finance',
       );
     }
-    final parsed = _migrateCreditCards(ChampAppState.fromJson(decoded));
+    final parsed = migrateAccounts(ChampAppState.fromJson(decoded));
     if (parsed.accounts.isEmpty) {
       throw const FormatException(
         'В резервной копии не найдено ни одного счета',
