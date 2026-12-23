@@ -7,6 +7,8 @@ import 'package:champ_finance/core/theme/champ_theme.dart';
 import 'package:champ_finance/features/security/biometric_lock_screen.dart';
 import 'package:champ_finance/features/security/champ_launch_splash.dart';
 import 'package:champ_finance/features/security/glass_brand_widgets.dart';
+import 'package:champ_finance/features/smart_input/receipt_scanner_dialog.dart';
+import 'package:champ_finance/models/models.dart';
 import 'package:champ_finance/services/biometric_auth_service.dart';
 import 'package:champ_finance/services/champ_state_provider.dart';
 import 'package:champ_finance/services/gemini_ai_service.dart';
@@ -825,6 +827,153 @@ void main() {
     final afterSpeechTx = storage.loadState().transactions.first;
     expect(afterSpeechTx.accountId, 'privat_payout');
     expect(afterSpeechTx.amount, 185.0);
+  });
+
+  testWidgets(
+      'ReceiptScannerDialog: блок «ОБНАРУЖЕН ОСТАТОК ПО СЧЁТУ» обновляет баланс Monobank Black до 26 927.05 ₴ в 1 клик и поддерживает комбинированный скрин операции + остатка без overflow',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    final prefs = await SharedPreferences.getInstance();
+    final storage = StorageService(prefs);
+
+    tester.view.physicalSize = const Size(375, 812);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final initialTxCount = storage.loadState().transactions.length;
+    ReceiptScanResult? balanceOnlyResult;
+    ReceiptScanResult? combinedResult;
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          storageServiceProvider.overrideWithValue(storage),
+        ],
+        child: MaterialApp(
+          theme: ChampTheme.oledDark,
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => Column(
+                children: <Widget>[
+                  ElevatedButton(
+                    key: const ValueKey<String>('open_balance_only'),
+                    onPressed: () async {
+                      balanceOnlyResult = await ReceiptScannerDialog.show(
+                        context,
+                        onOpenAiSettings: () {},
+                        initialPreviewResult: const AiParseResult(
+                          transactions: <GeminiParsedTransaction>[],
+                          usedGemini: true,
+                          documentKind: ReceiptDocumentKind.balanceScreen,
+                          balanceSnapshot: DetectedBalanceSnapshot(
+                            detectedBalance: 26927.05,
+                            balanceCurrency: ChampCurrency.uah,
+                            balanceAccountId: 'mono_black',
+                          ),
+                        ),
+                      );
+                    },
+                    child: const Text('Баланс'),
+                  ),
+                  ElevatedButton(
+                    key: const ValueKey<String>('open_combined'),
+                    onPressed: () async {
+                      combinedResult = await ReceiptScannerDialog.show(
+                        context,
+                        onOpenAiSettings: () {},
+                        initialPreviewResult: const AiParseResult(
+                          transactions: <GeminiParsedTransaction>[
+                            GeminiParsedTransaction(
+                              type: TransactionType.expense,
+                              amount: 450.0,
+                              currency: ChampCurrency.uah,
+                              accountId: 'mono_black',
+                              category: 'Продукты',
+                              subCategory: 'Овощи и фрукты',
+                              description: 'Оплата Apple Pay • Сільпо',
+                              date: '2026-12-23',
+                            ),
+                          ],
+                          usedGemini: true,
+                          documentKind: ReceiptDocumentKind.bankStatement,
+                          balanceSnapshot: DetectedBalanceSnapshot(
+                            detectedBalance: 26927.05,
+                            balanceCurrency: ChampCurrency.uah,
+                            balanceAccountId: 'mono_black',
+                          ),
+                        ),
+                      );
+                    },
+                    child: const Text('Комбо'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // 1. Чистый скрин баланса Monobank («Залишок 26 927.05 ₴») -> обновление баланса в 1 клик без ложных расходов.
+    await tester.tap(find.byKey(const ValueKey<String>('open_balance_only')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('ОБНАРУЖЕН ОСТАТОК ПО СЧЁТУ'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey<String>('vision_balance_account_dropdown')),
+      findsOneWidget,
+    );
+    final detectedBalanceText = tester
+            .widget<Text>(
+              find.byKey(const ValueKey<String>('vision_detected_balance_amount')),
+            )
+            .data ??
+        '';
+    expect(
+      detectedBalanceText.replaceAll('\u00A0', ' '),
+      contains('26 927'),
+    );
+    expect(find.text('Обновить баланс счёта'), findsOneWidget);
+
+    await tester.tap(
+      find.byKey(const ValueKey<String>('vision_apply_balance_button')),
+    );
+    await tester.pumpAndSettle();
+
+    expect(balanceOnlyResult, isNotNull);
+    expect(balanceOnlyResult!.transactions, isEmpty);
+    expect(balanceOnlyResult!.appliedBalanceSnapshot, isNotNull);
+    expect(balanceOnlyResult!.appliedBalanceSnapshot!.detectedBalance, 26927.05);
+    expect(
+      balanceOnlyResult!.appliedBalanceSnapshot!.balanceAccountId,
+      'mono_black',
+    );
+    expect(storage.loadState().accountById('mono_black')!.balance, 26927.05);
+    expect(storage.loadState().transactions.length, initialTxCount);
+
+    // 2. Комбинированный скрин (оплата Apple Pay 450 ₴ + «Залишок 26 927.05 ₴») -> видны оба действия.
+    await tester.tap(find.byKey(const ValueKey<String>('open_combined')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('ОБНАРУЖЕН ОСТАТОК ПО СЧЁТУ'), findsOneWidget);
+    expect(find.text('Обновить баланс счёта'), findsOneWidget);
+    expect(find.text('Обновить баланс + добавить (1)'), findsOneWidget);
+    expect(find.text('Только операции (1)'), findsOneWidget);
+
+    await tester.tap(
+      find.byKey(const ValueKey<String>('vision_apply_both_button')),
+    );
+    await tester.pumpAndSettle();
+
+    expect(combinedResult, isNotNull);
+    expect(combinedResult!.transactions.length, 1);
+    expect(combinedResult!.transactions.first.amount, 450.0);
+    expect(combinedResult!.appliedBalanceSnapshot, isNotNull);
+    expect(combinedResult!.appliedBalanceSnapshot!.detectedBalance, 26927.05);
   });
 }
 

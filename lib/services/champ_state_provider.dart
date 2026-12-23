@@ -632,6 +632,24 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
     _commit(state.copyWith(accounts: updatedAccounts));
   }
 
+  /// Устанавливает новый текущий баланс кошелька (например, по снимку `CHAMP Vision`)
+  /// без изменения его названия, кредитного лимита или цели, с сохранением в хранилище и облако.
+  Account? setAccountBalance({
+    required String accountId,
+    required double balance,
+  }) {
+    final normalized = double.parse(balance.toStringAsFixed(2));
+    Account? updated;
+    final updatedAccounts = state.accounts.map((acc) {
+      if (acc.id != accountId) return acc;
+      updated = acc.copyWith(balance: normalized);
+      return updated!;
+    }).toList();
+    if (updated == null) return null;
+    _commit(state.copyWith(accounts: updatedAccounts));
+    return updated;
+  }
+
   // ===========================================================================
   // Управление финансовыми целями (раздел «ЦЕЛИ»)
   // ===========================================================================

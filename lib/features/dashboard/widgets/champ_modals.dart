@@ -158,19 +158,39 @@ class _AddTransactionFormState extends ConsumerState<_AddTransactionForm> {
         onNotify: widget.onNotify,
       ),
     );
-    if (scanResult == null || !mounted || scanResult.transactions.isEmpty) {
+    if (scanResult == null || !mounted || !scanResult.hasChanges) {
       return;
     }
 
-    final added = ref.read(champStateProvider.notifier).addBatchTransactions(
-          scanResult.transactions,
-          overrideAccountId: scanResult.selectedAccountId ?? _accountId,
-        );
+    final notifier = ref.read(champStateProvider.notifier);
+    var added = 0;
+    if (scanResult.transactions.isNotEmpty) {
+      added = notifier.addBatchTransactions(
+        scanResult.transactions,
+        overrideAccountId: scanResult.selectedAccountId ?? _accountId,
+      );
+    }
+
+    final balanceSnap = scanResult.appliedBalanceSnapshot;
+    if (balanceSnap != null) {
+      notifier.setAccountBalance(
+        accountId: balanceSnap.balanceAccountId,
+        balance: balanceSnap.detectedBalance,
+      );
+    }
+
     if (!mounted) return;
     Navigator.of(context).pop();
-    if (added > 0) {
-      final prefix =
-          scanResult.usedGeminiVision ? 'Gemini Vision' : 'Скан документа';
+
+    final prefix =
+        scanResult.usedGeminiVision ? 'Gemini Vision' : 'Скан документа';
+    if (added > 0 && balanceSnap != null) {
+      widget.onNotify(
+        '$prefix: добавлено расходов ($added) и обновлён баланс счёта',
+      );
+    } else if (balanceSnap != null) {
+      widget.onNotify('$prefix: ${scanResult.statusMessage}');
+    } else if (added > 0) {
       widget.onNotify(
         '$prefix: добавлено расходов ($added) • ${scanResult.documentKind.label}',
       );

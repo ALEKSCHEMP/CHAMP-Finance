@@ -12,7 +12,7 @@ import '../../models/models.dart';
 import '../../services/champ_state_provider.dart';
 import '../../services/gemini_ai_service.dart';
 
-/// Результат работы диалога анализа чеков и скриншотов банковских выписок.
+/// Результат работы диалога анализа чеков, скриншотов выписок и баланса счёта.
 class ReceiptScanResult {
   const ReceiptScanResult({
     required this.transactions,
@@ -20,6 +20,7 @@ class ReceiptScanResult {
     required this.statusMessage,
     required this.documentKind,
     this.selectedAccountId,
+    this.appliedBalanceSnapshot,
   });
 
   final List<GeminiParsedTransaction> transactions;
@@ -27,6 +28,12 @@ class ReceiptScanResult {
   final String statusMessage;
   final ReceiptDocumentKind documentKind;
   final String? selectedAccountId;
+
+  /// Заполняется, если пользователь применил обновление остатка кошелька по скриншоту.
+  final DetectedBalanceSnapshot? appliedBalanceSnapshot;
+
+  bool get hasChanges =>
+      transactions.isNotEmpty || appliedBalanceSnapshot != null;
 }
 
 /// Внутренняя редактируемая строка предпросмотра распознанной позиции.
@@ -63,26 +70,31 @@ class _DraftExpenseRow {
   }
 }
 
-/// Монохромный диалог анализа чеков и банковских выписок (`CHAMP VISION // ЧЕКИ И ВЫПИСКИ`).
+/// Монохромный диалог анализа чеков, выписок и баланса счёта (`CHAMP VISION // ЧЕКИ, ВЫПИСКИ И БАЛАНС`).
 ///
-/// Этап 1: выбор фото чека или скриншота выписки (`file_selector`, поддержка iOS PWA / macOS / Android)
-///         + анализ через Gemini 2.5 Flash Vision с учётом пользовательских разделов и подразделов.
-/// Этап 2: список предпросмотра всех распознанных позиций с выбором счёта списания,
-///         редактированием категории/подраздела/суммы, удалением лишних строк и кнопкой «Добавить все (N)».
+/// Этап 1: выбор фото чека или скриншота банка (`file_selector`, поддержка iOS PWA / macOS / Android)
+///         + анализ через Gemini 2.5 Flash Vision с определением `balanceSnapshot` и транзакций.
+/// Этап 2: блок «ОБНАРУЖЕН ОСТАТОК ПО СЧЁТУ» с обновлением баланса кошелька в 1 клик
+///         и/или список предпросмотра распознанных расходов с редактированием разделов/подразделов.
 class ReceiptScannerDialog extends ConsumerStatefulWidget {
   const ReceiptScannerDialog({
     super.key,
     required this.onOpenAiSettings,
     this.initialAccountId,
+    this.initialPreviewResult,
   });
 
   final VoidCallback onOpenAiSettings;
   final String? initialAccountId;
 
+  /// Опциональный предзагруженный результат анализа (удобно для прямого предпросмотра и тестов).
+  final AiParseResult? initialPreviewResult;
+
   static Future<ReceiptScanResult?> show(
     BuildContext context, {
     required VoidCallback onOpenAiSettings,
     String? initialAccountId,
+    AiParseResult? initialPreviewResult,
   }) {
     return showDialog<ReceiptScanResult>(
       context: context,
@@ -90,6 +102,7 @@ class ReceiptScannerDialog extends ConsumerStatefulWidget {
       builder: (_) => ReceiptScannerDialog(
         onOpenAiSettings: onOpenAiSettings,
         initialAccountId: initialAccountId,
+        initialPreviewResult: initialPreviewResult,
       ),
     );
   }
@@ -108,7 +121,7 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
   bool _usedGemini = false;
   ReceiptDocumentKind _documentKind = ReceiptDocumentKind.unknown;
   String _status =
-      'Загрузите фото товарного чека или скриншот банковской выписки';
+      'Загрузите фото чека, скрин выписки или экрана баланса банка';
   Timer? _demoPhaseTimer;
   Timer? _demoFinishTimer;
 
@@ -117,8 +130,13 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
   late String _selectedAccountId;
   int _rowSeq = 0;
 
+  // Обнаруженный снимок остатка по счёту (`Залишок` / `Баланс`)
+  DetectedBalanceSnapshot? _balanceSnapshot;
+  late String _balanceAccountId;
+  bool _balanceApplied = false;
+
   static const XTypeGroup _imageTypeGroup = XTypeGroup(
-    label: 'Фото чеков и скриншоты выписок',
+    label: 'Фото чеков и скриншоты банка',
     extensions: <String>['jpg', 'jpeg', 'png', 'webp', 'heic'],
     mimeTypes: <String>[
       'image/jpeg',
@@ -136,8 +154,20 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
       duration: const Duration(milliseconds: 1600),
     );
     final accounts = ref.read(champStateProvider).accounts;
-    _selectedAccountId = widget.initialAccountId ??
+    final defaultAccId = widget.initialAccountId ??
         (accounts.isNotEmpty ? accounts.first.id : 'mono_black');
+    _selectedAccountId = defaultAccId;
+    _balanceAccountId = defaultAccId;
+
+    final initial = widget.initialPreviewResult;
+    if (initial != null && initial.hasAnyResult) {
+      _populatePreviewData(
+        items: initial.transactions,
+        usedGemini: initial.usedGemini,
+        kind: initial.documentKind,
+        balanceSnapshot: initial.balanceSnapshot,
+      );
+    }
   }
 
   @override
@@ -167,10 +197,11 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
     return 'image/jpeg';
   }
 
-  void _enterPreviewMode({
+  void _populatePreviewData({
     required List<GeminiParsedTransaction> items,
     required bool usedGemini,
     required ReceiptDocumentKind kind,
+    DetectedBalanceSnapshot? balanceSnapshot,
   }) {
     _clearDraftRows();
     final today = MoneyFormatter.formatIsoDate(DateTime.now());
@@ -189,19 +220,43 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
       );
     }
 
-    // Если все операции указывают на один распознанный счёт, подставляем его по умолчанию.
+    final accounts = ref.read(champStateProvider).accounts;
+    // Если операции указывают на распознанный счёт, подставляем его по умолчанию.
     if (widget.initialAccountId == null && items.isNotEmpty) {
-      final accounts = ref.read(champStateProvider).accounts;
       final candidateId = items.first.accountId;
       if (accounts.any((a) => a.id == candidateId)) {
         _selectedAccountId = candidateId;
       }
     }
 
+    _balanceSnapshot = balanceSnapshot;
+    _balanceApplied = false;
+    if (balanceSnapshot != null) {
+      if (accounts.any((a) => a.id == balanceSnapshot.balanceAccountId)) {
+        _balanceAccountId = balanceSnapshot.balanceAccountId;
+      } else if (accounts.isNotEmpty) {
+        _balanceAccountId = accounts.first.id;
+      }
+    }
+
+    _isScanning = false;
+    _usedGemini = usedGemini;
+    _documentKind = kind;
+  }
+
+  void _enterPreviewMode({
+    required List<GeminiParsedTransaction> items,
+    required bool usedGemini,
+    required ReceiptDocumentKind kind,
+    DetectedBalanceSnapshot? balanceSnapshot,
+  }) {
     setState(() {
-      _isScanning = false;
-      _usedGemini = usedGemini;
-      _documentKind = kind;
+      _populatePreviewData(
+        items: items,
+        usedGemini: usedGemini,
+        kind: kind,
+        balanceSnapshot: balanceSnapshot,
+      );
     });
   }
 
@@ -219,13 +274,13 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
       _selectedBytes = bytes;
       _selectedFileName = file.name;
       _isScanning = true;
-      _status = 'Gemini 2.5 Flash анализирует чек / выписку и подразделы...';
+      _status = 'Gemini 2.5 Flash анализирует чек, выписку и остаток счёта...';
     });
     _scanController.repeat(reverse: true);
 
     final appState = ref.read(champStateProvider);
     final gemini = ref.read(geminiAiServiceProvider);
-    final result = await gemini.parseReceiptImage(
+    final result = await gemini.analyzeReceiptOrStatement(
       bytes,
       mimeType,
       appState.accounts,
@@ -235,11 +290,12 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
     if (!mounted) return;
     _scanController.stop();
 
-    if (result.isNotEmpty) {
+    if (result.hasAnyResult) {
       _enterPreviewMode(
         items: result.transactions,
         usedGemini: result.usedGemini,
         kind: result.documentKind,
+        balanceSnapshot: result.balanceSnapshot,
       );
       return;
     }
@@ -247,7 +303,7 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
     setState(() {
       _isScanning = false;
       _status = result.fallbackReason ??
-          'Не удалось распознать позиции. Попробуйте более четкое фото или демо-режим.';
+          'Не удалось распознать позиции или остаток. Попробуйте более четкое фото или демо-режим.';
     });
   }
 
@@ -372,12 +428,76 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
   void _resetToPicker() {
     setState(() {
       _clearDraftRows();
+      _balanceSnapshot = null;
+      _balanceApplied = false;
       _documentKind = ReceiptDocumentKind.unknown;
-      _status = 'Загрузите фото товарного чека или скриншот банковской выписки';
+      _status = 'Загрузите фото чека, скрин выписки или экрана баланса банка';
     });
   }
 
-  void _confirmAddAll() {
+  /// Применяет найденный остаток к выбранному счёту и сохраняет в локальное хранилище + облако.
+  void _applyDetectedBalanceOnly() {
+    final snapshot = _balanceSnapshot;
+    if (snapshot == null) return;
+
+    final updated = ref.read(champStateProvider.notifier).setAccountBalance(
+          accountId: _balanceAccountId,
+          balance: snapshot.detectedBalance,
+        );
+    if (updated == null) return;
+
+    final appliedSnapshot = DetectedBalanceSnapshot(
+      detectedBalance: updated.balance,
+      balanceCurrency: updated.currency,
+      balanceAccountId: updated.id,
+    );
+
+    // Если на скриншоте только остаток (без операций) — сразу закрываем диалог в один клик.
+    if (_draftRows.isEmpty) {
+      Navigator.of(context).pop(
+        ReceiptScanResult(
+          transactions: const <GeminiParsedTransaction>[],
+          usedGeminiVision: _usedGemini,
+          documentKind: _documentKind,
+          selectedAccountId: updated.id,
+          appliedBalanceSnapshot: appliedSnapshot,
+          statusMessage:
+              'Баланс «${updated.name}» обновлён: ${MoneyFormatter.format(updated.balance, updated.currency)}',
+        ),
+      );
+      return;
+    }
+
+    // Если помимо остатка есть ещё и транзакции, фиксируем баланс и позволяем
+    // либо завершить кнопкой «Готово», либо дополнительно добавить операции.
+    setState(() {
+      _balanceApplied = true;
+      _balanceSnapshot = appliedSnapshot;
+    });
+  }
+
+  void _closeWithAppliedBalanceOnly() {
+    final snapshot = _balanceSnapshot;
+    if (!_balanceApplied || snapshot == null) {
+      Navigator.of(context).pop();
+      return;
+    }
+    final acc = ref.read(champStateProvider).accountById(snapshot.balanceAccountId);
+    final accName = acc?.name ?? snapshot.balanceAccountId;
+    Navigator.of(context).pop(
+      ReceiptScanResult(
+        transactions: const <GeminiParsedTransaction>[],
+        usedGeminiVision: _usedGemini,
+        documentKind: _documentKind,
+        selectedAccountId: snapshot.balanceAccountId,
+        appliedBalanceSnapshot: snapshot,
+        statusMessage:
+            'Баланс «$accName» обновлён: ${MoneyFormatter.format(snapshot.detectedBalance, snapshot.balanceCurrency)}',
+      ),
+    );
+  }
+
+  void _confirmAddAll({bool alsoApplyBalance = false}) {
     final resultItems = <GeminiParsedTransaction>[];
     for (final row in _draftRows) {
       final amount = row.parsedAmount;
@@ -401,14 +521,26 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
 
     if (resultItems.isEmpty) return;
 
+    DetectedBalanceSnapshot? appliedBalance;
+    if (_balanceSnapshot != null && (alsoApplyBalance || _balanceApplied)) {
+      final acc = ref.read(champStateProvider).accountById(_balanceAccountId);
+      appliedBalance = DetectedBalanceSnapshot(
+        detectedBalance: _balanceSnapshot!.detectedBalance,
+        balanceCurrency: acc?.currency ?? _balanceSnapshot!.balanceCurrency,
+        balanceAccountId: _balanceAccountId,
+      );
+    }
+
     Navigator.of(context).pop(
       ReceiptScanResult(
         transactions: resultItems,
         usedGeminiVision: _usedGemini,
         documentKind: _documentKind,
         selectedAccountId: _selectedAccountId,
-        statusMessage:
-            'Добавлено расходов (${resultItems.length}) из «${_documentKind.label}»',
+        appliedBalanceSnapshot: appliedBalance,
+        statusMessage: appliedBalance != null
+            ? 'Добавлено расходов (${resultItems.length}) и обновлён баланс'
+            : 'Добавлено расходов (${resultItems.length}) из «${_documentKind.label}»',
       ),
     );
   }
@@ -417,7 +549,7 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
   Widget build(BuildContext context) {
     final c = context.champColors;
     final hasKey = ref.watch(geminiApiKeyProvider).isNotEmpty;
-    final isPreview = _draftRows.isNotEmpty;
+    final isPreview = _draftRows.isNotEmpty || _balanceSnapshot != null;
 
     return Dialog(
       backgroundColor: c.bgPrimary,
@@ -537,7 +669,7 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
                           ),
                           const SizedBox(height: 10),
                           Text(
-                            'ТОВАРНЫЙ ЧЕК  •  СКРИН ВЫПИСКИ',
+                            'ЧЕК  •  ВЫПИСКА  •  БАЛАНС',
                             textAlign: TextAlign.center,
                             style: ChampTypography.mono(
                               fontSize: 11,
@@ -547,9 +679,9 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
                           ),
                           const SizedBox(height: 6),
                           Text(
-                            'ИИ автоматически определит тип документа,\n'
-                            'сгруппирует товары по подразделам\n'
-                            'или извлечёт каждую операцию из выписки.',
+                            'ИИ отличит экран баланса («Залишок»)\n'
+                            'от чека или выписки, предложит обновить\n'
+                            'остаток кошелька или добавить расходы.',
                             textAlign: TextAlign.center,
                             style: TextStyle(
                               fontSize: 11.5,
@@ -690,6 +822,149 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
     );
   }
 
+  /// Монохромная карточка «ОБНАРУЖЕН ОСТАТОК ПО СЧЁТУ» с селектором кошелька и кнопкой обновления.
+  Widget _buildBalanceSnapshotCard(ChampColors c, ChampAppState appState) {
+    final snapshot = _balanceSnapshot!;
+    final validBalanceAccountId =
+        appState.accounts.any((a) => a.id == _balanceAccountId)
+            ? _balanceAccountId
+            : (appState.accounts.isNotEmpty
+                ? appState.accounts.first.id
+                : _balanceAccountId);
+
+    return Container(
+      key: const ValueKey<String>('vision_balance_snapshot_card'),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: c.bgSecondary,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(
+          color: _balanceApplied ? c.border : c.textPrimary,
+          width: 1,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Expanded(
+                child: Text(
+                  'ОБНАРУЖЕН ОСТАТОК ПО СЧЁТУ',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ChampTypography.mono(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w700,
+                    color: c.textPrimary,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 6),
+              ChampBadge(
+                label: _balanceApplied
+                    ? 'ОБНОВЛЕНО ✓'
+                    : snapshot.balanceCurrency.code,
+                inverted: _balanceApplied,
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text(
+            MoneyFormatter.format(
+              snapshot.detectedBalance,
+              snapshot.balanceCurrency,
+            ),
+            key: const ValueKey<String>('vision_detected_balance_amount'),
+            style: ChampTypography.mono(
+              fontSize: 22,
+              fontWeight: FontWeight.w800,
+              color: c.textPrimary,
+            ),
+          ),
+          const SizedBox(height: 10),
+          Text(
+            'КОШЕЛЁК ДЛЯ ОБНОВЛЕНИЯ',
+            style: ChampTypography.mono(fontSize: 9.5, color: c.textSecondary),
+          ),
+          const SizedBox(height: 6),
+          DropdownButtonFormField<String>(
+            key: const ValueKey<String>('vision_balance_account_dropdown'),
+            value: validBalanceAccountId,
+            isExpanded: true,
+            dropdownColor: c.bgPrimary,
+            style: ChampTypography.mono(fontSize: 12, color: c.textPrimary),
+            decoration: const InputDecoration(
+              isDense: true,
+              contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+            ),
+            items: appState.accounts
+                .map(
+                  (a) => DropdownMenuItem<String>(
+                    value: a.id,
+                    child: Text(
+                      '${a.name} (${MoneyFormatter.format(a.balance, a.currency)})',
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                )
+                .toList(),
+            onChanged: _balanceApplied
+                ? null
+                : (v) {
+                    if (v != null) setState(() => _balanceAccountId = v);
+                  },
+          ),
+          const SizedBox(height: 10),
+          if (_balanceApplied)
+            Row(
+              children: <Widget>[
+                Icon(Icons.check_circle_outline, size: 15, color: c.textPrimary),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    'Баланс кошелька обновлён и сохранён',
+                    style: ChampTypography.mono(
+                      fontSize: 11,
+                      color: c.textSecondary,
+                    ),
+                  ),
+                ),
+              ],
+            )
+          else
+            ChampPrimaryButton(
+              key: const ValueKey<String>('vision_apply_balance_button'),
+              onPressed: _applyDetectedBalanceOnly,
+              minHeight: 42,
+              child: Text(
+                'Обновить баланс счёта',
+                style: ChampTypography.mono(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w700,
+                  color: c.accentText,
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  String _previewBadgeLabel() {
+    switch (_documentKind) {
+      case ReceiptDocumentKind.bankStatement:
+        return 'ВЫПИСКА';
+      case ReceiptDocumentKind.balanceScreen:
+        return 'БАЛАНС';
+      case ReceiptDocumentKind.receipt:
+      case ReceiptDocumentKind.unknown:
+        return _balanceSnapshot != null && _draftRows.isEmpty
+            ? 'БАЛАНС'
+            : 'ЧЕК';
+    }
+  }
+
   Widget _buildPreviewStep(BuildContext context, ChampColors c) {
     final appState = ref.watch(champStateProvider);
     final selectedAcc = appState.accountById(_selectedAccountId) ??
@@ -705,6 +980,9 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
     });
 
     final validCount = _draftRows.where((r) => r.parsedAmount > 0).length;
+    final hasTransactions = _draftRows.isNotEmpty;
+    final hasBalance = _balanceSnapshot != null;
+    final canApplyBoth = hasBalance && !_balanceApplied && validCount > 0;
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -718,7 +996,9 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[
                   Text(
-                    'ПРЕДПРОСМОТР РАСХОДОВ (${_draftRows.length})',
+                    hasTransactions
+                        ? 'ПРЕДПРОСМОТР РАСХОДОВ (${_draftRows.length})'
+                        : 'БАЛАНС ПО СКРИНШОТУ',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: ChampTypography.mono(
@@ -731,16 +1011,26 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
                   Row(
                     children: <Widget>[
                       ChampBadge(
-                        label: _documentKind == ReceiptDocumentKind.bankStatement
-                            ? 'ВЫПИСКА'
-                            : 'ЧЕК',
+                        label: _previewBadgeLabel(),
                         inverted: true,
                       ),
                       const SizedBox(width: 6),
-                      if (selectedAcc != null)
+                      if (hasTransactions && selectedAcc != null)
                         Expanded(
                           child: Text(
                             'Итого: ${MoneyFormatter.format(totalInSelectedCurrency, selectedAcc.currency)}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: ChampTypography.mono(
+                              fontSize: 11,
+                              color: c.textSecondary,
+                            ),
+                          ),
+                        )
+                      else if (hasBalance)
+                        Expanded(
+                          child: Text(
+                            'Без ложных списаний',
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: ChampTypography.mono(
@@ -755,7 +1045,9 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
               ),
             ),
             IconButton(
-              onPressed: () => Navigator.of(context).pop(),
+              onPressed: _balanceApplied
+                  ? _closeWithAppliedBalanceOnly
+                  : () => Navigator.of(context).pop(),
               icon: Icon(
                 Icons.close_rounded,
                 size: 18,
@@ -768,82 +1060,132 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
         ),
         const SizedBox(height: 12),
 
-        // Выбор счёта списания для всех распознанных позиций
-        Text(
-          'СЧЁТ СПИСАНИЯ',
-          style: ChampTypography.mono(fontSize: 10, color: c.textSecondary),
-        ),
-        const SizedBox(height: 6),
-        DropdownButtonFormField<String>(
-          value: _selectedAccountId,
-          isExpanded: true,
-          dropdownColor: c.bgPrimary,
-          style: ChampTypography.mono(fontSize: 12, color: c.textPrimary),
-          decoration: const InputDecoration(
-            isDense: true,
-            contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 9),
-          ),
-          items: appState.accounts
-              .map(
-                (a) => DropdownMenuItem<String>(
-                  value: a.id,
-                  child: Text(
-                    '${a.name} (${MoneyFormatter.format(a.balance, a.currency)})',
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-              )
-              .toList(),
-          onChanged: (v) {
-            if (v != null) setState(() => _selectedAccountId = v);
-          },
-        ),
-        const SizedBox(height: 12),
-
-        // Прокручиваемый список распознанных строк
+        // Прокручиваемое содержимое предпросмотра (блок баланса + список операций)
         Flexible(
-          child: ListView.separated(
-            shrinkWrap: true,
-            itemCount: _draftRows.length,
-            separatorBuilder: (_, __) => const SizedBox(height: 10),
-            itemBuilder: (context, index) {
-              final row = _draftRows[index];
-              return _buildDraftRowCard(c, appState, row);
-            },
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                if (hasBalance) ...[
+                  _buildBalanceSnapshotCard(c, appState),
+                  if (hasTransactions) const SizedBox(height: 14),
+                ],
+                if (hasTransactions) ...[
+                  // Выбор счёта списания для всех распознанных позиций
+                  Text(
+                    'СЧЁТ СПИСАНИЯ',
+                    style: ChampTypography.mono(
+                      fontSize: 10,
+                      color: c.textSecondary,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  DropdownButtonFormField<String>(
+                    value: _selectedAccountId,
+                    isExpanded: true,
+                    dropdownColor: c.bgPrimary,
+                    style: ChampTypography.mono(
+                      fontSize: 12,
+                      color: c.textPrimary,
+                    ),
+                    decoration: const InputDecoration(
+                      isDense: true,
+                      contentPadding: EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 9,
+                      ),
+                    ),
+                    items: appState.accounts
+                        .map(
+                          (a) => DropdownMenuItem<String>(
+                            value: a.id,
+                            child: Text(
+                              '${a.name} (${MoneyFormatter.format(a.balance, a.currency)})',
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        )
+                        .toList(),
+                    onChanged: (v) {
+                      if (v != null) setState(() => _selectedAccountId = v);
+                    },
+                  ),
+                  const SizedBox(height: 12),
+                  for (var i = 0; i < _draftRows.length; i++) ...[
+                    if (i > 0) const SizedBox(height: 10),
+                    _buildDraftRowCard(c, appState, _draftRows[i]),
+                  ],
+                ],
+              ],
+            ),
           ),
         ),
         const SizedBox(height: 14),
 
         // Нижняя панель действий
+        if (canApplyBoth) ...[
+          ChampPrimaryButton(
+            key: const ValueKey<String>('vision_apply_both_button'),
+            onPressed: () => _confirmAddAll(alsoApplyBalance: true),
+            minHeight: 42,
+            child: Text(
+              'Обновить баланс + добавить ($validCount)',
+              style: ChampTypography.mono(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w700,
+                color: c.accentText,
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
+        ],
         Row(
           children: <Widget>[
             ChampOutlineButton(
-              onPressed: _resetToPicker,
+              onPressed: _balanceApplied
+                  ? _closeWithAppliedBalanceOnly
+                  : _resetToPicker,
               minHeight: 42,
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
               child: Text(
-                'Назад',
+                _balanceApplied ? 'Готово' : 'Назад',
                 style: ChampTypography.mono(
                   fontSize: 11.5,
                   color: c.textPrimary,
                 ),
               ),
             ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: ChampPrimaryButton(
-                onPressed: validCount > 0 ? _confirmAddAll : null,
-                minHeight: 42,
-                child: Text(
-                  'Добавить все ($validCount)',
-                  style: ChampTypography.mono(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w700,
-                    color: c.accentText,
-                  ),
-                ),
+            if (hasTransactions) ...[
+              const SizedBox(width: 8),
+              Expanded(
+                child: canApplyBoth
+                    ? ChampOutlineButton(
+                        onPressed: validCount > 0 ? _confirmAddAll : null,
+                        minHeight: 42,
+                        child: Text(
+                          'Только операции ($validCount)',
+                          style: ChampTypography.mono(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w700,
+                            color: c.textPrimary,
+                          ),
+                        ),
+                      )
+                    : ChampPrimaryButton(
+                        onPressed: validCount > 0 ? _confirmAddAll : null,
+                        minHeight: 42,
+                        child: Text(
+                          'Добавить все ($validCount)',
+                          style: ChampTypography.mono(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                            color: c.accentText,
+                          ),
+                        ),
+                      ),
               ),
-            ),
+            ],
           ],
         ),
       ],

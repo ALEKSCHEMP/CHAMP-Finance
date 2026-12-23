@@ -12,6 +12,7 @@ import 'storage_service.dart';
 enum ReceiptDocumentKind {
   receipt('Товарный чек'),
   bankStatement('Банковская выписка'),
+  balanceScreen('Баланс счёта'),
   unknown('Изображение');
 
   const ReceiptDocumentKind(this.label);
@@ -20,6 +21,14 @@ enum ReceiptDocumentKind {
 
   static ReceiptDocumentKind fromRaw(String? value) {
     final normalized = (value ?? '').toLowerCase().trim();
+    if (normalized == 'balance_screen' ||
+        normalized == 'balance_snapshot' ||
+        normalized == 'account_balance' ||
+        normalized == 'balance' ||
+        normalized.contains('залишок') ||
+        normalized.contains('баланс')) {
+      return ReceiptDocumentKind.balanceScreen;
+    }
     if (normalized == 'bank_statement' ||
         normalized == 'statement' ||
         normalized.contains('выписк')) {
@@ -30,6 +39,25 @@ enum ReceiptDocumentKind {
     }
     return ReceiptDocumentKind.unknown;
   }
+}
+
+/// Снимок текущего баланса счёта, обнаруженный CHAMP Vision на скриншоте банка
+/// (например, строка «Залишок 26 927.05 ₴» в Monobank, «Доступно» в Приват24 или баланс WhiteBIT).
+class DetectedBalanceSnapshot {
+  const DetectedBalanceSnapshot({
+    required this.detectedBalance,
+    required this.balanceCurrency,
+    required this.balanceAccountId,
+  });
+
+  /// Обнаруженный остаток на счёте (неотрицательное число, округлённое до 2 знаков).
+  final double detectedBalance;
+
+  /// Валюта обнаруженного баланса (`UAH`, `USD`, `EUR`, `USDT`).
+  final ChampCurrency balanceCurrency;
+
+  /// ID наиболее подходящего кошелька пользователя (`mono_black`, `privat_payout` и т.д.).
+  final String balanceAccountId;
 }
 
 /// Распознанная ИИ (или локальным парсером) финансовая операция.
@@ -86,13 +114,14 @@ class GeminiParsedTransaction {
   }
 }
 
-/// Результат разбора текста, аудиозаписи или изображения (чека / банковской выписки).
+/// Результат разбора текста, аудиозаписи или изображения (чека / банковской выписки / баланса).
 class AiParseResult {
   const AiParseResult({
     required this.transactions,
     required this.usedGemini,
     this.fallbackReason,
     this.documentKind = ReceiptDocumentKind.unknown,
+    this.balanceSnapshot,
     this.transcript,
     this.usedModel,
   });
@@ -102,6 +131,9 @@ class AiParseResult {
   final String? fallbackReason;
   final ReceiptDocumentKind documentKind;
 
+  /// Обнаруженный на скриншоте текущий остаток счёта (`Залишок` / `Баланс` / `Доступно`).
+  final DetectedBalanceSnapshot? balanceSnapshot;
+
   /// Расшифровка голосовой команды (заполняется при анализе аудио через Gemini).
   final String? transcript;
 
@@ -110,6 +142,8 @@ class AiParseResult {
 
   bool get isEmpty => transactions.isEmpty;
   bool get isNotEmpty => transactions.isNotEmpty;
+  bool get hasBalanceSnapshot => balanceSnapshot != null;
+  bool get hasAnyResult => transactions.isNotEmpty || balanceSnapshot != null;
 }
 
 /// Результат проверки подключения к Gemini API.
@@ -520,8 +554,26 @@ class GeminiAiService {
     }
   }
 
-  /// Мультимодально анализирует фото товарного чека или скриншот мобильного банкинга
-  /// (Monobank, Приват24, WhiteBIT) через `gemini-2.5-flash` с авто-фолбэком модели при HTTP 404/400.
+  /// Алиас для анализа фото чека, выписки или экрана баланса счёта (`CHAMP Vision`).
+  Future<AiParseResult> analyzeReceiptOrStatement(
+    Uint8List imageBytes,
+    String mimeType,
+    List<Account> accounts, {
+    Map<String, List<String>>? categoryTree,
+    Duration timeout = const Duration(seconds: 25),
+  }) {
+    return parseReceiptImage(
+      imageBytes,
+      mimeType,
+      accounts,
+      categoryTree: categoryTree,
+      timeout: timeout,
+    );
+  }
+
+  /// Мультимодально анализирует фото товарного чека, скриншот мобильного банкинга
+  /// или экран баланса счёта (Monobank, Приват24, WhiteBIT) через `gemini-2.5-flash`
+  /// с авто-фолбэком модели при HTTP 404/400.
   Future<AiParseResult> parseReceiptImage(
     Uint8List imageBytes,
     String mimeType,
@@ -543,7 +595,7 @@ class GeminiAiService {
         transactions: <GeminiParsedTransaction>[],
         usedGemini: false,
         fallbackReason:
-            'Для анализа реальных чеков и выписок укажите API-ключ Gemini в настройках AI',
+            'Для анализа реальных чеков, выписок и баланса укажите API-ключ Gemini в настройках AI',
       );
     }
 
@@ -576,12 +628,12 @@ class GeminiAiService {
         accounts,
         categoryTree: categoryTree,
       );
-      if (parsedDoc.transactions.isEmpty) {
+      if (parsedDoc.transactions.isEmpty && parsedDoc.balanceSnapshot == null) {
         return const AiParseResult(
           transactions: <GeminiParsedTransaction>[],
           usedGemini: false,
           fallbackReason:
-              'Не удалось извлечь расходы с изображения. Попробуйте более четкое фото или скриншот.',
+              'Не удалось извлечь расходы или баланс с изображения. Попробуйте более четкое фото или скриншот.',
         );
       }
 
@@ -589,6 +641,7 @@ class GeminiAiService {
         transactions: parsedDoc.transactions,
         usedGemini: true,
         documentKind: parsedDoc.documentKind,
+        balanceSnapshot: parsedDoc.balanceSnapshot,
         usedModel: call.model,
       );
     } catch (_) {
@@ -734,11 +787,119 @@ class GeminiAiService {
     return result;
   }
 
-  /// Разбирает JSON-ответ Gemini Vision для товарного чека или банковской выписки
-  /// с определением типа документа и извлечением массива распознанных расходов.
+  /// Проверяет, не является ли элемент списка транзакций ошибочно распознанной строкой
+  /// остатка/баланса счёта («Залишок», «Баланс», «Остаток после операции», «Доступно»).
+  static bool _isLikelyBalanceRow(
+    Map<String, dynamic> item,
+    DetectedBalanceSnapshot? snapshot,
+  ) {
+    final title = ((item['title'] as String?) ??
+            (item['description'] as String?) ??
+            (item['merchant'] as String?) ??
+            '')
+        .toLowerCase()
+        .trim();
+
+    final hasBalanceKeyword = title.contains('залишок') ||
+        title.contains('остаток') ||
+        title.contains('баланс') ||
+        title.contains('на рахунку') ||
+        title.contains('на счете') ||
+        title.contains('на счёте') ||
+        title == 'доступно' ||
+        title.startsWith('доступно ') ||
+        title == 'balance' ||
+        title.startsWith('balance ') ||
+        title.contains('remaining balance') ||
+        title.contains('available balance');
+
+    if (hasBalanceKeyword) return true;
+
+    // Дополнительная защита: если найден balanceSnapshot, а сумма в item совпадает
+    // с detectedBalance и название пустое или техническое — не добавляем как расход.
+    if (snapshot != null) {
+      final parsedAmount = _parseNumericValue(item['amount'])?.abs();
+      if (parsedAmount != null &&
+          (parsedAmount - snapshot.detectedBalance).abs() < 0.01 &&
+          (title.isEmpty ||
+              title == 'monobank' ||
+              title == 'приват24' ||
+              title == 'приватбанк' ||
+              title == 'whitebit' ||
+              title == 'счет' ||
+              title == 'счёт' ||
+              title == 'карта')) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  /// Безопасно парсит число из JSON (число или строка вида `"26 927,05 ₴"`).
+  static double? _parseNumericValue(dynamic raw) {
+    if (raw == null) return null;
+    if (raw is num) return raw.toDouble();
+    final cleaned = raw
+        .toString()
+        .replaceAll(RegExp(r'[\s\u00A0\u202F₴$€]'), '')
+        .replaceAll(',', '.')
+        .replaceAll(RegExp(r'[^0-9.\-]'), '');
+    if (cleaned.isEmpty) return null;
+    return double.tryParse(cleaned);
+  }
+
+  /// Извлекает снимок текущего остатка счёта (`balanceSnapshot`) из ответа Gemini Vision.
+  static DetectedBalanceSnapshot? _parseBalanceSnapshot(
+    Map<String, dynamic> decoded,
+    List<Account> accounts,
+  ) {
+    Map<String, dynamic>? source;
+    final nested = decoded['balanceSnapshot'] ?? decoded['balance_snapshot'];
+    if (nested is Map<String, dynamic>) {
+      source = nested;
+    } else if (decoded.containsKey('detectedBalance') ||
+        decoded.containsKey('detected_balance')) {
+      source = decoded;
+    }
+    if (source == null) return null;
+
+    final rawBalance = source['detectedBalance'] ??
+        source['detected_balance'] ??
+        source['balance'] ??
+        source['amount'];
+    final parsedBalance = _parseNumericValue(rawBalance);
+    if (parsedBalance == null || parsedBalance < 0) return null;
+
+    final rawCurrency = (source['balanceCurrency'] as String?) ??
+        (source['balance_currency'] as String?) ??
+        (source['currency'] as String?);
+    final currency = ChampCurrency.fromCode(rawCurrency);
+
+    final rawAccountHint = (source['balanceAccountId'] as String?) ??
+        (source['balance_account_id'] as String?) ??
+        (source['accountId'] as String?) ??
+        (source['accountName'] as String?) ??
+        (source['bank'] as String?);
+    final resolvedAccount = _resolveAccount(
+      hint: rawAccountHint,
+      currency: currency,
+      accounts: accounts,
+    );
+
+    return DetectedBalanceSnapshot(
+      detectedBalance: double.parse(parsedBalance.toStringAsFixed(2)),
+      balanceCurrency: currency,
+      balanceAccountId: resolvedAccount.id,
+    );
+  }
+
+  /// Разбирает JSON-ответ Gemini Vision для товарного чека, банковской выписки
+  /// или скриншота баланса счёта с извлечением `balanceSnapshot` и массива расходов.
   static ({
     ReceiptDocumentKind documentKind,
     List<GeminiParsedTransaction> transactions,
+    DetectedBalanceSnapshot? balanceSnapshot,
   }) parseReceiptDocumentResponseJson(
     String rawResponseBody,
     List<Account> accounts, {
@@ -749,6 +910,7 @@ class GeminiAiService {
       return (
         documentKind: ReceiptDocumentKind.unknown,
         transactions: const <GeminiParsedTransaction>[],
+        balanceSnapshot: null,
       );
     }
 
@@ -759,6 +921,7 @@ class GeminiAiService {
       final result = <GeminiParsedTransaction>[];
       for (final item in decoded) {
         if (item is! Map<String, dynamic>) continue;
+        if (_isLikelyBalanceRow(item, null)) continue;
         final normalized = <String, dynamic>{
           ...item,
           if (item['type'] == null) 'type': 'expense',
@@ -775,6 +938,7 @@ class GeminiAiService {
             ? ReceiptDocumentKind.receipt
             : ReceiptDocumentKind.unknown,
         transactions: result,
+        balanceSnapshot: null,
       );
     }
 
@@ -784,13 +948,15 @@ class GeminiAiService {
             (decoded['document_type'] as String?) ??
             (decoded['documentKind'] as String?),
       );
+      final balanceSnapshot = _parseBalanceSnapshot(decoded, accounts);
 
-      // 2. Структурированный формат: {documentType, items: [...]} или {transactions: [...]}
+      // 2. Структурированный формат: {documentType, balanceSnapshot?, items: [...]}
       final listRaw = decoded['items'] ?? decoded['transactions'];
       if (listRaw is List<dynamic>) {
         final result = <GeminiParsedTransaction>[];
         for (final item in listRaw) {
           if (item is! Map<String, dynamic>) continue;
+          if (_isLikelyBalanceRow(item, balanceSnapshot)) continue;
           final normalized = <String, dynamic>{
             ...item,
             if (item['type'] == null) 'type': 'expense',
@@ -802,15 +968,40 @@ class GeminiAiService {
           );
           if (tx != null) result.add(tx);
         }
+        final resolvedKind = kind != ReceiptDocumentKind.unknown
+            ? kind
+            : (result.isEmpty && balanceSnapshot != null
+                ? ReceiptDocumentKind.balanceScreen
+                : ReceiptDocumentKind.receipt);
+        return (
+          documentKind: resolvedKind,
+          transactions: result,
+          balanceSnapshot: balanceSnapshot,
+        );
+      }
+
+      // Если пришёл чистый снимок баланса без поля items/transactions.
+      if (balanceSnapshot != null && decoded['amount'] == null) {
         return (
           documentKind: kind == ReceiptDocumentKind.unknown
-              ? ReceiptDocumentKind.receipt
+              ? ReceiptDocumentKind.balanceScreen
               : kind,
-          transactions: result,
+          transactions: const <GeminiParsedTransaction>[],
+          balanceSnapshot: balanceSnapshot,
         );
       }
 
       // 3. Обратная совместимость со старым одиночным форматом чека.
+      if (_isLikelyBalanceRow(decoded, balanceSnapshot)) {
+        return (
+          documentKind: balanceSnapshot != null
+              ? ReceiptDocumentKind.balanceScreen
+              : kind,
+          transactions: const <GeminiParsedTransaction>[],
+          balanceSnapshot: balanceSnapshot,
+        );
+      }
+
       final merchant = (decoded['merchant'] as String?)?.trim();
       final desc = ((decoded['title'] as String?) ??
               (decoded['description'] as String?))
@@ -838,12 +1029,14 @@ class GeminiAiService {
         transactions: tx != null
             ? <GeminiParsedTransaction>[tx]
             : const <GeminiParsedTransaction>[],
+        balanceSnapshot: balanceSnapshot,
       );
     }
 
     return (
       documentKind: ReceiptDocumentKind.unknown,
       transactions: const <GeminiParsedTransaction>[],
+      balanceSnapshot: null,
     );
   }
 
@@ -1401,7 +1594,8 @@ $_accountSynonymsPromptRules
   }
 
   /// Формирует тело мультимодального запроса в Gemini Vision (`gemini-2.5-flash`)
-  /// для распознавания фото бумажных чеков и скриншотов мобильного банкинга (Monobank, Приват24, WhiteBIT).
+  /// для распознавания фото бумажных чеков, скриншотов мобильного банкинга (Monobank, Приват24, WhiteBIT)
+  /// и экранов текущего остатка счёта (`balanceSnapshot`).
   static Map<String, dynamic> buildReceiptRequestBody(
     Uint8List imageBytes,
     String mimeType,
@@ -1419,7 +1613,7 @@ $_accountSynonymsPromptRules
 
     final prompt = '''
 Ты финансовый AI-аналитик изображений приложения CHAMP Finance.
-Проанализируй прикреплённое изображение (base64) и извлеки ВСЕ расходы в строгий JSON.
+Проанализируй прикреплённое изображение (base64) и верни строгий JSON: отдельно список расходов (`items`) и отдельно снимок остатка счёта (`balanceSnapshot`), если на экране показан текущий баланс карты/кошелька.
 Сегодняшняя дата: $today.
 
 Доступные счета пользователя:
@@ -1429,17 +1623,36 @@ $accountsDesc
 $categoriesDesc
 
 $_accountSynonymsPromptRules
-Инструкции по типу документа:
-1. Определи тип изображения (`documentType`):
-   - `receipt` — если это фото/скан бумажного или электронного товарного/фискального чека (супермаркет, аптека, кофейня, АЗС и т.д.).
-     В этом случае разбери товарные позиции чека и СГРУППИРУЙ однородные товары по подразделам внутри раздела (например: «Продукты» -> «Мясо и птица», «Продукты» -> «Кофе и напитки», «Продукты» -> «Молочные продукты»), учитывая скидки так, чтобы сумма групп соответствовала итогу чека. В поле `title` укажи краткое название магазина и группы товаров (например: «Сільпо: курица, говядина»).
-   - `bank_statement` — если это скриншот мобильного банкинга / выписки (Monobank, Приват24, WhiteBIT, Revolut и др.).
-     В этом случае извлеки КАЖДУЮ расходную операцию отдельной записью: дату (`YYYY-MM-DD`), сумму (положительным числом), валюту (`UAH`/`USD`/`EUR`/`USDT`), название мерчанта/операции (`title`), раздел (`category`), подраздел (`subCategory`) и подходящую карту/счёт (`accountId`). Входящие пополнения и заголовки интерфейса не включай.
+Инструкции по типу документа (`documentType`):
+1. `receipt` — фото/скан бумажного или электронного товарного/фискального чека (супермаркет, аптека, кофейня, АЗС и т.д.).
+   Разбери товарные позиции чека и СГРУППИРУЙ однородные товары по подразделам внутри раздела (например: «Продукты» -> «Мясо и птица», «Продукты» -> «Кофе и напитки», «Продукты» -> «Молочные продукты»), учитывая скидки так, чтобы сумма групп соответствовала итогу чека. В поле `title` укажи краткое название магазина и группы товаров (например: «Сільпо: курица, говядина»).
+2. `bank_statement` — скриншот мобильного банкинга, ленты выписки или экрана деталей операции (Monobank, Приват24, WhiteBIT, Revolut и др.).
+   Извлеки КАЖДУЮ расходную операцию отдельной записью в `items`: дату (`YYYY-MM-DD`), сумму (положительным числом), валюту (`UAH`/`USD`/`EUR`/`USDT`), название мерчанта/операции (`title`), раздел (`category`), подраздел (`subCategory`) и подходящую карту/счёт (`accountId`).
+3. `balance_screen` — скриншот главного экрана карты/кошелька или баланса без новых расходных операций (в этом случае `items` должен быть пустым массивом `[]`, а `balanceSnapshot` — заполнен).
+
+Снимок баланса счёта (`balanceSnapshot`):
+- Если на скриншоте экрана банка (главный экран карты, выписка или экран деталей одной операции с блоком «Залишок» / «Баланс» / «Доступно» / «На рахунку» / «Остаток после операции») показан текущий остаток средств на счёте, ОБЯЗАТЕЛЬНО заполни объект `balanceSnapshot`:
+  - `detectedBalance`: число (`number`), например `26927.05` (из поля «Залишок» / «Баланс» / «Доступно»);
+  - `balanceCurrency`: строка (`UAH`, `USD`, `EUR`, `USDT`);
+  - `balanceAccountId`: ID кошелька из списка доступных счетов, определённый по интерфейсу банка:
+    * чёрный интерфейс / чёрная карта Monobank -> `mono_black`;
+    * белый интерфейс / белая карта Monobank -> `mono_white`;
+    * Приват24 карта «Для выплат» / дебетовая -> `privat_payout`;
+    * Приват24 карта «Универсальная» / кредитный лимит -> `privat_credit`;
+    * Приват24 «Конверт» -> `privat_envelope`;
+    * WhiteBIT / USDT -> `whitebit_usdt`.
+- Если на изображении (например, на бумажном чеке супермаркета) нет информации о текущем остатке на банковском счёте, НЕ включай `balanceSnapshot` (или оставь его null).
+
+КРИТИЧЕСКОЕ ПРАВИЛО (ЗАПРЕТ ЛОЖНЫХ СПИСАНИЙ):
+- НИКОГДА не записывай сумму из поля «Залишок» / «Баланс» / «Доступно» / «На рахунку» / «Остаток после операции» как расход или доход в массив `items`!
+- Если на скриншоте открыт экран деталей одной операции (где сверху сумма самой операции, например оплата Apple Pay `-450.00 ₴`, а ниже блок «Залишок 26 927.05 ₴»):
+  * в `items` добавь ТОЛЬКО саму расходную операцию (`450.00`), если она есть;
+  * в `balanceSnapshot` запиши `detectedBalance: 26927.05`, `balanceCurrency: "UAH"`, `balanceAccountId: "mono_black"`.
+- Если на скриншоте виден только остаток («Залишок 26 927.05 ₴») без расходной операции — верни `documentType: "balance_screen"`, `items: []` и заполненный `balanceSnapshot`.
 
 Правила категоризации:
 - В первую очередь используй существующие разделы и подразделы пользователя из списка выше.
 - Если среди существующих нет подходящего подраздела, создай новый лаконичный и логичный подраздел на русском языке (1–3 слова).
-- Если на скриншоте виден конкретный банк/карта (Monobank Black/White, Приват24 «Для выплат» или «Универсальная», WhiteBIT), обязательно подбери точный `accountId` из списка счетов.
 - Дату приводи строго к формату `YYYY-MM-DD`; если год не указан, используй текущий год из сегодняшней даты ($today).
 ''';
 
@@ -1465,7 +1678,24 @@ $_accountSynonymsPromptRules
           'properties': <String, dynamic>{
             'documentType': <String, dynamic>{
               'type': 'STRING',
-              'enum': <String>['receipt', 'bank_statement'],
+              'enum': <String>['receipt', 'bank_statement', 'balance_screen'],
+            },
+            'balanceSnapshot': <String, dynamic>{
+              'type': 'OBJECT',
+              'nullable': true,
+              'properties': <String, dynamic>{
+                'detectedBalance': <String, dynamic>{'type': 'NUMBER'},
+                'balanceCurrency': <String, dynamic>{
+                  'type': 'STRING',
+                  'enum': <String>['UAH', 'USD', 'EUR', 'USDT'],
+                },
+                'balanceAccountId': <String, dynamic>{'type': 'STRING'},
+              },
+              'required': <String>[
+                'detectedBalance',
+                'balanceCurrency',
+                'balanceAccountId',
+              ],
             },
             'items': <String, dynamic>{
               'type': 'ARRAY',

@@ -1787,5 +1787,159 @@ void main() {
       expect(imported.accountById('privat_payout')!.balance, 0.0);
       expect(imported.accountById('mono_white')!.balance, 98765.43);
     });
+
+    test(
+        'CHAMP Vision распознаёт balanceSnapshot (Monobank Залишок 26 927.05 ₴), не списывает его как расход и обновляет баланс кошелька',
+        () async {
+      final prefs = await SharedPreferences.getInstance();
+      final storage = StorageService(prefs);
+      await storage.saveGeminiApiKey('AIza-balance-key');
+      final accounts = StorageService.createDefaultState().accounts;
+
+      // Проверяем, что системный промпт и JSON-схема включают balanceSnapshot и запрет записи «Залишок» как расхода.
+      final fakePng = Uint8List.fromList(<int>[0x89, 0x50, 0x4E, 0x47, 1, 2, 3]);
+      final reqBody = GeminiAiService.buildReceiptRequestBody(
+        fakePng,
+        'image/png',
+        accounts,
+      );
+      final promptText = (((reqBody['contents'] as List<dynamic>).first
+              as Map<String, dynamic>)['parts'] as List<dynamic>)
+          .first['text'] as String;
+      expect(promptText, contains('balanceSnapshot'));
+      expect(promptText, contains('Залишок'));
+      final schemaProps =
+          ((reqBody['generationConfig'] as Map<String, dynamic>)['responseSchema']
+              as Map<String, dynamic>)['properties'] as Map<String, dynamic>;
+      expect(schemaProps.containsKey('balanceSnapshot'), isTrue);
+
+      var callIndex = 0;
+      final mockClient = MockClient((http.Request request) async {
+        callIndex++;
+        late final String payload;
+        if (callIndex == 1) {
+          // Сценарий 1: экран баланса Monobank с «Залишок 26 927.05 ₴» + тест программной страховки
+          // (даже если модель ошибочно положила строку «Залишок» в items, она должна быть отброшена).
+          payload = jsonEncode(<String, dynamic>{
+            'documentType': 'balance_screen',
+            'balanceSnapshot': <String, dynamic>{
+              'detectedBalance': 26927.05,
+              'balanceCurrency': 'UAH',
+              'balanceAccountId': 'mono_black',
+            },
+            'items': <Map<String, dynamic>>[
+              <String, dynamic>{
+                'title': 'Залишок після операції',
+                'amount': 26927.05,
+                'currency': 'UAH',
+                'category': 'Прочее',
+                'subCategory': 'Баланс',
+                'date': '2026-12-23',
+              },
+            ],
+          });
+        } else {
+          // Сценарий 2: экран деталей одной операции Monobank (оплата Apple Pay 450 ₴ + блок «Залишок 26 927.05 ₴»).
+          payload = jsonEncode(<String, dynamic>{
+            'documentType': 'bank_statement',
+            'balanceSnapshot': <String, dynamic>{
+              'detectedBalance': 26927.05,
+              'balanceCurrency': 'UAH',
+              'balanceAccountId': 'mono_black',
+            },
+            'items': <Map<String, dynamic>>[
+              <String, dynamic>{
+                'title': 'Оплата Apple Pay • Сільпо',
+                'amount': 450.0,
+                'currency': 'UAH',
+                'category': 'Продукты',
+                'subCategory': 'Овощи и фрукты',
+                'accountId': 'mono_black',
+                'date': '2026-12-23',
+              },
+            ],
+          });
+        }
+
+        return http.Response.bytes(
+          utf8.encode(
+            jsonEncode(<String, dynamic>{
+              'candidates': <Map<String, dynamic>>[
+                <String, dynamic>{
+                  'content': <String, dynamic>{
+                    'parts': <Map<String, dynamic>>[
+                      <String, dynamic>{'text': payload},
+                    ],
+                  },
+                },
+              ],
+            }),
+          ),
+          200,
+          headers: const <String, String>{
+            'content-type': 'application/json; charset=utf-8',
+          },
+        );
+      });
+
+      final service = GeminiAiService(
+        httpClient: mockClient,
+        storageService: storage,
+      );
+      addTearDown(service.dispose);
+
+      // 1. Чистый скрин баланса: 0 ложных расходов + корректный balanceSnapshot.
+      final balanceOnly = await service.analyzeReceiptOrStatement(
+        fakePng,
+        'image/png',
+        accounts,
+      );
+      expect(balanceOnly.usedGemini, isTrue);
+      expect(balanceOnly.documentKind, ReceiptDocumentKind.balanceScreen);
+      expect(balanceOnly.transactions, isEmpty);
+      expect(balanceOnly.hasBalanceSnapshot, isTrue);
+      expect(balanceOnly.balanceSnapshot!.detectedBalance, 26927.05);
+      expect(balanceOnly.balanceSnapshot!.balanceCurrency, ChampCurrency.uah);
+      expect(balanceOnly.balanceSnapshot!.balanceAccountId, 'mono_black');
+
+      // 2. Экран деталей операции: отдельно расход 450 ₴ и отдельно balanceSnapshot 26 927.05 ₴.
+      final opWithBalance = await service.analyzeReceiptOrStatement(
+        fakePng,
+        'image/png',
+        accounts,
+      );
+      expect(opWithBalance.usedGemini, isTrue);
+      expect(opWithBalance.documentKind, ReceiptDocumentKind.bankStatement);
+      expect(opWithBalance.transactions.length, 1);
+      expect(opWithBalance.transactions.first.amount, 450.0);
+      expect(opWithBalance.transactions.first.description, contains('Apple Pay'));
+      expect(opWithBalance.balanceSnapshot!.detectedBalance, 26927.05);
+      expect(opWithBalance.balanceSnapshot!.balanceAccountId, 'mono_black');
+
+      // 3. Обновление баланса кошелька в 1 клик через ChampStateNotifier сохраняется в StorageService
+      //    и не затрагивает кредитный лимит карты.
+      final container = ProviderContainer(
+        overrides: [
+          storageServiceProvider.overrideWithValue(storage),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      final beforeLimit =
+          container.read(champStateProvider).accountById('mono_black')!.creditLimit;
+      final beforeTxCount = container.read(champStateProvider).transactions.length;
+
+      final updatedAcc = container
+          .read(champStateProvider.notifier)
+          .setAccountBalance(accountId: 'mono_black', balance: 26927.05);
+      expect(updatedAcc, isNotNull);
+      expect(updatedAcc!.balance, 26927.05);
+      expect(updatedAcc.creditLimit, beforeLimit);
+      expect(container.read(champStateProvider).transactions.length, beforeTxCount);
+      expect(
+        storage.loadState().accountById('mono_black')!.balance,
+        26927.05,
+      );
+    });
   });
 }
