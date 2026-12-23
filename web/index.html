@@ -122,7 +122,7 @@
   <script>
     // 1. Бесшовное удаление HTML-сплеша при готовности Flutter и автообновление кэша PWA
     (function () {
-      var CHAMP_PWA_VERSION = '2026-12-23-vision-balance-snapshot-v11';
+      var CHAMP_PWA_VERSION = '2026-12-23-vision-jpeg-canvas-v12';
       var VERSION_KEY = 'champ_pwa_build_version';
       var flutterReady = false;
       var reloading = false;
@@ -837,6 +837,117 @@
         startRecording: startRecording,
         stopRecording: stopRecording,
         cancelRecording: cancelRecording
+      };
+    })();
+
+    // 4. Перекодирование и сжатие изображений через HTML5 Canvas (HEIC/PNG/WEBP/JPEG -> image/jpeg <= 1600px)
+    window.champImageNormalizer = (function () {
+      function base64ToUint8Array(b64) {
+        var binary = atob(b64);
+        var len = binary.length;
+        var bytes = new Uint8Array(len);
+        for (var i = 0; i < len; i++) {
+          bytes[i] = binary.charCodeAt(i);
+        }
+        return bytes;
+      }
+
+      function renderToJpeg(source, srcWidth, srcHeight, maxSide, quality) {
+        var limit = (typeof maxSide === 'number' && maxSide > 0) ? maxSide : 1600;
+        var q = (typeof quality === 'number' && quality > 0 && quality <= 1) ? quality : 0.88;
+
+        var width = srcWidth || 1;
+        var height = srcHeight || 1;
+        var longest = Math.max(width, height);
+        if (longest > limit) {
+          var ratio = limit / longest;
+          width = Math.max(1, Math.round(width * ratio));
+          height = Math.max(1, Math.round(height * ratio));
+        }
+
+        var canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        var ctx = canvas.getContext('2d');
+        if (!ctx) {
+          throw new Error('Canvas 2D context unavailable');
+        }
+        // Заполняем фон белым, чтобы прозрачные области PNG корректно экспортировались в JPEG.
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, width, height);
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(source, 0, 0, width, height);
+
+        var dataUrl = canvas.toDataURL('image/jpeg', q);
+        var commaIdx = dataUrl.indexOf(',');
+        if (commaIdx === -1) {
+          throw new Error('Invalid JPEG data URL');
+        }
+        return {
+          ok: true,
+          base64: dataUrl.slice(commaIdx + 1),
+          mimeType: 'image/jpeg',
+          width: width,
+          height: height
+        };
+      }
+
+      function decodeViaImageElement(blob) {
+        return new Promise(function (resolve, reject) {
+          var objectUrl = URL.createObjectURL(blob);
+          var img = new Image();
+          img.onload = function () {
+            URL.revokeObjectURL(objectUrl);
+            resolve({ source: img, width: img.naturalWidth || img.width, height: img.naturalHeight || img.height });
+          };
+          img.onerror = function () {
+            URL.revokeObjectURL(objectUrl);
+            reject(new Error('Image decode failed'));
+          };
+          img.src = objectUrl;
+        });
+      }
+
+      function normalizeToJpegBase64(base64Input, mimeType, maxSide, quality) {
+        return new Promise(function (resolve) {
+          try {
+            var bytes = base64ToUint8Array(String(base64Input || ''));
+            var safeType = (mimeType && String(mimeType).indexOf('image/') === 0)
+              ? String(mimeType)
+              : 'image/jpeg';
+            var blob = new Blob([bytes], { type: safeType });
+
+            decodeViaImageElement(blob).then(function (decoded) {
+              var result = renderToJpeg(decoded.source, decoded.width, decoded.height, maxSide, quality);
+              resolve(JSON.stringify(result));
+            }).catch(function () {
+              // Резерв через createImageBitmap (помогает на iOS Safari для нестандартных форматов)
+              if (typeof createImageBitmap === 'function') {
+                createImageBitmap(blob).then(function (bitmap) {
+                  try {
+                    var result = renderToJpeg(bitmap, bitmap.width, bitmap.height, maxSide, quality);
+                    if (typeof bitmap.close === 'function') bitmap.close();
+                    resolve(JSON.stringify(result));
+                  } catch (err) {
+                    if (typeof bitmap.close === 'function') bitmap.close();
+                    resolve(JSON.stringify({ ok: false, error: String(err) }));
+                  }
+                }).catch(function (err) {
+                  resolve(JSON.stringify({ ok: false, error: String(err) }));
+                });
+              } else {
+                resolve(JSON.stringify({ ok: false, error: 'Image decode failed' }));
+              }
+            });
+          } catch (err) {
+            resolve(JSON.stringify({ ok: false, error: String(err) }));
+          }
+        });
+      }
+
+      return {
+        normalizeToJpegBase64: normalizeToJpegBase64
       };
     })();
   </script>

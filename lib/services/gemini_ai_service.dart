@@ -224,8 +224,63 @@ class GeminiAiService {
   /// Проверяет, задан ли пользовательский API-ключ Gemini.
   bool get hasApiKey => _resolveApiKey().isNotEmpty;
 
+  /// Извлекает точное сообщение об ошибке (`error.message`) из JSON-ответа Google Gemini API.
+  static String? extractApiErrorMessage(http.Response response) {
+    try {
+      final raw = utf8.decode(response.bodyBytes, allowMalformed: true).trim();
+      if (raw.isEmpty) return null;
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic>) {
+        final err = decoded['error'];
+        if (err is Map<String, dynamic>) {
+          final msg = (err['message'] as String?)?.trim();
+          if (msg != null && msg.isNotEmpty) {
+            return _compactErrorMessage(msg);
+          }
+          final status = (err['status'] as String?)?.trim();
+          if (status != null && status.isNotEmpty) {
+            return _compactErrorMessage(status);
+          }
+        } else if (err is String && err.trim().isNotEmpty) {
+          return _compactErrorMessage(err);
+        }
+        final topMsg = (decoded['message'] as String?)?.trim();
+        if (topMsg != null && topMsg.isNotEmpty) {
+          return _compactErrorMessage(topMsg);
+        }
+      }
+      return _compactErrorMessage(raw);
+    } catch (_) {
+      final fallback = response.body.trim();
+      if (fallback.isEmpty) return null;
+      return _compactErrorMessage(fallback);
+    }
+  }
+
+  static String _compactErrorMessage(String message) {
+    final singleLine = message.replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (singleLine.length <= 220) return singleLine;
+    return '${singleLine.substring(0, 217)}...';
+  }
+
+  static String _formatHttpError(String serviceLabel, http.Response response) {
+    final detail = extractApiErrorMessage(response);
+    if (detail != null && detail.isNotEmpty) {
+      return '$serviceLabel (HTTP ${response.statusCode}): $detail';
+    }
+    return '$serviceLabel недоступен (HTTP ${response.statusCode})';
+  }
+
+  static bool _isModelRelatedBadRequest(http.Response response) {
+    final msg = (extractApiErrorMessage(response) ?? '').toLowerCase();
+    return msg.contains('model') ||
+        msg.contains('not found') ||
+        msg.contains('not supported') ||
+        msg.contains('unsupported');
+  }
+
   /// Выполняет POST к `generateContent` для активной модели; если сервер вернул
-  /// HTTP 404 или 400 (устаревшее/недоступное имя модели), автоматически запрашивает
+  /// HTTP 404 или HTTP 400 с ошибкой модели/схемы, автоматически запрашивает
   /// `GET /v1beta/models`, выбирает первую доступную модель по приоритету
   /// (`gemini-2.5-flash` -> `gemini-2.5-pro` -> `gemini-2.0-flash`) и повторяет запрос.
   Future<({http.Response response, String model})> _postWithModelFallback({
@@ -251,7 +306,32 @@ class GeminiAiService {
       return (response: response, model: currentModel);
     }
 
-    if (response.statusCode == 404 || response.statusCode == 400) {
+    // При HTTP 400 сначала пробуем повторить без responseSchema (если она была в запросе).
+    if (response.statusCode == 400 &&
+        body['generationConfig'] is Map &&
+        (body['generationConfig'] as Map).containsKey('responseSchema')) {
+      final relaxedGenConfig = Map<String, dynamic>.from(
+        body['generationConfig'] as Map<String, dynamic>,
+      )..remove('responseSchema');
+      final relaxedBody = <String, dynamic>{
+        ...body,
+        'generationConfig': relaxedGenConfig,
+      };
+      response = await _client
+          .post(
+            buildGenerateContentUri(currentModel, apiKey: apiKey),
+            headers: headers,
+            body: jsonEncode(relaxedBody),
+          )
+          .timeout(timeout);
+      if (response.statusCode == 200) {
+        return (response: response, model: currentModel);
+      }
+    }
+
+    // При HTTP 404 или 400, связанном с самой моделью, ищем доступную модель через /v1beta/models.
+    if (response.statusCode == 404 ||
+        (response.statusCode == 400 && _isModelRelatedBadRequest(response))) {
       final discovered = await _discoverFallbackModel(
         apiKey: apiKey,
         failedModel: currentModel,
@@ -270,25 +350,6 @@ class GeminiAiService {
         if (response.statusCode == 200) {
           return (response: response, model: currentModel);
         }
-      }
-
-      // Если API отклонил строгий responseSchema (HTTP 400), повторяем с responseMimeType JSON без схемы.
-      if (response.statusCode == 400 && body['generationConfig'] is Map) {
-        final relaxedGenConfig = Map<String, dynamic>.from(
-          body['generationConfig'] as Map<String, dynamic>,
-        )..remove('responseSchema');
-        final relaxedBody = <String, dynamic>{
-          ...body,
-          'generationConfig': relaxedGenConfig,
-        };
-        final retryResponse = await _client
-            .post(
-              buildGenerateContentUri(currentModel, apiKey: apiKey),
-              headers: headers,
-              body: jsonEncode(relaxedBody),
-            )
-            .timeout(timeout);
-        return (response: retryResponse, model: currentModel);
       }
     }
 
@@ -496,8 +557,7 @@ class GeminiAiService {
         return AiParseResult(
           transactions: const <GeminiParsedTransaction>[],
           usedGemini: false,
-          fallbackReason:
-              'Gemini Audio недоступен (HTTP ${call.response.statusCode})',
+          fallbackReason: _formatHttpError('Gemini Audio', call.response),
         );
       }
 
@@ -616,8 +676,7 @@ class GeminiAiService {
         return AiParseResult(
           transactions: const <GeminiParsedTransaction>[],
           usedGemini: false,
-          fallbackReason:
-              'Gemini Vision недоступен (HTTP ${call.response.statusCode})',
+          fallbackReason: _formatHttpError('Gemini Vision', call.response),
         );
       }
 
@@ -1654,6 +1713,27 @@ $_accountSynonymsPromptRules
 - В первую очередь используй существующие разделы и подразделы пользователя из списка выше.
 - Если среди существующих нет подходящего подраздела, создай новый лаконичный и логичный подраздел на русском языке (1–3 слова).
 - Дату приводи строго к формату `YYYY-MM-DD`; если год не указан, используй текущий год из сегодняшней даты ($today).
+
+Верни ТОЛЬКО валидный JSON-объект (без Markdown-блоков и пояснений) строго по следующей структуре:
+{
+  "documentType": "receipt" | "bank_statement" | "balance_screen",
+  "balanceSnapshot": {
+    "detectedBalance": 26927.05,
+    "balanceCurrency": "UAH" | "USD" | "EUR" | "USDT",
+    "balanceAccountId": "mono_black"
+  } | null,
+  "items": [
+    {
+      "title": "Краткое название магазина или операции",
+      "amount": 450.0,
+      "currency": "UAH" | "USD" | "EUR" | "USDT",
+      "category": "Раздел расходов",
+      "subCategory": "Подраздел расходов",
+      "date": "$today",
+      "accountId": "mono_black"
+    }
+  ]
+}
 ''';
 
     return <String, dynamic>{
@@ -1673,59 +1753,6 @@ $_accountSynonymsPromptRules
       'generationConfig': <String, dynamic>{
         'temperature': 0.1,
         'responseMimeType': 'application/json',
-        'responseSchema': <String, dynamic>{
-          'type': 'OBJECT',
-          'properties': <String, dynamic>{
-            'documentType': <String, dynamic>{
-              'type': 'STRING',
-              'enum': <String>['receipt', 'bank_statement', 'balance_screen'],
-            },
-            'balanceSnapshot': <String, dynamic>{
-              'type': 'OBJECT',
-              'nullable': true,
-              'properties': <String, dynamic>{
-                'detectedBalance': <String, dynamic>{'type': 'NUMBER'},
-                'balanceCurrency': <String, dynamic>{
-                  'type': 'STRING',
-                  'enum': <String>['UAH', 'USD', 'EUR', 'USDT'],
-                },
-                'balanceAccountId': <String, dynamic>{'type': 'STRING'},
-              },
-              'required': <String>[
-                'detectedBalance',
-                'balanceCurrency',
-                'balanceAccountId',
-              ],
-            },
-            'items': <String, dynamic>{
-              'type': 'ARRAY',
-              'items': <String, dynamic>{
-                'type': 'OBJECT',
-                'properties': <String, dynamic>{
-                  'title': <String, dynamic>{'type': 'STRING'},
-                  'amount': <String, dynamic>{'type': 'NUMBER'},
-                  'currency': <String, dynamic>{
-                    'type': 'STRING',
-                    'enum': <String>['UAH', 'USD', 'EUR', 'USDT'],
-                  },
-                  'category': <String, dynamic>{'type': 'STRING'},
-                  'subCategory': <String, dynamic>{'type': 'STRING'},
-                  'date': <String, dynamic>{'type': 'STRING'},
-                  'accountId': <String, dynamic>{'type': 'STRING'},
-                },
-                'required': <String>[
-                  'title',
-                  'amount',
-                  'currency',
-                  'category',
-                  'subCategory',
-                  'date',
-                ],
-              },
-            },
-          },
-          'required': <String>['documentType', 'items'],
-        },
       },
     };
   }

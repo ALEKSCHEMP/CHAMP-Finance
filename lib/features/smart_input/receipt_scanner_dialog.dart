@@ -82,6 +82,7 @@ class ReceiptScannerDialog extends ConsumerStatefulWidget {
     required this.onOpenAiSettings,
     this.initialAccountId,
     this.initialPreviewResult,
+    this.imagePickerOverride,
   });
 
   final VoidCallback onOpenAiSettings;
@@ -90,11 +91,17 @@ class ReceiptScannerDialog extends ConsumerStatefulWidget {
   /// Опциональный предзагруженный результат анализа (удобно для прямого предпросмотра и тестов).
   final AiParseResult? initialPreviewResult;
 
+  /// Опциональный перехватчик выбора файла (для тестирования загрузки и нормализации).
+  final Future<({Uint8List bytes, String name, String? mimeType})?> Function()?
+      imagePickerOverride;
+
   static Future<ReceiptScanResult?> show(
     BuildContext context, {
     required VoidCallback onOpenAiSettings,
     String? initialAccountId,
     AiParseResult? initialPreviewResult,
+    Future<({Uint8List bytes, String name, String? mimeType})?> Function()?
+        imagePickerOverride,
   }) {
     return showDialog<ReceiptScanResult>(
       context: context,
@@ -103,6 +110,7 @@ class ReceiptScannerDialog extends ConsumerStatefulWidget {
         onOpenAiSettings: onOpenAiSettings,
         initialAccountId: initialAccountId,
         initialPreviewResult: initialPreviewResult,
+        imagePickerOverride: imagePickerOverride,
       ),
     );
   }
@@ -261,28 +269,57 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
   }
 
   Future<void> _pickAndScanRealImage() async {
-    final file = await openFile(
-      acceptedTypeGroups: const <XTypeGroup>[_imageTypeGroup],
-    );
-    if (file == null || !mounted) return;
+    Uint8List rawBytes;
+    String fileName;
+    String? providedMime;
 
-    final bytes = await file.readAsBytes();
-    if (!mounted) return;
+    if (widget.imagePickerOverride != null) {
+      final picked = await widget.imagePickerOverride!();
+      if (picked == null || !mounted) return;
+      rawBytes = picked.bytes;
+      fileName = picked.name;
+      providedMime = picked.mimeType;
+    } else {
+      final file = await openFile(
+        acceptedTypeGroups: const <XTypeGroup>[_imageTypeGroup],
+      );
+      if (file == null || !mounted) return;
+      rawBytes = await file.readAsBytes();
+      if (!mounted) return;
+      fileName = file.name;
+      providedMime = file.mimeType;
+    }
 
-    final mimeType = _detectMimeType(file.name, file.mimeType);
+    final rawMimeType = _detectMimeType(fileName, providedMime);
     setState(() {
-      _selectedBytes = bytes;
-      _selectedFileName = file.name;
+      _selectedBytes = rawBytes;
+      _selectedFileName = fileName;
       _isScanning = true;
-      _status = 'Gemini 2.5 Flash анализирует чек, выписку и остаток счёта...';
+      _status = 'Оптимизация изображения (JPEG ≤ 1600 px)...';
     });
     _scanController.repeat(reverse: true);
+
+    // Принудительно перекодируем iPhone HEIC / тяжёлый PNG / WEBP в чистый JPEG <= 1600px.
+    final normalized = await ref
+        .read(imageNormalizerBridgeProvider)
+        .normalizeToJpeg(
+          rawBytes,
+          rawMimeType,
+          maxSide: 1600,
+          quality: 0.88,
+        );
+    if (!mounted) return;
+
+    setState(() {
+      _selectedBytes = normalized.bytes;
+      _status = 'Gemini 2.5 Flash анализирует чек, выписку и остаток счёта...';
+    });
 
     final appState = ref.read(champStateProvider);
     final gemini = ref.read(geminiAiServiceProvider);
     final result = await gemini.analyzeReceiptOrStatement(
-      bytes,
-      mimeType,
+      normalized.bytes,
+      normalized.mimeType,
       appState.accounts,
       categoryTree: appState.expenseCategories,
     );
@@ -658,16 +695,19 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
                 else
                   Center(
                     child: Padding(
-                      padding: const EdgeInsets.all(14),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 10,
+                      ),
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
                         children: <Widget>[
                           Icon(
                             Icons.document_scanner_outlined,
-                            size: 28,
+                            size: 26,
                             color: c.textSecondary,
                           ),
-                          const SizedBox(height: 10),
+                          const SizedBox(height: 8),
                           Text(
                             'ЧЕК  •  ВЫПИСКА  •  БАЛАНС',
                             textAlign: TextAlign.center,
@@ -677,15 +717,13 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
                               color: c.textPrimary,
                             ),
                           ),
-                          const SizedBox(height: 6),
+                          const SizedBox(height: 5),
                           Text(
-                            'ИИ отличит экран баланса («Залишок»)\n'
-                            'от чека или выписки, предложит обновить\n'
-                            'остаток кошелька или добавить расходы.',
+                            'ИИ отличит экран баланса («Залишок») от чека или выписки и предложит обновить остаток или добавить расходы.',
                             textAlign: TextAlign.center,
                             style: TextStyle(
                               fontSize: 11.5,
-                              height: 1.4,
+                              height: 1.35,
                               color: c.textSecondary,
                             ),
                           ),
@@ -723,6 +761,7 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
 
           Text(
             _status,
+            key: const ValueKey<String>('vision_status_text'),
             textAlign: TextAlign.center,
             style: ChampTypography.mono(
               fontSize: 11,

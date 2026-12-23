@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../core/utils/money_formatter.dart';
 import '../models/models.dart';
 import 'gemini_ai_service.dart';
+import 'image_normalizer_bridge.dart';
 import 'rates_service.dart';
 import 'remote_vault_service.dart';
 import 'storage_service.dart';
@@ -14,6 +15,11 @@ import 'voice_recorder_bridge.dart';
 /// Провайдер моста голосовой записи (Web MediaRecorder / SpeechRecognition).
 final voiceRecorderBridgeProvider = Provider<VoiceRecorderBridge>((ref) {
   return const VoiceRecorderBridge();
+});
+
+/// Провайдер моста перекодирования изображений в JPEG через HTML5 Canvas (для iPhone Vision).
+final imageNormalizerBridgeProvider = Provider<ImageNormalizerBridge>((ref) {
+  return const ImageNormalizerBridge();
 });
 
 /// Провайдер локального хранилища; переопределяется в `main.dart` и тестах.

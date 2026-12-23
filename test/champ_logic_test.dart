@@ -8,6 +8,7 @@ import 'package:champ_finance/models/models.dart';
 import 'package:champ_finance/services/biometric_auth_service.dart';
 import 'package:champ_finance/services/champ_state_provider.dart';
 import 'package:champ_finance/services/gemini_ai_service.dart';
+import 'package:champ_finance/services/image_normalizer_bridge.dart';
 import 'package:champ_finance/services/rates_service.dart';
 import 'package:champ_finance/services/remote_vault_service.dart';
 import 'package:champ_finance/services/storage_service.dart';
@@ -1796,11 +1797,12 @@ void main() {
       await storage.saveGeminiApiKey('AIza-balance-key');
       final accounts = StorageService.createDefaultState().accounts;
 
-      // Проверяем, что системный промпт и JSON-схема включают balanceSnapshot и запрет записи «Залишок» как расхода.
+      // Проверяем, что системный промпт включает balanceSnapshot и запрет «Залишок»,
+      // а generationConfig содержит только temperature + responseMimeType БЕЗ responseSchema.
       final fakePng = Uint8List.fromList(<int>[0x89, 0x50, 0x4E, 0x47, 1, 2, 3]);
       final reqBody = GeminiAiService.buildReceiptRequestBody(
         fakePng,
-        'image/png',
+        'image/jpeg',
         accounts,
       );
       final promptText = (((reqBody['contents'] as List<dynamic>).first
@@ -1808,10 +1810,10 @@ void main() {
           .first['text'] as String;
       expect(promptText, contains('balanceSnapshot'));
       expect(promptText, contains('Залишок'));
-      final schemaProps =
-          ((reqBody['generationConfig'] as Map<String, dynamic>)['responseSchema']
-              as Map<String, dynamic>)['properties'] as Map<String, dynamic>;
-      expect(schemaProps.containsKey('balanceSnapshot'), isTrue);
+      final genConfig = reqBody['generationConfig'] as Map<String, dynamic>;
+      expect(genConfig['responseMimeType'], 'application/json');
+      expect(genConfig['temperature'], 0.1);
+      expect(genConfig.containsKey('responseSchema'), isFalse);
 
       var callIndex = 0;
       final mockClient = MockClient((http.Request request) async {
@@ -1940,6 +1942,79 @@ void main() {
         storage.loadState().accountById('mono_black')!.balance,
         26927.05,
       );
+    });
+
+    test(
+        'Gemini Vision при HTTP 400 извлекает точный error.message из JSON Google API, не отправляет responseSchema и нормализует MIME-типы',
+        () async {
+      final prefs = await SharedPreferences.getInstance();
+      final storage = StorageService(prefs);
+      await storage.saveGeminiApiKey('AIza-bad-key');
+      final accounts = StorageService.createDefaultState().accounts;
+
+      var requestCount = 0;
+      Map<String, dynamic>? capturedRequest;
+      final mockClient = MockClient((http.Request request) async {
+        requestCount++;
+        capturedRequest = jsonDecode(request.body) as Map<String, dynamic>;
+        return http.Response.bytes(
+          utf8.encode(
+            jsonEncode(<String, dynamic>{
+              'error': <String, dynamic>{
+                'code': 400,
+                'message': 'API key not valid. Please pass a valid API key.',
+                'status': 'INVALID_ARGUMENT',
+              },
+            }),
+          ),
+          400,
+          headers: const <String, String>{
+            'content-type': 'application/json; charset=utf-8',
+          },
+        );
+      });
+
+      final service = GeminiAiService(
+        httpClient: mockClient,
+        storageService: storage,
+      );
+      addTearDown(service.dispose);
+
+      final jpegBytes = Uint8List.fromList(<int>[0xFF, 0xD8, 0xFF, 0xE0, 1, 2]);
+      final result = await service.analyzeReceiptOrStatement(
+        jpegBytes,
+        'image/jpeg',
+        accounts,
+      );
+
+      expect(result.usedGemini, isFalse);
+      expect(result.hasAnyResult, isFalse);
+      expect(
+        result.fallbackReason,
+        'Gemini Vision (HTTP 400): API key not valid. Please pass a valid API key.',
+      );
+      // При ошибке API-ключа не тратит лишний запрос на /v1beta/models.
+      expect(requestCount, 1);
+
+      final genConfig =
+          capturedRequest!['generationConfig'] as Map<String, dynamic>;
+      expect(genConfig['responseMimeType'], 'application/json');
+      expect(genConfig['temperature'], 0.1);
+      expect(genConfig.containsKey('responseSchema'), isFalse);
+
+      // Проверка ImageNormalizerBridge (magic bytes JPEG/PNG и защита от image/heic / octet-stream).
+      const bridge = ImageNormalizerBridge();
+      final normJpeg = await bridge.normalizeToJpeg(
+        jpegBytes,
+        'application/octet-stream',
+      );
+      expect(normJpeg.mimeType, 'image/jpeg');
+
+      final pngBytes = Uint8List.fromList(
+        <int>[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A],
+      );
+      final normPng = await bridge.normalizeToJpeg(pngBytes, 'image/heic');
+      expect(normPng.mimeType, 'image/png');
     });
   });
 }

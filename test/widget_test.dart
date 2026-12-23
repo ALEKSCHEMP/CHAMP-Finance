@@ -12,6 +12,7 @@ import 'package:champ_finance/models/models.dart';
 import 'package:champ_finance/services/biometric_auth_service.dart';
 import 'package:champ_finance/services/champ_state_provider.dart';
 import 'package:champ_finance/services/gemini_ai_service.dart';
+import 'package:champ_finance/services/image_normalizer_bridge.dart';
 import 'package:champ_finance/services/storage_service.dart';
 import 'package:champ_finance/services/voice_recorder_bridge.dart';
 import 'package:flutter/material.dart';
@@ -975,6 +976,127 @@ void main() {
     expect(combinedResult!.appliedBalanceSnapshot, isNotNull);
     expect(combinedResult!.appliedBalanceSnapshot!.detectedBalance, 26927.05);
   });
+
+  testWidgets(
+      'ReceiptScannerDialog: перекодирует iPhone HEIC через ImageNormalizerBridge в image/jpeg и выводит точный error.message при HTTP 400',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    final prefs = await SharedPreferences.getInstance();
+    final storage = StorageService(prefs);
+    await storage.saveGeminiApiKey('AIza-test-http400');
+
+    String? sentMimeType;
+    final mockClient = MockClient((http.Request request) async {
+      final body = jsonDecode(request.body) as Map<String, dynamic>;
+      final parts = ((body['contents'] as List<dynamic>).first
+          as Map<String, dynamic>)['parts'] as List<dynamic>;
+      final inlineData =
+          (parts[1] as Map<String, dynamic>)['inlineData'] as Map<String, dynamic>;
+      sentMimeType = inlineData['mimeType'] as String?;
+      expect(
+        (body['generationConfig'] as Map<String, dynamic>)
+            .containsKey('responseSchema'),
+        isFalse,
+      );
+
+      return http.Response.bytes(
+        utf8.encode(
+          jsonEncode(<String, dynamic>{
+            'error': <String, dynamic>{
+              'code': 400,
+              'message': 'API key not valid',
+            },
+          }),
+        ),
+        400,
+        headers: const <String, String>{
+          'content-type': 'application/json; charset=utf-8',
+        },
+      );
+    });
+    final geminiService = GeminiAiService(
+      httpClient: mockClient,
+      storageService: storage,
+    );
+    addTearDown(geminiService.dispose);
+
+    final fakeNormalizer = _FakeImageNormalizerBridge();
+
+    tester.view.physicalSize = const Size(375, 812);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          storageServiceProvider.overrideWithValue(storage),
+          geminiAiServiceProvider.overrideWithValue(geminiService),
+          imageNormalizerBridgeProvider.overrideWithValue(fakeNormalizer),
+        ],
+        child: MaterialApp(
+          theme: ChampTheme.oledDark,
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => ElevatedButton(
+                key: const ValueKey<String>('open_upload_400'),
+                onPressed: () {
+                  ReceiptScannerDialog.show(
+                    context,
+                    onOpenAiSettings: () {},
+                    imagePickerOverride: () async => (
+                      bytes: Uint8List.fromList(<int>[1, 2, 3, 4, 5]),
+                      name: 'IMG_1290x2796.HEIC',
+                      mimeType: 'image/heic',
+                    ),
+                  );
+                },
+                child: const Text('Скан'),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const ValueKey<String>('open_upload_400')));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Загрузить чек / скрин выписки'));
+    await tester.pumpAndSettle();
+
+    expect(fakeNormalizer.calls, 1);
+    expect(fakeNormalizer.lastMaxSide, 1600);
+    expect(sentMimeType, 'image/jpeg');
+    expect(
+      find.text('Gemini Vision (HTTP 400): API key not valid'),
+      findsOneWidget,
+    );
+  });
+}
+
+class _FakeImageNormalizerBridge extends ImageNormalizerBridge {
+  int calls = 0;
+  int? lastMaxSide;
+
+  @override
+  Future<NormalizedImage> normalizeToJpeg(
+    Uint8List bytes,
+    String mimeType, {
+    int maxSide = 1600,
+    double quality = 0.88,
+  }) async {
+    calls++;
+    lastMaxSide = maxSide;
+    return NormalizedImage(
+      bytes: Uint8List.fromList(<int>[0xFF, 0xD8, 0xFF, 0xE0, 9, 9]),
+      mimeType: 'image/jpeg',
+      converted: true,
+    );
+  }
 }
 
 class _FakeVoiceRecorderBridge extends VoiceRecorderBridge {
