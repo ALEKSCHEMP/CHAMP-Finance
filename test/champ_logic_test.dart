@@ -2016,5 +2016,152 @@ void main() {
       final normPng = await bridge.normalizeToJpeg(pngBytes, 'image/heic');
       expect(normPng.mimeType, 'image/png');
     });
+
+    test(
+        'исключает специализированные модели (-tts, -audio, -embedding, -imagen, -veo, -bisociative, -aqa) и выбирает точное совпадение models/gemini-2.5-flash',
+        () async {
+      // 1. В списке /v1beta/models TTS идёт первым перед обычной gemini-2.5-flash.
+      final modelsResponseJson = jsonEncode(<String, dynamic>{
+        'models': <Map<String, dynamic>>[
+          <String, dynamic>{
+            'name': 'models/gemini-2.5-flash-preview-tts',
+            'supportedGenerationMethods': <String>['generateContent'],
+          },
+          <String, dynamic>{
+            'name': 'models/gemini-2.5-flash-native-audio-dialog',
+            'supportedGenerationMethods': <String>['generateContent'],
+          },
+          <String, dynamic>{
+            'name': 'models/gemini-2.5-flash-audio',
+            'supportedGenerationMethods': <String>['generateContent'],
+          },
+          <String, dynamic>{
+            'name': 'models/text-embedding-004',
+            'supportedGenerationMethods': <String>['generateContent'],
+          },
+          <String, dynamic>{
+            'name': 'models/imagen-3.0-generate-002',
+            'supportedGenerationMethods': <String>['generateContent'],
+          },
+          <String, dynamic>{
+            'name': 'models/veo-2.0-generate-001',
+            'supportedGenerationMethods': <String>['generateContent'],
+          },
+          <String, dynamic>{
+            'name': 'models/gemini-bisociative-exp',
+            'supportedGenerationMethods': <String>['generateContent'],
+          },
+          <String, dynamic>{
+            'name': 'models/aqa',
+            'supportedGenerationMethods': <String>['generateContent'],
+          },
+          <String, dynamic>{
+            'name': 'models/gemini-2.5-flash-lite',
+            'supportedGenerationMethods': <String>['generateContent'],
+          },
+          <String, dynamic>{
+            'name': 'models/gemini-2.5-flash',
+            'supportedGenerationMethods': <String>['generateContent'],
+          },
+        ],
+      });
+
+      // Игнорирует -tts и все спецмодели, а среди безопасных отдаёт приоритет ТОЧНОМУ совпадению gemini-2.5-flash над -lite.
+      final picked = GeminiAiService.selectBestAvailableModel(
+        modelsResponseJson,
+      );
+      expect(picked, 'gemini-2.5-flash');
+
+      // Если в списке только ["models/gemini-2.5-flash-preview-tts", "models/gemini-2.5-flash"] -> выбирается строго gemini-2.5-flash.
+      final minimalJson = jsonEncode(<String, dynamic>{
+        'models': <Map<String, dynamic>>[
+          <String, dynamic>{
+            'name': 'models/gemini-2.5-flash-preview-tts',
+            'supportedGenerationMethods': <String>['generateContent'],
+          },
+          <String, dynamic>{
+            'name': 'models/gemini-2.5-flash',
+            'supportedGenerationMethods': <String>['generateContent'],
+          },
+        ],
+      });
+      expect(
+        GeminiAiService.selectBestAvailableModel(minimalJson),
+        'gemini-2.5-flash',
+      );
+
+      // Если точной gemini-2.5-flash нет (упала), но есть -tts и безопасная -lite -> выбирает -lite, никогда не -tts.
+      expect(
+        GeminiAiService.selectBestAvailableModel(
+          modelsResponseJson,
+          excludeModel: 'gemini-2.5-flash',
+        ),
+        'gemini-2.5-flash-lite',
+      );
+
+      // 2. Ранее сохранённая в SharedPreferences TTS-модель автоматически сбрасывается на gemini-2.5-flash.
+      SharedPreferences.setMockInitialValues(<String, Object>{
+        StorageService.geminiModelStorageKey:
+            'models/gemini-2.5-flash-preview-tts',
+        StorageService.geminiApiKeyStorageKey: 'AIza-clean-vision-key',
+      });
+      final prefs = await SharedPreferences.getInstance();
+      final storage = StorageService(prefs);
+      expect(storage.loadGeminiModel(), 'gemini-2.5-flash');
+      expect(
+        prefs.getString(StorageService.geminiModelStorageKey),
+        'gemini-2.5-flash',
+      );
+
+      String? calledPath;
+      final mockClient = MockClient((http.Request request) async {
+        calledPath = request.url.path;
+        final okBody = jsonEncode(<String, dynamic>{
+          'documentType': 'balance_screen',
+          'balanceSnapshot': <String, dynamic>{
+            'detectedBalance': 26927.05,
+            'balanceCurrency': 'UAH',
+            'balanceAccountId': 'mono_black',
+          },
+          'items': <dynamic>[],
+        });
+        return http.Response.bytes(
+          utf8.encode(
+            jsonEncode(<String, dynamic>{
+              'candidates': <Map<String, dynamic>>[
+                <String, dynamic>{
+                  'content': <String, dynamic>{
+                    'parts': <Map<String, dynamic>>[
+                      <String, dynamic>{'text': okBody},
+                    ],
+                  },
+                },
+              ],
+            }),
+          ),
+          200,
+          headers: const <String, String>{
+            'content-type': 'application/json; charset=utf-8',
+          },
+        );
+      });
+
+      final service = GeminiAiService(
+        httpClient: mockClient,
+        storageService: storage,
+        initialModel: 'models/gemini-2.5-flash-preview-tts',
+      );
+      addTearDown(service.dispose);
+      expect(service.activeModel, 'gemini-2.5-flash');
+
+      final res = await service.analyzeReceiptOrStatement(
+        Uint8List.fromList(<int>[0xFF, 0xD8, 0xFF, 0xE0, 1, 2]),
+        'image/jpeg',
+        StorageService.createDefaultState().accounts,
+      );
+      expect(res.usedGemini, isTrue);
+      expect(res.usedModel, 'gemini-2.5-flash');
+      expect(calledPath, '/v1beta/models/gemini-2.5-flash:generateContent');
+    });
   });
 }

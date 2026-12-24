@@ -20,6 +20,8 @@ class StorageService {
       'champ_finance_monobank_last_fetch_v1';
   static const String geminiApiKeyStorageKey =
       'champ_finance_gemini_api_key_v1';
+  static const String geminiModelStorageKey =
+      'champ_finance_gemini_model_v1';
   static const String remoteVaultConfigKey =
       'champ_finance_remote_vault_config_v1';
   static const String localUpdatedAtKey =
@@ -394,6 +396,49 @@ class StorageService {
 
   /// Проверяет, задан ли пользовательский API-ключ Gemini.
   bool hasGeminiApiKey() => loadGeminiApiKey().isNotEmpty;
+
+  /// Возвращает сохранённую модель Gemini, автоматически сбрасывая `-tts`, `-audio`
+  /// и устаревшие имена (`gemini-pro`, `gemini-1.0`, `gemini-1.5`) на `gemini-2.5-flash`.
+  String loadGeminiModel() {
+    const defaultModel = 'gemini-2.5-flash';
+    final raw = (_prefs.getString(geminiModelStorageKey) ??
+            _prefs.getString('gemini_model') ??
+            '')
+        .replaceFirst(RegExp(r'^models/'), '')
+        .trim();
+    if (raw.isEmpty) return defaultModel;
+    final lower = raw.toLowerCase();
+    const disallowed = <String>[
+      'tts',
+      'audio',
+      'native-audio',
+      'embedding',
+      'imagen',
+      'veo',
+      'bisociative',
+      'aqa',
+    ];
+    final isDisallowed = disallowed.any(lower.contains) ||
+        lower == 'gemini-pro' ||
+        lower == 'gemini-pro-vision' ||
+        lower.startsWith('gemini-1.0') ||
+        lower.startsWith('gemini-1.5');
+    if (isDisallowed) {
+      _prefs.setString(geminiModelStorageKey, defaultModel);
+      _prefs.remove('gemini_model');
+      return defaultModel;
+    }
+    return raw;
+  }
+
+  /// Сохраняет проверенную мультимодальную модель Gemini в SharedPreferences.
+  Future<bool> saveGeminiModel(String model) {
+    final clean = model.replaceFirst(RegExp(r'^models/'), '').trim();
+    if (clean.isEmpty) {
+      return _prefs.remove(geminiModelStorageKey);
+    }
+    return _prefs.setString(geminiModelStorageKey, clean);
+  }
 
   // ===========================================================================
   // Удалённый сервер синхронизации DigitalOcean (RemoteVaultConfig)
