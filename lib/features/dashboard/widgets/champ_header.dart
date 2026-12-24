@@ -350,7 +350,7 @@ class _ChampHeaderMenuSheet extends ConsumerWidget {
             : 'Подключите сервер для синхронизации');
 
     final aiSubtitle = hasGeminiKey
-        ? 'Gemini 2.5 Flash активен (текст и чеки)'
+        ? 'Gemini 3.8 Flash активен (текст и чеки)'
         : 'Локальный режим • Указать ключ Google AI Studio';
 
     final themeSubtitle = switch (themeMode) {

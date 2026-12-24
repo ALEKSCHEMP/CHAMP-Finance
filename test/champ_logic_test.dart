@@ -664,7 +664,7 @@ void main() {
         sentQueryKey = request.url.queryParameters['key'];
         expect(
           request.url.toString(),
-          contains('models/gemini-2.5-flash:generateContent'),
+          contains('models/gemini-3.8-flash:generateContent'),
         );
 
         final structuredPayload = jsonEncode(<String, dynamic>{
@@ -1540,9 +1540,9 @@ void main() {
         requestedUrls.add('${request.method} ${request.url.path}');
         expect(request.url.queryParameters['key'], 'AIza-fallback-404');
 
-        // 1. Первичный вызов gemini-2.5-flash имитирует 404 Not Found.
+        // 1. Первичный вызов gemini-3.8-flash имитирует 404 Not Found.
         if (request.method == 'POST' &&
-            request.url.path.contains('models/gemini-2.5-flash:generateContent')) {
+            request.url.path.contains('models/gemini-3.8-flash:generateContent')) {
           return http.Response('{"error":{"code":404,"message":"not found"}}', 404);
         }
 
@@ -1561,7 +1561,7 @@ void main() {
                     'supportedGenerationMethods': <String>['generateContent'],
                   },
                   <String, dynamic>{
-                    'name': 'models/gemini-2.5-pro',
+                    'name': 'models/gemini-3.5-flash',
                     'supportedGenerationMethods': <String>['generateContent'],
                   },
                 ],
@@ -1574,9 +1574,9 @@ void main() {
           );
         }
 
-        // 3. Повторный запрос должен пойти на gemini-2.5-pro (выше приоритет, чем gemini-2.0-flash).
+        // 3. Повторный запрос должен пойти на gemini-3.5-flash (выше приоритет, чем gemini-2.0-flash).
         if (request.method == 'POST' &&
-            request.url.path.contains('models/gemini-2.5-pro:generateContent')) {
+            request.url.path.contains('models/gemini-3.5-flash:generateContent')) {
           final statementJson = jsonEncode(<String, dynamic>{
             'documentKind': 'bank_statement',
             'transactions': <Map<String, dynamic>>[
@@ -1642,8 +1642,8 @@ void main() {
       );
 
       expect(result.usedGemini, isTrue);
-      expect(result.usedModel, 'gemini-2.5-pro');
-      expect(service.activeModel, 'gemini-2.5-pro');
+      expect(result.usedModel, 'gemini-3.5-flash');
+      expect(service.activeModel, 'gemini-3.5-flash');
       expect(result.documentKind, ReceiptDocumentKind.bankStatement);
       expect(result.transactions.length, 2);
       expect(result.transactions[0].accountId, 'privat_payout');
@@ -1654,9 +1654,9 @@ void main() {
       expect(
         requestedUrls,
         <String>[
-          'POST /v1beta/models/gemini-2.5-flash:generateContent',
+          'POST /v1beta/models/gemini-3.8-flash:generateContent',
           'GET /v1beta/models',
-          'POST /v1beta/models/gemini-2.5-pro:generateContent',
+          'POST /v1beta/models/gemini-3.5-flash:generateContent',
         ],
       );
     });
@@ -2018,11 +2018,17 @@ void main() {
     });
 
     test(
-        'исключает специализированные модели (-tts, -audio, -embedding, -imagen, -veo, -bisociative, -aqa) и выбирает точное совпадение models/gemini-2.5-flash',
+        'использует gemini-3.8-flash по умолчанию, исключает спецмодели (-tts/-audio/-embedding/-imagen/-veo/-aqa), мигрирует 2.5-pro/2.5-flash и подхватывает модель из текста HTTP 404',
         () async {
-      // 1. В списке /v1beta/models TTS идёт первым перед обычной gemini-2.5-flash.
+      expect(GeminiAiService.modelName, 'gemini-3.8-flash');
+
+      // 1. В списке /v1beta/models TTS идёт первым перед обычной gemini-3.8-flash и gemini-2.5-flash.
       final modelsResponseJson = jsonEncode(<String, dynamic>{
         'models': <Map<String, dynamic>>[
+          <String, dynamic>{
+            'name': 'models/gemini-3.8-flash-preview-tts',
+            'supportedGenerationMethods': <String>['generateContent'],
+          },
           <String, dynamic>{
             'name': 'models/gemini-2.5-flash-preview-tts',
             'supportedGenerationMethods': <String>['generateContent'],
@@ -2056,23 +2062,27 @@ void main() {
             'supportedGenerationMethods': <String>['generateContent'],
           },
           <String, dynamic>{
-            'name': 'models/gemini-2.5-flash-lite',
+            'name': 'models/gemini-2.5-flash',
             'supportedGenerationMethods': <String>['generateContent'],
           },
           <String, dynamic>{
-            'name': 'models/gemini-2.5-flash',
+            'name': 'models/gemini-3.8-flash-lite',
+            'supportedGenerationMethods': <String>['generateContent'],
+          },
+          <String, dynamic>{
+            'name': 'models/gemini-3.8-flash',
             'supportedGenerationMethods': <String>['generateContent'],
           },
         ],
       });
 
-      // Игнорирует -tts и все спецмодели, а среди безопасных отдаёт приоритет ТОЧНОМУ совпадению gemini-2.5-flash над -lite.
-      final picked = GeminiAiService.selectBestAvailableModel(
-        modelsResponseJson,
+      // Игнорирует -tts и все спецмодели, отдаёт приоритет точному совпадению gemini-3.8-flash.
+      expect(
+        GeminiAiService.selectBestAvailableModel(modelsResponseJson),
+        'gemini-3.8-flash',
       );
-      expect(picked, 'gemini-2.5-flash');
 
-      // Если в списке только ["models/gemini-2.5-flash-preview-tts", "models/gemini-2.5-flash"] -> выбирается строго gemini-2.5-flash.
+      // При списке ["models/gemini-2.5-flash-preview-tts", "models/gemini-2.5-flash"] игнорирует -tts и выбирает gemini-2.5-flash.
       final minimalJson = jsonEncode(<String, dynamic>{
         'models': <Map<String, dynamic>>[
           <String, dynamic>{
@@ -2090,69 +2100,124 @@ void main() {
         'gemini-2.5-flash',
       );
 
-      // Если точной gemini-2.5-flash нет (упала), но есть -tts и безопасная -lite -> выбирает -lite, никогда не -tts.
+      // Динамический фолбэк для будущих моделей линейки gemini-3.*: выбирает -flash вместо -pro и игнорирует -tts.
+      final futureJson = jsonEncode(<String, dynamic>{
+        'models': <Map<String, dynamic>>[
+          <String, dynamic>{
+            'name': 'models/gemini-3.9-flash-tts',
+            'supportedGenerationMethods': <String>['generateContent'],
+          },
+          <String, dynamic>{
+            'name': 'models/gemini-3.9-pro',
+            'supportedGenerationMethods': <String>['generateContent'],
+          },
+          <String, dynamic>{
+            'name': 'models/gemini-3.9-flash',
+            'supportedGenerationMethods': <String>['generateContent'],
+          },
+        ],
+      });
       expect(
-        GeminiAiService.selectBestAvailableModel(
-          modelsResponseJson,
-          excludeModel: 'gemini-2.5-flash',
-        ),
-        'gemini-2.5-flash-lite',
+        GeminiAiService.selectBestAvailableModel(futureJson),
+        'gemini-3.9-flash',
       );
 
-      // 2. Ранее сохранённая в SharedPreferences TTS-модель автоматически сбрасывается на gemini-2.5-flash.
+      // 2. Авто-миграция устаревших/закрытых и TTS-моделей на gemini-3.8-flash в StorageService и GeminiAiService.
+      for (final legacy in <String>[
+        'models/gemini-2.5-pro',
+        'gemini-2.5-pro',
+        'gemini-2.5-flash',
+        'gemini-1.5-flash',
+        'gemini-pro',
+        'models/gemini-2.5-flash-preview-tts',
+      ]) {
+        expect(
+          GeminiAiService.sanitizeModelName(legacy),
+          'gemini-3.8-flash',
+          reason: 'Модель $legacy должна мигрировать на gemini-3.8-flash',
+        );
+        SharedPreferences.setMockInitialValues(<String, Object>{
+          StorageService.geminiModelStorageKey: legacy,
+          StorageService.geminiApiKeyStorageKey: 'AIza-clean-vision-key',
+        });
+        final p = await SharedPreferences.getInstance();
+        final st = StorageService(p);
+        expect(st.loadGeminiModel(), 'gemini-3.8-flash', reason: legacy);
+        expect(
+          p.getString(StorageService.geminiModelStorageKey),
+          'gemini-3.8-flash',
+        );
+      }
+
+      // 3. Парсинг рекомендации `use models/<name>` из ответа HTTP 404 и мгновенный повторный запрос
+      //    БЕЗ лишнего вызова GET /v1beta/models.
       SharedPreferences.setMockInitialValues(<String, Object>{
-        StorageService.geminiModelStorageKey:
-            'models/gemini-2.5-flash-preview-tts',
-        StorageService.geminiApiKeyStorageKey: 'AIza-clean-vision-key',
+        StorageService.geminiApiKeyStorageKey: 'AIza-404-hint-key',
       });
       final prefs = await SharedPreferences.getInstance();
       final storage = StorageService(prefs);
-      expect(storage.loadGeminiModel(), 'gemini-2.5-flash');
-      expect(
-        prefs.getString(StorageService.geminiModelStorageKey),
-        'gemini-2.5-flash',
-      );
 
-      String? calledPath;
+      final requestsLog = <String>[];
       final mockClient = MockClient((http.Request request) async {
-        calledPath = request.url.path;
-        final okBody = jsonEncode(<String, dynamic>{
-          'documentType': 'balance_screen',
-          'balanceSnapshot': <String, dynamic>{
-            'detectedBalance': 26927.05,
-            'balanceCurrency': 'UAH',
-            'balanceAccountId': 'mono_black',
-          },
-          'items': <dynamic>[],
-        });
-        return http.Response.bytes(
-          utf8.encode(
-            jsonEncode(<String, dynamic>{
-              'candidates': <Map<String, dynamic>>[
-                <String, dynamic>{
-                  'content': <String, dynamic>{
-                    'parts': <Map<String, dynamic>>[
-                      <String, dynamic>{'text': okBody},
-                    ],
-                  },
+        requestsLog.add('${request.method} ${request.url.path}');
+        if (request.url.path.contains('models/gemini-3.7-pro:generateContent')) {
+          return http.Response.bytes(
+            utf8.encode(
+              jsonEncode(<String, dynamic>{
+                'error': <String, dynamic>{
+                  'code': 404,
+                  'message':
+                      'This model models/gemini-3.7-pro is no longer available to new users. Please update your code to use models/gemini-3.8-flash for the latest features and improvements.',
                 },
-              ],
-            }),
-          ),
-          200,
-          headers: const <String, String>{
-            'content-type': 'application/json; charset=utf-8',
-          },
-        );
+              }),
+            ),
+            404,
+            headers: const <String, String>{
+              'content-type': 'application/json; charset=utf-8',
+            },
+          );
+        }
+
+        if (request.url.path.contains('models/gemini-3.8-flash:generateContent')) {
+          final okBody = jsonEncode(<String, dynamic>{
+            'documentType': 'balance_screen',
+            'balanceSnapshot': <String, dynamic>{
+              'detectedBalance': 26927.05,
+              'balanceCurrency': 'UAH',
+              'balanceAccountId': 'mono_black',
+            },
+            'items': <dynamic>[],
+          });
+          return http.Response.bytes(
+            utf8.encode(
+              jsonEncode(<String, dynamic>{
+                'candidates': <Map<String, dynamic>>[
+                  <String, dynamic>{
+                    'content': <String, dynamic>{
+                      'parts': <Map<String, dynamic>>[
+                        <String, dynamic>{'text': okBody},
+                      ],
+                    },
+                  },
+                ],
+              }),
+            ),
+            200,
+            headers: const <String, String>{
+              'content-type': 'application/json; charset=utf-8',
+            },
+          );
+        }
+
+        return http.Response('Unexpected ${request.url}', 500);
       });
 
       final service = GeminiAiService(
         httpClient: mockClient,
         storageService: storage,
-        initialModel: 'models/gemini-2.5-flash-preview-tts',
+        initialModel: 'gemini-3.7-pro',
       );
       addTearDown(service.dispose);
-      expect(service.activeModel, 'gemini-2.5-flash');
 
       final res = await service.analyzeReceiptOrStatement(
         Uint8List.fromList(<int>[0xFF, 0xD8, 0xFF, 0xE0, 1, 2]),
@@ -2160,8 +2225,30 @@ void main() {
         StorageService.createDefaultState().accounts,
       );
       expect(res.usedGemini, isTrue);
-      expect(res.usedModel, 'gemini-2.5-flash');
-      expect(calledPath, '/v1beta/models/gemini-2.5-flash:generateContent');
+      expect(res.usedModel, 'gemini-3.8-flash');
+      expect(service.activeModel, 'gemini-3.8-flash');
+      expect(res.balanceSnapshot!.detectedBalance, 26927.05);
+      // Повтор прошёл напрямую по подсказке `use models/gemini-3.8-flash`, без лишнего GET /v1beta/models.
+      expect(
+        requestsLog,
+        <String>[
+          'POST /v1beta/models/gemini-3.7-pro:generateContent',
+          'POST /v1beta/models/gemini-3.8-flash:generateContent',
+        ],
+      );
+
+      // Проверяем также извлечение из реального сообщения об ошибке `models/gemini-2.5-pro` -> `gemini-3.8-flash`.
+      final real404 = http.Response(
+        '{"error":{"code":404,"message":"This model models/gemini-2.5-pro is no longer available to new users. Please update your code to use models/gemini-3.8-flash for the latest features and improvements."}}',
+        404,
+      );
+      expect(
+        GeminiAiService.extractSuggestedModelFromError(
+          real404,
+          excludeModel: 'gemini-2.5-pro',
+        ),
+        'gemini-3.8-flash',
+      );
     });
   });
 }

@@ -312,7 +312,7 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
 
     setState(() {
       _selectedBytes = normalized.bytes;
-      _status = 'Gemini 2.5 Flash анализирует чек, выписку и остаток счёта...';
+      _status = 'Gemini 3.8 Flash анализирует чек, выписку и остаток счёта...';
     });
 
     final appState = ref.read(champStateProvider);

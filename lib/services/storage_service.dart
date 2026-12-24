@@ -397,10 +397,11 @@ class StorageService {
   /// Проверяет, задан ли пользовательский API-ключ Gemini.
   bool hasGeminiApiKey() => loadGeminiApiKey().isNotEmpty;
 
-  /// Возвращает сохранённую модель Gemini, автоматически сбрасывая `-tts`, `-audio`
-  /// и устаревшие имена (`gemini-pro`, `gemini-1.0`, `gemini-1.5`) на `gemini-2.5-flash`.
+  /// Возвращает сохранённую модель Gemini, автоматически мигрируя `-tts`, `-audio`
+  /// и устаревшие/закрытые имена (`gemini-2.5-pro`, `gemini-2.5-flash`, `gemini-1.5-*`,
+  /// `gemini-1.0-*`, `gemini-pro`) на актуальную `gemini-3.8-flash`.
   String loadGeminiModel() {
-    const defaultModel = 'gemini-2.5-flash';
+    const defaultModel = 'gemini-3.8-flash';
     final raw = (_prefs.getString(geminiModelStorageKey) ??
             _prefs.getString('gemini_model') ??
             '')
@@ -419,6 +420,8 @@ class StorageService {
       'aqa',
     ];
     final isDisallowed = disallowed.any(lower.contains) ||
+        lower == 'gemini-2.5-pro' ||
+        lower == 'gemini-2.5-flash' ||
         lower == 'gemini-pro' ||
         lower == 'gemini-pro-vision' ||
         lower.startsWith('gemini-1.0') ||

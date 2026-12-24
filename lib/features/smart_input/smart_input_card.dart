@@ -535,7 +535,7 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard>
                   const SizedBox(width: 6),
                   Tooltip(
                     message: hasGeminiKey
-                        ? 'Gemini 2.5 Flash активен (настройки)'
+                        ? 'Gemini 3.8 Flash активен (настройки)'
                         : 'Настроить ключ Gemini AI',
                     child: InkWell(
                       onTap: widget.onOpenAiSettings,

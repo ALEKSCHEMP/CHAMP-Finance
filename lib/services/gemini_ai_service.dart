@@ -188,14 +188,16 @@ class GeminiAiService {
   final StorageService? _storage;
   final String Function()? apiKeyProvider;
 
-  static const String modelName = 'gemini-2.5-flash';
+  static const String modelName = 'gemini-3.8-flash';
 
   /// Приоритетный список универсальных мультимодальных моделей (точное совпадение в приоритете).
   static const List<String> fallbackModelPriority = <String>[
+    'gemini-3.8-flash',
+    'gemini-3.8-pro',
+    'gemini-3.5-flash',
+    'gemini-3.0-flash',
     'gemini-2.5-flash',
-    'gemini-2.5-pro',
     'gemini-2.0-flash',
-    'gemini-2.0-flash-lite',
   ];
 
   /// Специализированные суффиксы/токены моделей, которые НЕ принимают изображения
@@ -233,14 +235,18 @@ class GeminiAiService {
     return false;
   }
 
-  /// Проверяет имя модели и автоматически сбрасывает специализированные (`-tts`, `-audio` и т.д.)
-  /// или устаревшие имена (`gemini-pro`, `gemini-1.0`, `gemini-1.5`) на `gemini-2.5-flash`.
+  /// Проверяет сохранённое имя модели и автоматически мигрирует специализированные
+  /// (`-tts`, `-audio` и т.д.) и устаревшие/закрытые для новых ключей имена
+  /// (`gemini-2.5-pro`, `gemini-2.5-flash`, `gemini-1.5-*`, `gemini-1.0-*`, `gemini-pro`)
+  /// на актуальную мультимодальную модель `gemini-3.8-flash`.
   static String sanitizeModelName(String? rawModel) {
     final clean =
         (rawModel ?? '').replaceFirst(RegExp(r'^models/'), '').trim();
     if (clean.isEmpty) return modelName;
     final lower = clean.toLowerCase();
     if (isSpecializedOrDisallowedModel(lower) ||
+        lower == 'gemini-2.5-pro' ||
+        lower == 'gemini-2.5-flash' ||
         lower == 'gemini-pro' ||
         lower == 'gemini-pro-vision' ||
         lower.startsWith('gemini-1.0') ||
@@ -248,6 +254,49 @@ class GeminiAiService {
       return modelName;
     }
     return clean;
+  }
+
+  /// Извлекает рекомендованное сервером имя модели из текста ошибки HTTP 404
+  /// (например: `Please update your code to use models/gemini-3.8-flash`).
+  /// Исключает упавшую модель и модели с запрещёнными токенами (`tts`, `audio` и т.д.).
+  static String? extractSuggestedModelFromError(
+    http.Response response, {
+    String? excludeModel,
+  }) {
+    final message = extractApiErrorMessage(response);
+    if (message == null || message.isEmpty) return null;
+
+    final normalizedExclude = (excludeModel ?? '')
+        .replaceFirst(RegExp(r'^models/'), '')
+        .trim()
+        .toLowerCase();
+
+    String? cleanCandidate(String raw) {
+      final trimmed = raw.replaceAll(RegExp(r'[.,;:!?]+$'), '').trim();
+      if (trimmed.isEmpty) return null;
+      if (trimmed.toLowerCase() == normalizedExclude) return null;
+      if (isSpecializedOrDisallowedModel(trimmed)) return null;
+      return trimmed;
+    }
+
+    // 1. Сначала ищем явную рекомендацию вроде `use models/gemini-3.8-flash`.
+    final directRegex = RegExp(
+      r'(?:use|try|switch to|migrate to)\s+models/([a-zA-Z0-9._-]+)',
+      caseSensitive: false,
+    );
+    for (final match in directRegex.allMatches(message)) {
+      final candidate = cleanCandidate(match.group(1) ?? '');
+      if (candidate != null) return candidate;
+    }
+
+    // 2. Затем проверяем все упоминания `models/<name>`, пропуская упавшую модель.
+    final genericRegex = RegExp(r'models/([a-zA-Z0-9._-]+)');
+    for (final match in genericRegex.allMatches(message)) {
+      final candidate = cleanCandidate(match.group(1) ?? '');
+      if (candidate != null) return candidate;
+    }
+
+    return null;
   }
 
   /// Формирует эндпоинт `generateContent` для заданной модели (с `?key=` при передаче ключа).
@@ -335,10 +384,11 @@ class GeminiAiService {
   }
 
   /// Выполняет POST к `generateContent` для активной модели; если сервер вернул
-  /// HTTP 404 или HTTP 400 с ошибкой модели/модальности/схемы, автоматически запрашивает
-  /// `GET /v1beta/models`, выбирает первую безопасную мультимодальную модель по приоритету
-  /// (`gemini-2.5-flash` -> `gemini-2.5-pro` -> `gemini-2.0-flash` -> `gemini-2.0-flash-lite`)
-  /// с исключением `-tts`/`-audio`/`-embedding`/`-imagen`/`-veo` и повторяет запрос.
+  /// HTTP 404 или HTTP 400 с ошибкой модели/модальности/схемы:
+  /// 1. При HTTP 404 сначала извлекает рекомендованную сервером модель (`use models/<name>`),
+  ///    кэширует её и мгновенно повторяет запрос.
+  /// 2. Иначе запрашивает `GET /v1beta/models`, выбирает лучшую безопасную мультимодальную
+  ///    модель линейки `gemini-3.*` / `gemini-2.*` без `-tts`/`-audio`/`-embedding`/`-imagen`/`-veo`.
   Future<({http.Response response, String model})> _postWithModelFallback({
     required Map<String, dynamic> body,
     required String apiKey,
@@ -349,7 +399,9 @@ class GeminiAiService {
       'Content-Type': 'application/json',
     };
 
-    var currentModel = sanitizeModelName(_activeModel);
+    var currentModel = isSpecializedOrDisallowedModel(_activeModel)
+        ? modelName
+        : _activeModel;
     _activeModel = currentModel;
 
     var response = await _client
@@ -387,6 +439,29 @@ class GeminiAiService {
       }
     }
 
+    // При HTTP 404 сначала проверяем прямую подсказку модели в error.message (`use models/<name>`).
+    if (response.statusCode == 404) {
+      final suggested = extractSuggestedModelFromError(
+        response,
+        excludeModel: currentModel,
+      );
+      if (suggested != null && suggested.isNotEmpty) {
+        currentModel = suggested;
+        _activeModel = suggested;
+        _storage?.saveGeminiModel(suggested);
+        response = await _client
+            .post(
+              buildGenerateContentUri(currentModel, apiKey: apiKey),
+              headers: headers,
+              body: encodedBody,
+            )
+            .timeout(timeout);
+        if (response.statusCode == 200) {
+          return (response: response, model: currentModel);
+        }
+      }
+    }
+
     // При HTTP 404 или 400, связанном с самой моделью/модальностью, ищем безопасную модель через /v1beta/models.
     if (response.statusCode == 404 ||
         (response.statusCode == 400 && _isModelRelatedBadRequest(response))) {
@@ -395,10 +470,14 @@ class GeminiAiService {
         failedModel: currentModel,
         timeout: timeout,
       );
-      if (discovered != null && discovered.isNotEmpty) {
-        currentModel = sanitizeModelName(discovered);
-        _activeModel = currentModel;
-        _storage?.saveGeminiModel(currentModel);
+      if (discovered != null &&
+          discovered.isNotEmpty &&
+          !isSpecializedOrDisallowedModel(discovered)) {
+        currentModel = discovered;
+        _activeModel = discovered;
+        if (discovered.startsWith('gemini-3.')) {
+          _storage?.saveGeminiModel(discovered);
+        }
         response = await _client
             .post(
               buildGenerateContentUri(currentModel, apiKey: apiKey),
@@ -442,9 +521,10 @@ class GeminiAiService {
   /// 1. Жёстко исключает специализированные модели (`tts`, `audio`, `native-audio`,
   ///    `embedding`, `imagen`, `veo`, `bisociative`, `aqa`).
   /// 2. Сначала ищет **точное совпадение** по приоритетному списку
-  ///    (`gemini-2.5-flash` -> `gemini-2.5-pro` -> `gemini-2.0-flash` -> `gemini-2.0-flash-lite`).
-  /// 3. Только при отсутствии точного совпадения выбирает безопасный префиксный вариант
-  ///    (например `gemini-2.5-flash-lite` или `gemini-2.5-flash-preview-...` без `tts`/`audio`).
+  ///    (`gemini-3.8-flash` -> `gemini-3.8-pro` -> `gemini-3.5-flash` -> `gemini-3.0-flash` -> `gemini-2.5-flash` -> `gemini-2.0-flash`).
+  /// 3. Затем ищет безопасные префиксные варианты из приоритетного списка.
+  /// 4. Если модель не найдена в фиксированном списке, выбирает любую доступную
+  ///    `gemini-3.*` или `gemini-2.*` модель с поддержкой `generateContent`, отдавая предпочтение `-flash`.
   static String? selectBestAvailableModel(
     String rawModelsJson, {
     String? excludeModel,
@@ -496,11 +576,21 @@ class GeminiAiService {
         }
       }
 
-      // 3. Любая безопасная модель Gemini с generateContent, отличная от упавшей.
-      for (final candidate in available) {
-        if (candidate == normalizedExclude) continue;
-        if (candidate.startsWith('gemini-')) {
-          return candidate;
+      // 3. Динамический подбор для будущих версий: сначала gemini-3.* (-flash в приоритете),
+      //    затем gemini-2.* (-flash в приоритете), затем любая безопасная gemini-*.
+      final dynamicMatchers = <bool Function(String)>[
+        (c) => c.startsWith('gemini-3.') && c.contains('flash'),
+        (c) => c.startsWith('gemini-3.'),
+        (c) => c.startsWith('gemini-2.') && c.contains('flash'),
+        (c) => c.startsWith('gemini-2.'),
+        (c) => c.startsWith('gemini-'),
+      ];
+      for (final matches in dynamicMatchers) {
+        for (final candidate in available) {
+          if (candidate == normalizedExclude) continue;
+          if (matches(candidate)) {
+            return candidate;
+          }
         }
       }
 

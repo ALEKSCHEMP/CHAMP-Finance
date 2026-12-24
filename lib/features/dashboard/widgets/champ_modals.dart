@@ -1615,7 +1615,7 @@ class _AiSettingsFormState extends ConsumerState<_AiSettingsForm> {
   Future<void> _testConnection() async {
     setState(() {
       _isTesting = true;
-      _checkStatusMessage = 'Проверка подключения к Gemini 2.5 Flash...';
+      _checkStatusMessage = 'Проверка подключения к Gemini 3.8 Flash...';
     });
 
     final result = await ref
@@ -1761,7 +1761,7 @@ class _AiSettingsFormState extends ConsumerState<_AiSettingsForm> {
                 Navigator.of(context).pop();
                 widget.onNotify(
                   key.isNotEmpty
-                      ? 'API-ключ Gemini сохранен (модель 2.5 Flash)'
+                      ? 'API-ключ Gemini сохранен (модель 3.8 Flash)'
                       : 'Ключ очищен, активен локальный парсер',
                 );
               },
