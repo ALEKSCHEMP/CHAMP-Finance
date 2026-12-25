@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -7,6 +8,13 @@ import '../core/utils/money_formatter.dart';
 import '../features/smart_input/smart_input_parser.dart';
 import '../models/models.dart';
 import 'storage_service.dart';
+
+/// Изображение из пакетного чанка CHAMP Vision (имя файла, байты и MIME-тип).
+typedef VisionChunkImage = ({
+  String fileName,
+  Uint8List bytes,
+  String mimeType,
+});
 
 /// Тип документа, распознанного через Gemini Vision.
 enum ReceiptDocumentKind {
@@ -122,6 +130,7 @@ class AiParseResult {
     this.fallbackReason,
     this.documentKind = ReceiptDocumentKind.unknown,
     this.balanceSnapshot,
+    this.balanceSnapshots = const <DetectedBalanceSnapshot>[],
     this.transcript,
     this.usedModel,
   });
@@ -134,16 +143,28 @@ class AiParseResult {
   /// Обнаруженный на скриншоте текущий остаток счёта (`Залишок` / `Баланс` / `Доступно`).
   final DetectedBalanceSnapshot? balanceSnapshot;
 
+  /// Все снимки остатков счетов, найденные в одном пакетном запросе (до 4 скриншотов).
+  final List<DetectedBalanceSnapshot> balanceSnapshots;
+
   /// Расшифровка голосовой команды (заполняется при анализе аудио через Gemini).
   final String? transcript;
 
-  /// Фактически использованная модель Gemini (например `gemini-2.5-flash`).
+  /// Фактически использованная модель Gemini (например `gemini-3.8-flash`).
   final String? usedModel;
+
+  /// Возвращает все найденные остатки счетов с обратной совместимостью по `balanceSnapshot`.
+  List<DetectedBalanceSnapshot> get effectiveBalanceSnapshots {
+    if (balanceSnapshots.isNotEmpty) return balanceSnapshots;
+    if (balanceSnapshot != null) {
+      return <DetectedBalanceSnapshot>[balanceSnapshot!];
+    }
+    return const <DetectedBalanceSnapshot>[];
+  }
 
   bool get isEmpty => transactions.isEmpty;
   bool get isNotEmpty => transactions.isNotEmpty;
-  bool get hasBalanceSnapshot => balanceSnapshot != null;
-  bool get hasAnyResult => transactions.isNotEmpty || balanceSnapshot != null;
+  bool get hasBalanceSnapshot => effectiveBalanceSnapshots.isNotEmpty;
+  bool get hasAnyResult => transactions.isNotEmpty || hasBalanceSnapshot;
 }
 
 /// Результат анализа одного файла в пакетной загрузке CHAMP Vision.
@@ -230,14 +251,20 @@ class GeminiAiService {
   final StorageService? _storage;
   final String Function()? apiKeyProvider;
 
-  /// Задержки между автоматическими повторами при временной перегрузке (`HTTP 503` / `HTTP 429`).
+  /// Задержки между автоматическими повторами при сетевых обрывах и `HTTP 503` / `HTTP 429`.
   final List<Duration> retryDelays;
 
-  /// Стандартные паузы backoff: 2 ретрая через `800 мс` и `1600 мс`.
+  /// Стандартные паузы backoff: до 2 ретраев с задержками `1200 мс` и `2400 мс`.
   static const List<Duration> defaultRetryDelays = <Duration>[
-    Duration(milliseconds: 800),
-    Duration(milliseconds: 1600),
+    Duration(milliseconds: 1200),
+    Duration(milliseconds: 2400),
   ];
+
+  /// Максимальное количество изображений в одном мультимодальном батч-запросе CHAMP Vision.
+  static const int maxVisionBatchChunkSize = 4;
+
+  /// Минимальный интервал между тихими фоновыми прогревами соединения (`prewarmConnection`).
+  static const Duration prewarmCooldown = Duration(seconds: 45);
 
   static const String modelName = 'gemini-3.8-flash';
 
@@ -269,8 +296,61 @@ class GeminiAiService {
   /// Кэшированная подтверждённая рабочая модель в рамках сессии.
   String _activeModel = modelName;
 
+  /// Время последнего тихого прогрева соединения (`prewarmConnection`).
+  DateTime? _lastPrewarmAt;
+
+  /// Кэш доступных мультимодальных моделей текущей сессии (заполняется из `/v1beta/models`).
+  List<String> _cachedAvailableModels = const <String>[];
+  String? _cachedModelsApiKey;
+
   /// Текущая активная модель Gemini (может автоматически обновиться при фолбэке).
   String get activeModel => _activeModel;
+
+  /// Кэшированный отранжированный список доступных мультимодальных моделей текущей сессии.
+  List<String> get cachedAvailableModels =>
+      List<String>.unmodifiable(_cachedAvailableModels);
+
+  /// Тихий фоновый «прогрев» DNS/TLS-соединения к Gemini API и кэша доступных моделей.
+  ///
+  /// Выполняется не чаще 1 раза в 45 секунд с коротким таймаутом `5 сек`.
+  /// Полностью подавляет любые сетевые/HTTP-ошибки и никогда не нарушает работу UI.
+  Future<void> prewarmConnection({
+    String? apiKey,
+    Duration timeout = const Duration(seconds: 5),
+  }) async {
+    final resolvedKey = _resolveApiKey(apiKey);
+    if (resolvedKey.isEmpty) return;
+
+    final now = DateTime.now();
+    if (_lastPrewarmAt != null &&
+        _cachedModelsApiKey == resolvedKey &&
+        now.difference(_lastPrewarmAt!) < prewarmCooldown) {
+      return;
+    }
+    _lastPrewarmAt = now;
+
+    try {
+      final res = await _client
+          .get(buildListModelsUri(resolvedKey))
+          .timeout(timeout);
+      if (res.statusCode != 200) return;
+
+      final bodyText = utf8.decode(res.bodyBytes, allowMalformed: true);
+      final ranked = selectRankedAvailableModels(bodyText);
+      if (ranked.isNotEmpty) {
+        _cachedAvailableModels = ranked;
+        _cachedModelsApiKey = resolvedKey;
+        if (isSpecializedOrDisallowedModel(_activeModel)) {
+          final best = selectBestAvailableModel(bodyText);
+          if (best != null && best.isNotEmpty) {
+            _activeModel = best;
+          }
+        }
+      }
+    } catch (_) {
+      // Тихое подавление ошибок прогрева — UI никогда не должен видеть сбой pre-warm.
+    }
+  }
 
   /// Возвращает `true`, если имя модели содержит специализированные токены
   /// (`tts`, `audio`, `native-audio`, `embedding`, `imagen`, `veo`, `bisociative`, `aqa`).
@@ -438,8 +518,27 @@ class GeminiAiService {
     return statusCode == 503 || statusCode == 429;
   }
 
-  /// Выполняет POST к `generateContent` для указанной модели с авто-ретраем при `HTTP 503` / `HTTP 429`
-  /// (до 2 повторов с задержками `800 мс` и `1600 мс`).
+  /// Определяет, является ли исключение временным сетевым сбоем, при котором нужен авто-ретрай
+  /// (`ClientException`, `TimeoutException`, `Failed to fetch`, `SocketException`, разрыв TLS).
+  static bool _isRetryableNetworkError(Object error) {
+    if (error is TimeoutException || error is http.ClientException) {
+      return true;
+    }
+    final msg = error.toString().toLowerCase();
+    return msg.contains('failed to fetch') ||
+        msg.contains('clientexception') ||
+        msg.contains('socketexception') ||
+        msg.contains('connection reset') ||
+        msg.contains('connection closed') ||
+        msg.contains('handshake') ||
+        msg.contains('timed out') ||
+        msg.contains('timeoutexception') ||
+        msg.contains('network');
+  }
+
+  /// Выполняет POST к `generateContent` для указанной модели с авто-ретраем при сетевых сбоях
+  /// (`ClientException` / `Failed to fetch` / `TimeoutException`) и временной перегрузке
+  /// (`HTTP 503` / `HTTP 429`) — до 2 повторов с задержками `1200 мс` и `2400 мс`.
   Future<http.Response> _postWithTransientRetries({
     required String model,
     required String encodedBody,
@@ -447,41 +546,45 @@ class GeminiAiService {
     required String apiKey,
     required Duration timeout,
   }) async {
-    var response = await _client
-        .post(
-          buildGenerateContentUri(model, apiKey: apiKey),
-          headers: headers,
-          body: encodedBody,
-        )
-        .timeout(timeout);
+    final uri = buildGenerateContentUri(model, apiKey: apiKey);
 
-    if (!_isTransientOverloadStatus(response.statusCode)) {
-      return response;
+    for (var attempt = 0; attempt <= retryDelays.length; attempt++) {
+      if (attempt > 0) {
+        final delay = retryDelays[attempt - 1];
+        if (delay > Duration.zero) {
+          await Future<void>.delayed(delay);
+        }
+      }
+      try {
+        final response = await _client
+            .post(
+              uri,
+              headers: headers,
+              body: encodedBody,
+            )
+            .timeout(timeout);
+
+        if (!_isTransientOverloadStatus(response.statusCode) ||
+            attempt == retryDelays.length) {
+          return response;
+        }
+      } catch (error) {
+        if (!_isRetryableNetworkError(error) ||
+            attempt == retryDelays.length) {
+          rethrow;
+        }
+      }
     }
 
-    for (final delay in retryDelays) {
-      if (delay > Duration.zero) {
-        await Future<void>.delayed(delay);
-      }
-      response = await _client
-          .post(
-            buildGenerateContentUri(model, apiKey: apiKey),
-            headers: headers,
-            body: encodedBody,
-          )
-          .timeout(timeout);
-      if (!_isTransientOverloadStatus(response.statusCode)) {
-        return response;
-      }
-    }
-
-    return response;
+    // Недостижимая ветка: цикл всегда возвращает ответ или пробрасывает исключение на последней попытке.
+    throw http.ClientException('Не удалось выполнить запрос к Gemini API');
   }
 
   /// Выполняет POST к `generateContent` для активной модели; устойчиво обрабатывает:
-  /// 1. Временную перегрузку (`HTTP 503` / `HTTP 429`): до 2 авто-ретраев (`800 мс`, `1600 мс`),
-  ///    а если основная модель всё ещё перегружена — временное переключение на следующую доступную
-  ///    мультимодальную модель из `GET /v1beta/models` (без перезаписи дефолтной модели пользователя).
+  /// 1. Сетевые обрывы (`ClientException` / `Failed to fetch` / таймаут) и перегрузку
+  ///    (`HTTP 503` / `HTTP 429`): до 2 авто-ретраев (`1200 мс`, `2400 мс`),
+  ///    а если основная модель всё ещё отдаёт `503`/`429` — временное переключение на следующую
+  ///    доступную мультимодальную модель из `/v1beta/models` (без перезаписи дефолтной модели).
   /// 2. `HTTP 400` со схемой/моделью: повтор без `responseSchema` или подбор модели.
   /// 3. `HTTP 404`: извлечение рекомендованной сервером модели (`use models/<name>`) или подбор через `/v1beta/models`.
   Future<({http.Response response, String model})> _postWithModelFallback({
@@ -523,17 +626,21 @@ class GeminiAiService {
       for (final candidate in fallbackCandidates) {
         if (attempts >= 3) break;
         attempts++;
-        final fallbackResponse = await _client
-            .post(
-              buildGenerateContentUri(candidate, apiKey: apiKey),
-              headers: headers,
-              body: encodedBody,
-            )
-            .timeout(timeout);
-        if (fallbackResponse.statusCode == 200) {
-          return (response: fallbackResponse, model: candidate);
+        try {
+          final fallbackResponse = await _client
+              .post(
+                buildGenerateContentUri(candidate, apiKey: apiKey),
+                headers: headers,
+                body: encodedBody,
+              )
+              .timeout(timeout);
+          if (fallbackResponse.statusCode == 200) {
+            return (response: fallbackResponse, model: candidate);
+          }
+          response = fallbackResponse;
+        } catch (_) {
+          // Если резервная модель временно оборвалась по сети, пробуем следующего кандидата.
         }
-        response = fallbackResponse;
       }
       return (response: response, model: currentModel);
     }
@@ -616,48 +723,66 @@ class GeminiAiService {
     return (response: response, model: currentModel);
   }
 
-  /// Запрашивает `GET /v1beta/models?key=...` и возвращает отранжированный список
-  /// доступных мультимодальных моделей (без запрещённых токенов и исключённых моделей).
+  /// Возвращает отранжированный список доступных мультимодальных моделей
+  /// (из прогретого кэша сессии или через `GET /v1beta/models?key=...`).
   Future<List<String>> _discoverFallbackModels({
     required String apiKey,
     required Set<String> excludeModels,
     required Duration timeout,
   }) async {
+    final normalizedExcludes = excludeModels
+        .map((m) => m.replaceFirst(RegExp(r'^models/'), '').trim())
+        .where((m) => m.isNotEmpty)
+        .toSet();
+
+    if (_cachedAvailableModels.isNotEmpty && _cachedModelsApiKey == apiKey) {
+      return _cachedAvailableModels
+          .where((m) => !normalizedExcludes.contains(m))
+          .toList();
+    }
+
     try {
       final res = await _client
           .get(buildListModelsUri(apiKey))
           .timeout(timeout);
       if (res.statusCode != 200) return const <String>[];
       final bodyText = utf8.decode(res.bodyBytes, allowMalformed: true);
-      return selectRankedAvailableModels(
-        bodyText,
-        excludeModels: excludeModels,
-      );
+      final allRanked = selectRankedAvailableModels(bodyText);
+      if (allRanked.isNotEmpty) {
+        _cachedAvailableModels = allRanked;
+        _cachedModelsApiKey = apiKey;
+      }
+      return allRanked
+          .where((m) => !normalizedExcludes.contains(m))
+          .toList();
     } catch (_) {
       return const <String>[];
     }
   }
 
-  /// Запрашивает `GET /v1beta/models?key=...` и выбирает лучшую доступную мультимодальную модель
-  /// с поддержкой `generateContent` по приоритету, строго исключая специализированные модели.
+  /// Выбирает лучшую доступную мультимодальную модель с поддержкой `generateContent`
+  /// (из прогретого кэша сессии или через `GET /v1beta/models?key=...`).
   Future<String?> _discoverFallbackModel({
     required String apiKey,
     required String failedModel,
     required Duration timeout,
   }) async {
-    try {
-      final res = await _client
-          .get(buildListModelsUri(apiKey))
-          .timeout(timeout);
-      if (res.statusCode != 200) return null;
-      final bodyText = utf8.decode(res.bodyBytes, allowMalformed: true);
-      return selectBestAvailableModel(
-        bodyText,
-        excludeModel: failedModel,
-      );
-    } catch (_) {
-      return null;
+    final normalizedFailed =
+        failedModel.replaceFirst(RegExp(r'^models/'), '').trim();
+    final candidates = await _discoverFallbackModels(
+      apiKey: apiKey,
+      excludeModels: normalizedFailed.isEmpty
+          ? const <String>{}
+          : <String>{normalizedFailed},
+      timeout: timeout,
+    );
+    if (candidates.isNotEmpty) {
+      return candidates.first;
     }
+    if (_cachedAvailableModels.isNotEmpty && _cachedModelsApiKey == apiKey) {
+      return _cachedAvailableModels.first;
+    }
+    return null;
   }
 
   /// Возвращает отранжированный список универсальных мультимодальных моделей из `GET /v1beta/models`.
@@ -1032,7 +1157,9 @@ class GeminiAiService {
         accounts,
         categoryTree: categoryTree,
       );
-      if (parsedDoc.transactions.isEmpty && parsedDoc.balanceSnapshot == null) {
+      if (parsedDoc.transactions.isEmpty &&
+          parsedDoc.balanceSnapshots.isEmpty &&
+          parsedDoc.balanceSnapshot == null) {
         return const AiParseResult(
           transactions: <GeminiParsedTransaction>[],
           usedGemini: false,
@@ -1046,6 +1173,94 @@ class GeminiAiService {
         usedGemini: true,
         documentKind: parsedDoc.documentKind,
         balanceSnapshot: parsedDoc.balanceSnapshot,
+        balanceSnapshots: parsedDoc.balanceSnapshots,
+        usedModel: call.model,
+      );
+    } catch (_) {
+      return const AiParseResult(
+        transactions: <GeminiParsedTransaction>[],
+        usedGemini: false,
+        fallbackReason: 'Ошибка сети при обращении к Gemini Vision',
+      );
+    }
+  }
+
+  /// Мультимодально анализирует пакет до **4 изображений** (`VisionChunkImage`) в одном HTTP-запросе
+  /// к Gemini Vision с явной нумерацией файлов (`[Файл #1: ...]`, `[Файл #2: ...]`, ...),
+  /// авто-ретраем сетевых обрывов (`ClientException` / `Failed to fetch` / таймаут) и `HTTP 503`/`429`.
+  Future<AiParseResult> analyzeReceiptImagesChunk(
+    List<VisionChunkImage> images,
+    List<Account> accounts, {
+    Map<String, List<String>>? categoryTree,
+    String? apiKey,
+    Duration timeout = const Duration(seconds: 45),
+  }) async {
+    final validImages = images
+        .where((img) => img.bytes.isNotEmpty)
+        .take(maxVisionBatchChunkSize)
+        .toList();
+    if (validImages.isEmpty) {
+      return const AiParseResult(
+        transactions: <GeminiParsedTransaction>[],
+        usedGemini: false,
+        fallbackReason: 'Пакет изображений пуст',
+      );
+    }
+
+    final resolvedKey = _resolveApiKey(apiKey);
+    if (resolvedKey.isEmpty) {
+      return const AiParseResult(
+        transactions: <GeminiParsedTransaction>[],
+        usedGemini: false,
+        fallbackReason:
+            'Для анализа реальных чеков, выписок и баланса укажите API-ключ Gemini в настройках AI',
+      );
+    }
+
+    try {
+      final body = buildReceiptChunkRequestBody(
+        validImages,
+        accounts,
+        categoryTree: categoryTree,
+      );
+      final call = await _postWithModelFallback(
+        body: body,
+        apiKey: resolvedKey,
+        timeout: timeout,
+      );
+
+      if (call.response.statusCode != 200) {
+        return AiParseResult(
+          transactions: const <GeminiParsedTransaction>[],
+          usedGemini: false,
+          fallbackReason: _formatHttpError('Gemini Vision', call.response),
+        );
+      }
+
+      final bodyText =
+          utf8.decode(call.response.bodyBytes, allowMalformed: true);
+      final parsedDoc = parseReceiptDocumentResponseJson(
+        bodyText,
+        accounts,
+        categoryTree: categoryTree,
+      );
+      if (parsedDoc.transactions.isEmpty &&
+          parsedDoc.balanceSnapshots.isEmpty &&
+          parsedDoc.balanceSnapshot == null) {
+        return const AiParseResult(
+          transactions: <GeminiParsedTransaction>[],
+          usedGemini: false,
+          fallbackReason:
+              'Не удалось извлечь операции или остаток из пачки изображений.',
+        );
+      }
+
+      return AiParseResult(
+        transactions: parsedDoc.transactions,
+        usedGemini: true,
+        documentKind: parsedDoc.documentKind,
+        balanceSnapshot: parsedDoc.balanceSnapshot,
+        balanceSnapshots: parsedDoc.balanceSnapshots,
         usedModel: call.model,
       );
     } catch (_) {
@@ -1298,12 +1513,48 @@ class GeminiAiService {
     );
   }
 
-  /// Разбирает JSON-ответ Gemini Vision для товарного чека, банковской выписки
-  /// или скриншота баланса счёта с извлечением `balanceSnapshot` и массива расходов.
+  /// Извлекает все снимки балансов из ответа Gemini Vision:
+  /// поддерживает как массив `balanceSnapshots: [...]` (для батча из 2–4 скринов),
+  /// так и одиночный объект `balanceSnapshot`.
+  static List<DetectedBalanceSnapshot> _parseBalanceSnapshots(
+    Map<String, dynamic> decoded,
+    List<Account> accounts,
+  ) {
+    final result = <DetectedBalanceSnapshot>[];
+    final seenAccounts = <String, int>{};
+
+    void addSnap(DetectedBalanceSnapshot? snap) {
+      if (snap == null) return;
+      final existingIdx = seenAccounts[snap.balanceAccountId];
+      if (existingIdx != null) {
+        result[existingIdx] = snap;
+      } else {
+        seenAccounts[snap.balanceAccountId] = result.length;
+        result.add(snap);
+      }
+    }
+
+    final rawList = decoded['balanceSnapshots'] ?? decoded['balance_snapshots'];
+    if (rawList is List<dynamic>) {
+      for (final item in rawList) {
+        if (item is Map<String, dynamic>) {
+          addSnap(_parseBalanceSnapshot(item, accounts));
+        }
+      }
+    }
+
+    addSnap(_parseBalanceSnapshot(decoded, accounts));
+    return result;
+  }
+
+  /// Разбирает JSON-ответ Gemini Vision для товарного чека, банковской выписки,
+  /// скриншота баланса счёта или пакетного чанка (до 4 фото) с извлечением
+  /// `balanceSnapshot` / `balanceSnapshots` и массива операций.
   static ({
     ReceiptDocumentKind documentKind,
     List<GeminiParsedTransaction> transactions,
     DetectedBalanceSnapshot? balanceSnapshot,
+    List<DetectedBalanceSnapshot> balanceSnapshots,
   }) parseReceiptDocumentResponseJson(
     String rawResponseBody,
     List<Account> accounts, {
@@ -1315,6 +1566,7 @@ class GeminiAiService {
         documentKind: ReceiptDocumentKind.unknown,
         transactions: const <GeminiParsedTransaction>[],
         balanceSnapshot: null,
+        balanceSnapshots: const <DetectedBalanceSnapshot>[],
       );
     }
 
@@ -1343,6 +1595,7 @@ class GeminiAiService {
             : ReceiptDocumentKind.unknown,
         transactions: result,
         balanceSnapshot: null,
+        balanceSnapshots: const <DetectedBalanceSnapshot>[],
       );
     }
 
@@ -1352,15 +1605,27 @@ class GeminiAiService {
             (decoded['document_type'] as String?) ??
             (decoded['documentKind'] as String?),
       );
-      final balanceSnapshot = _parseBalanceSnapshot(decoded, accounts);
+      final balanceSnapshots = _parseBalanceSnapshots(decoded, accounts);
+      final balanceSnapshot =
+          balanceSnapshots.isNotEmpty ? balanceSnapshots.last : null;
 
-      // 2. Структурированный формат: {documentType, balanceSnapshot?, items: [...]}
+      bool isBalanceLikeItem(Map<String, dynamic> item) {
+        if (balanceSnapshots.isEmpty) {
+          return _isLikelyBalanceRow(item, null);
+        }
+        for (final snap in balanceSnapshots) {
+          if (_isLikelyBalanceRow(item, snap)) return true;
+        }
+        return false;
+      }
+
+      // 2. Структурированный формат: {documentType, balanceSnapshot?, balanceSnapshots?, items: [...]}
       final listRaw = decoded['items'] ?? decoded['transactions'];
       if (listRaw is List<dynamic>) {
         final result = <GeminiParsedTransaction>[];
         for (final item in listRaw) {
           if (item is! Map<String, dynamic>) continue;
-          if (_isLikelyBalanceRow(item, balanceSnapshot)) continue;
+          if (isBalanceLikeItem(item)) continue;
           final normalized = <String, dynamic>{
             ...item,
             if (item['type'] == null) 'type': 'expense',
@@ -1381,6 +1646,7 @@ class GeminiAiService {
           documentKind: resolvedKind,
           transactions: result,
           balanceSnapshot: balanceSnapshot,
+          balanceSnapshots: balanceSnapshots,
         );
       }
 
@@ -1392,17 +1658,19 @@ class GeminiAiService {
               : kind,
           transactions: const <GeminiParsedTransaction>[],
           balanceSnapshot: balanceSnapshot,
+          balanceSnapshots: balanceSnapshots,
         );
       }
 
       // 3. Обратная совместимость со старым одиночным форматом чека.
-      if (_isLikelyBalanceRow(decoded, balanceSnapshot)) {
+      if (isBalanceLikeItem(decoded)) {
         return (
           documentKind: balanceSnapshot != null
               ? ReceiptDocumentKind.balanceScreen
               : kind,
           transactions: const <GeminiParsedTransaction>[],
           balanceSnapshot: balanceSnapshot,
+          balanceSnapshots: balanceSnapshots,
         );
       }
 
@@ -1434,6 +1702,7 @@ class GeminiAiService {
             ? <GeminiParsedTransaction>[tx]
             : const <GeminiParsedTransaction>[],
         balanceSnapshot: balanceSnapshot,
+        balanceSnapshots: balanceSnapshots,
       );
     }
 
@@ -1441,6 +1710,7 @@ class GeminiAiService {
       documentKind: ReceiptDocumentKind.unknown,
       transactions: const <GeminiParsedTransaction>[],
       balanceSnapshot: null,
+      balanceSnapshots: const <DetectedBalanceSnapshot>[],
     );
   }
 
@@ -2102,6 +2372,117 @@ $_accountSynonymsPromptRules
     };
   }
 
+  /// Формирует тело мультимодального батч-запроса в Gemini Vision для анализа **до 4 изображений**
+  /// за один HTTP-запрос (`parts` содержит системный промпт + пронумерованные пары
+  /// `[Файл #k: имя]` и `inlineData` для каждого скриншота).
+  static Map<String, dynamic> buildReceiptChunkRequestBody(
+    List<VisionChunkImage> images,
+    List<Account> accounts, {
+    Map<String, List<String>>? categoryTree,
+  }) {
+    final chunk = images.take(maxVisionBatchChunkSize).toList();
+    final today = MoneyFormatter.formatIsoDate(DateTime.now());
+    final accountsDesc = accounts
+        .map(
+          (a) =>
+              'id="${a.id}", name="${a.name}", bank="${a.bank}", currency="${a.currency.code}", type="${a.type.name}"',
+        )
+        .join('\n');
+    final categoriesDesc = _formatCategoryTreeForPrompt(categoryTree);
+
+    final filesIndex = StringBuffer();
+    for (var i = 0; i < chunk.length; i++) {
+      filesIndex.writeln('[Файл #${i + 1}: ${chunk[i].fileName}]');
+    }
+
+    final prompt = '''
+Ты высокоточный финансовый AI-аналитик изображений приложения CHAMP Finance.
+К этому запросу прикреплено ${chunk.length} изображений (чеки, скриншоты выписок или экранов баланса банка):
+${filesIndex.toString().trim()}
+Сегодняшняя дата: $today.
+
+Доступные счета пользователя:
+$accountsDesc
+
+Текущие разделы и подразделы расходов пользователя:
+$categoriesDesc
+
+$_accountSynonymsPromptRules
+ОБЯЗАТЕЛЬНЫЕ ПРАВИЛА ПАКЕТНОГО РАЗБОРА:
+1. Проанализируй КАЖДЫЙ прикреплённый скриншот строго по порядку от [Файл #1] до [Файл #${chunk.length}], НЕ пропуская ни одного файла и ни одной операции.
+2. Извлекай для КАЖДОЙ операции в массиве `items`:
+   - `title`: точное название магазина / мерчанта / операции;
+   - `amount`: точная сумма операции положительным числом;
+   - `currency`: валюта (`UAH` | `USD` | `EUR` | `USDT`);
+   - `type`: `"expense"` (расход) или `"income"` (пополнение/доход);
+   - `category`: раздел из дерева пользователя;
+   - `subCategory`: подходящий подраздел (или лаконичный новый на русском 1–3 слова);
+   - `date`: дата в формате `YYYY-MM-DD` (если год не указан, используй год из $today);
+   - `accountId`: ID счёта/карты списания или зачисления из списка пользователя (определяй по интерфейсу банка: чёрный Monobank -> `mono_black`, белый Monobank -> `mono_white`, Приват24 «Для выплат» -> `privat_payout`, Приват24 «Универсальная» -> `privat_credit`, Конверт -> `privat_envelope`, WhiteBIT -> `whitebit_usdt`).
+3. Если два соседних скриншота ленты перекрываются, не дублируй идентичную операцию дважды, но сохраняй все реальные отдельные покупки.
+4. Отдельно извлекай остатки счетов («Залишок» / «Баланс» / «Доступно» / «На рахунку» / «Остаток после операции»):
+   - запиши последний/самый свежий остаток по КАЖДОЙ карте в массив `balanceSnapshots` (а также в `balanceSnapshot`, если карта одна);
+   - КРИТИЧЕСКОЕ ПРАВИЛО: НИКОГДА не записывай сумму из поля «Залишок» / «Баланс» / «Доступно» как расход или доход в `items`!
+
+Верни ТОЛЬКО валидный JSON-объект (без Markdown-блоков и пояснений) строго по структуре:
+{
+  "documentType": "receipt" | "bank_statement" | "balance_screen",
+  "balanceSnapshot": {
+    "detectedBalance": 26927.05,
+    "balanceCurrency": "UAH" | "USD" | "EUR" | "USDT",
+    "balanceAccountId": "mono_black"
+  } | null,
+  "balanceSnapshots": [
+    {
+      "detectedBalance": 26927.05,
+      "balanceCurrency": "UAH" | "USD" | "EUR" | "USDT",
+      "balanceAccountId": "mono_black"
+    }
+  ],
+  "items": [
+    {
+      "title": "Краткое название магазина или операции",
+      "amount": 450.0,
+      "currency": "UAH" | "USD" | "EUR" | "USDT",
+      "type": "expense",
+      "category": "Раздел расходов",
+      "subCategory": "Подраздел расходов",
+      "date": "$today",
+      "accountId": "mono_black"
+    }
+  ]
+}
+''';
+
+    final parts = <Map<String, dynamic>>[
+      <String, dynamic>{'text': prompt},
+    ];
+    for (var i = 0; i < chunk.length; i++) {
+      final img = chunk[i];
+      parts.add(<String, dynamic>{
+        'text': '[Файл #${i + 1}: ${img.fileName}]',
+      });
+      parts.add(<String, dynamic>{
+        'inlineData': <String, dynamic>{
+          'mimeType': img.mimeType,
+          'data': base64Encode(img.bytes),
+        },
+      });
+    }
+
+    return <String, dynamic>{
+      'contents': <Map<String, dynamic>>[
+        <String, dynamic>{
+          'parts': parts,
+        },
+      ],
+      'generationConfig': <String, dynamic>{
+        'temperature': 0.1,
+        'responseMimeType': 'application/json',
+      },
+    };
+  }
+
   /// Формирует нормализованный ключ операции для мягкой дедупликации
   /// перекрывающихся скриншотов выписок (дата + сумма + валюта + нормализованный мерчант).
   static String buildTransactionDedupKey(GeminiParsedTransaction tx) {
@@ -2120,8 +2501,8 @@ $_accountSynonymsPromptRules
   /// - собирает все транзакции в единый список с мягкой кросс-файловой дедупликацией
   ///   (две одинаковые операции внутри одного чека сохраняются, а перекрытия между
   ///   двумя скриншотами ленты выписки схлопываются);
-  /// - группирует `balanceSnapshot` по `balanceAccountId`, сохраняя самый свежий/последний
-  ///   остаток по каждой карте;
+  /// - группирует `balanceSnapshot` / `balanceSnapshots` по `balanceAccountId`,
+  ///   сохраняя самый свежий/последний остаток по каждой карте;
   /// - собирает предупреждения по проблемным файлам, не обрывая успешные результаты пачки.
   static VisionBatchMergeResult mergeBatchResults(
     List<VisionBatchFileOutcome> outcomes, {
@@ -2168,7 +2549,7 @@ $_accountSynonymsPromptRules
         hasBalanceScreen = true;
       }
 
-      // Кросс-файловая мягкая дедупликация с сохранением легитимных повторов внутри одного файла.
+      // Кросс-файловая мягкая дедупликация с сохранением легитимных повторов внутри одного файла/чанка.
       final seenInThisFile = <String, int>{};
       for (final tx in res.transactions) {
         final key = buildTransactionDedupKey(tx);
@@ -2183,7 +2564,7 @@ $_accountSynonymsPromptRules
         mergedTransactions.add(tx);
       }
 
-      // Обновляем максимальную кратность каждого ключа после текущего файла.
+      // Обновляем максимальную кратность каждого ключа после текущего файла/чанка.
       for (final entry in seenInThisFile.entries) {
         final prev = committedKeyCounts[entry.key] ?? 0;
         if (entry.value > prev) {
@@ -2191,9 +2572,8 @@ $_accountSynonymsPromptRules
         }
       }
 
-      // Группируем balanceSnapshot по счетам: последний скрин карты перезаписывает более ранний.
-      final snap = res.balanceSnapshot;
-      if (snap != null) {
+      // Группируем все снимки балансов по счетам: последний скрин карты перезаписывает более ранний.
+      for (final snap in res.effectiveBalanceSnapshots) {
         balanceMap[snap.balanceAccountId] = snap;
       }
     }

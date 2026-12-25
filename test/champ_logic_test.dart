@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -832,6 +833,10 @@ void main() {
       final service = GeminiAiService(
         httpClient: failingClient,
         storageService: storage,
+        retryDelays: const <Duration>[
+          Duration(milliseconds: 1),
+          Duration(milliseconds: 1),
+        ],
       );
       addTearDown(service.dispose);
 
@@ -849,14 +854,14 @@ void main() {
       expect(noKeyResult.transactions[1].amount, 210.0);
       expect(noKeyResult.transactions[1].accountId, 'privat_payout');
 
-      // 2. Ключ задан, но сеть недоступна -> бесшовный fallback без исключений.
+      // 2. Ключ задан, но сеть недоступна -> 1 попытка + 2 авто-ретрая и бесшовный fallback без исключений.
       await storage.saveGeminiApiKey('AIza-offline-key');
       expect(storage.hasGeminiApiKey(), isTrue);
       final offlineResult = await service.parseNaturalLanguageTransactions(
         'Продукты Сильпо 845 грн моно белая',
         accounts,
       );
-      expect(networkCalls, 1);
+      expect(networkCalls, 3);
       expect(offlineResult.usedGemini, isFalse);
       expect(offlineResult.transactions.length, 1);
       expect(offlineResult.transactions.first.amount, 845.0);
@@ -2252,14 +2257,14 @@ void main() {
     });
 
     test(
-        'при HTTP 503/429 выполняет до 2 ретраев (800 мс / 1600 мс) и временно переключается на резервную модель без перезаписи дефолтной (Vision, голос, текст)',
+        'при HTTP 503/429 выполняет до 2 ретраев (1200 мс / 2400 мс) и временно переключается на резервную модель без перезаписи дефолтной (Vision, голос, текст)',
         () async {
       // Проверяем стандартные паузы backoff.
       expect(
         GeminiAiService.defaultRetryDelays,
         const <Duration>[
-          Duration(milliseconds: 800),
-          Duration(milliseconds: 1600),
+          Duration(milliseconds: 1200),
+          Duration(milliseconds: 2400),
         ],
       );
 
@@ -2705,6 +2710,395 @@ void main() {
         14670.00,
       );
     });
+
+    test(
+        'prewarmConnection тихо подавляет ошибки сети, кэширует доступные мультимодальные модели и соблюдает троттлинг 45 сек',
+        () async {
+      final prefs = await SharedPreferences.getInstance();
+      final storage = StorageService(prefs);
+      await storage.saveGeminiApiKey('AIza-test-prewarm');
+
+      // 1. При сетевом сбое prewarmConnection не бросает исключение наружу.
+      final offlineClient = MockClient((http.Request request) async {
+        throw http.ClientException('Failed to fetch');
+      });
+      final offlineService = GeminiAiService(
+        httpClient: offlineClient,
+        storageService: storage,
+      );
+      addTearDown(offlineService.dispose);
+
+      await offlineService.prewarmConnection();
+      expect(offlineService.cachedAvailableModels, isEmpty);
+
+      // 2. При HTTP 200 кэширует отранжированный список без -tts/-audio и троттлится 45 с.
+      var getModelsCalls = 0;
+      final onlineClient = MockClient((http.Request request) async {
+        if (request.method == 'GET' && request.url.path == '/v1beta/models') {
+          getModelsCalls++;
+          return http.Response.bytes(
+            utf8.encode(
+              jsonEncode(<String, dynamic>{
+                'models': <Map<String, dynamic>>[
+                  <String, dynamic>{
+                    'name': 'models/gemini-3.8-flash-preview-tts',
+                    'supportedGenerationMethods': <String>['generateContent'],
+                  },
+                  <String, dynamic>{
+                    'name': 'models/gemini-3.8-flash',
+                    'supportedGenerationMethods': <String>['generateContent'],
+                  },
+                  <String, dynamic>{
+                    'name': 'models/gemini-3.5-flash',
+                    'supportedGenerationMethods': <String>['generateContent'],
+                  },
+                  <String, dynamic>{
+                    'name': 'models/gemini-2.5-native-audio',
+                    'supportedGenerationMethods': <String>['generateContent'],
+                  },
+                ],
+              }),
+            ),
+            200,
+            headers: const <String, String>{
+              'content-type': 'application/json; charset=utf-8',
+            },
+          );
+        }
+        return http.Response('Unexpected', 404);
+      });
+      final onlineService = GeminiAiService(
+        httpClient: onlineClient,
+        storageService: storage,
+      );
+      addTearDown(onlineService.dispose);
+
+      await onlineService.prewarmConnection();
+      // Повторный вызов в пределах 45 сек должен быть проигнорирован троттлингом.
+      await onlineService.prewarmConnection();
+
+      expect(getModelsCalls, 1);
+      expect(
+        onlineService.cachedAvailableModels,
+        <String>['gemini-3.8-flash', 'gemini-3.5-flash'],
+      );
+    });
+
+    test(
+        'analyzeReceiptImagesChunk упаковывает до 4 изображений в один запрос (parts с нумерацией файлов и 4 inlineData) и разбирает balanceSnapshots',
+        () async {
+      final prefs = await SharedPreferences.getInstance();
+      final storage = StorageService(prefs);
+      await storage.saveGeminiApiKey('AIza-test-chunk-4');
+      final accounts = StorageService.createDefaultState().accounts;
+
+      var postCalls = 0;
+      List<dynamic>? capturedParts;
+
+      final mockClient = MockClient((http.Request request) async {
+        postCalls++;
+        final body = jsonDecode(request.body) as Map<String, dynamic>;
+        final contents = body['contents'] as List<dynamic>;
+        capturedParts =
+            (contents.first as Map<String, dynamic>)['parts'] as List<dynamic>;
+
+        final payload = <String, dynamic>{
+          'documentType': 'bank_statement',
+          'balanceSnapshots': <Map<String, dynamic>>[
+            <String, dynamic>{
+              'detectedBalance': 26927.05,
+              'balanceCurrency': 'UAH',
+              'balanceAccountId': 'mono_black',
+            },
+            <String, dynamic>{
+              'detectedBalance': 14850.00,
+              'balanceCurrency': 'UAH',
+              'balanceAccountId': 'privat_payout',
+            },
+          ],
+          'items': <Map<String, dynamic>>[
+            <String, dynamic>{
+              'title': 'Сільпо',
+              'amount': 420.50,
+              'currency': 'UAH',
+              'type': 'expense',
+              'category': 'Продукты',
+              'subCategory': 'Мясо и птица',
+              'date': '2026-12-25',
+              'accountId': 'mono_black',
+            },
+            <String, dynamic>{
+              'title': 'АТБ',
+              'amount': 310.00,
+              'currency': 'UAH',
+              'type': 'expense',
+              'category': 'Продукты',
+              'subCategory': 'Молочные продукты',
+              'date': '2026-12-25',
+              'accountId': 'privat_payout',
+            },
+          ],
+        };
+
+        return http.Response.bytes(
+          utf8.encode(
+            jsonEncode(<String, dynamic>{
+              'candidates': <Map<String, dynamic>>[
+                <String, dynamic>{
+                  'content': <String, dynamic>{
+                    'parts': <Map<String, dynamic>>[
+                      <String, dynamic>{'text': jsonEncode(payload)},
+                    ],
+                  },
+                },
+              ],
+            }),
+          ),
+          200,
+          headers: const <String, String>{
+            'content-type': 'application/json; charset=utf-8',
+          },
+        );
+      });
+
+      final service = GeminiAiService(
+        httpClient: mockClient,
+        storageService: storage,
+      );
+      addTearDown(service.dispose);
+
+      // Передаём 5 файлов: метод должен безопасно взять первые 4 в один HTTP-запрос.
+      final images = <VisionChunkImage>[
+        (
+          fileName: 'IMG_6686.png',
+          bytes: Uint8List.fromList(<int>[1, 2, 3]),
+          mimeType: 'image/jpeg',
+        ),
+        (
+          fileName: 'IMG_6687.png',
+          bytes: Uint8List.fromList(<int>[4, 5, 6]),
+          mimeType: 'image/jpeg',
+        ),
+        (
+          fileName: 'IMG_6688.png',
+          bytes: Uint8List.fromList(<int>[7, 8, 9]),
+          mimeType: 'image/jpeg',
+        ),
+        (
+          fileName: 'IMG_6689.png',
+          bytes: Uint8List.fromList(<int>[10, 11, 12]),
+          mimeType: 'image/jpeg',
+        ),
+        (
+          fileName: 'IMG_6690.png',
+          bytes: Uint8List.fromList(<int>[13, 14, 15]),
+          mimeType: 'image/jpeg',
+        ),
+      ];
+
+      final res = await service.analyzeReceiptImagesChunk(images, accounts);
+
+      expect(postCalls, 1);
+      expect(res.usedGemini, isTrue);
+      expect(res.transactions.length, 2);
+      expect(res.effectiveBalanceSnapshots.length, 2);
+      expect(capturedParts, isNotNull);
+
+      final inlineDataParts = capturedParts!
+          .whereType<Map<String, dynamic>>()
+          .where((p) => p.containsKey('inlineData'))
+          .toList();
+      final textParts = capturedParts!
+          .whereType<Map<String, dynamic>>()
+          .where((p) => p.containsKey('text'))
+          .map((p) => p['text'] as String)
+          .toList();
+
+      expect(inlineDataParts.length, 4);
+      expect(textParts, contains('[Файл #1: IMG_6686.png]'));
+      expect(textParts, contains('[Файл #2: IMG_6687.png]'));
+      expect(textParts, contains('[Файл #3: IMG_6688.png]'));
+      expect(textParts, contains('[Файл #4: IMG_6689.png]'));
+      expect(textParts, isNot(contains('[Файл #5: IMG_6690.png]')));
+    });
+
+    test(
+        'авто-ретрай в _postWithModelFallback восстанавливает запрос после ClientException (Failed to fetch) и TimeoutException, а также переключается на модель из прогретого кэша при HTTP 503',
+        () async {
+      final prefs = await SharedPreferences.getInstance();
+      final storage = StorageService(prefs);
+      await storage.saveGeminiApiKey('AIza-test-net-retry');
+      final accounts = StorageService.createDefaultState().accounts;
+
+      // Проверяем дефолтные паузы backoff: 1200 мс и 2400 мс.
+      expect(
+        GeminiAiService.defaultRetryDelays,
+        const <Duration>[
+          Duration(milliseconds: 1200),
+          Duration(milliseconds: 2400),
+        ],
+      );
+
+      // 1. Первая попытка — ClientException('Failed to fetch'), вторая — TimeoutException, третья — HTTP 200.
+      var attempt = 0;
+      final netClient = MockClient((http.Request request) async {
+        attempt++;
+        if (attempt == 1) {
+          throw http.ClientException('Failed to fetch');
+        }
+        if (attempt == 2) {
+          throw TimeoutException('Connection timed out');
+        }
+        return http.Response.bytes(
+          utf8.encode(
+            jsonEncode(<String, dynamic>{
+              'candidates': <Map<String, dynamic>>[
+                <String, dynamic>{
+                  'content': <String, dynamic>{
+                    'parts': <Map<String, dynamic>>[
+                      <String, dynamic>{
+                        'text': jsonEncode(<String, dynamic>{
+                          'documentType': 'bank_statement',
+                          'items': <Map<String, dynamic>>[
+                            <String, dynamic>{
+                              'title': 'WOG АЗС',
+                              'amount': 1250.0,
+                              'currency': 'UAH',
+                              'category': 'Транспорт и такси',
+                              'subCategory': 'Топливо',
+                              'date': '2026-12-25',
+                              'accountId': 'mono_black',
+                            },
+                          ],
+                        }),
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+          ),
+          200,
+          headers: const <String, String>{
+            'content-type': 'application/json; charset=utf-8',
+          },
+        );
+      });
+
+      final netService = GeminiAiService(
+        httpClient: netClient,
+        storageService: storage,
+        retryDelays: const <Duration>[
+          Duration(milliseconds: 1),
+          Duration(milliseconds: 1),
+        ],
+      );
+      addTearDown(netService.dispose);
+
+      final recovered = await netService.analyzeReceiptImagesChunk(
+        <VisionChunkImage>[
+          (
+            fileName: 'wog_1.jpg',
+            bytes: Uint8List.fromList(<int>[1, 2, 3]),
+            mimeType: 'image/jpeg',
+          ),
+        ],
+        accounts,
+      );
+
+      expect(attempt, 3);
+      expect(recovered.usedGemini, isTrue);
+      expect(recovered.transactions.single.amount, 1250.0);
+
+      // 2. После prewarmConnection при HTTP 503 на основной модели переключение на резервную
+      //    использует прогретый кэш моделей БЕЗ повторного GET /v1beta/models.
+      var listModelsCalls = 0;
+      final cached503Client = MockClient((http.Request request) async {
+        if (request.method == 'GET' && request.url.path == '/v1beta/models') {
+          listModelsCalls++;
+          return http.Response.bytes(
+            utf8.encode(
+              jsonEncode(<String, dynamic>{
+                'models': <Map<String, dynamic>>[
+                  <String, dynamic>{
+                    'name': 'models/gemini-3.8-flash',
+                    'supportedGenerationMethods': <String>['generateContent'],
+                  },
+                  <String, dynamic>{
+                    'name': 'models/gemini-3.5-flash',
+                    'supportedGenerationMethods': <String>['generateContent'],
+                  },
+                ],
+              }),
+            ),
+            200,
+            headers: const <String, String>{
+              'content-type': 'application/json; charset=utf-8',
+            },
+          );
+        }
+        if (request.url.path.contains('gemini-3.8-flash')) {
+          return http.Response('{"error":{"code":503,"message":"High demand"}}', 503);
+        }
+        if (request.url.path.contains('gemini-3.5-flash')) {
+          return http.Response.bytes(
+            utf8.encode(
+              jsonEncode(<String, dynamic>{
+                'candidates': <Map<String, dynamic>>[
+                  <String, dynamic>{
+                    'content': <String, dynamic>{
+                      'parts': <Map<String, dynamic>>[
+                        <String, dynamic>{
+                          'text': jsonEncode(<String, dynamic>{
+                            'documentType': 'balance_screen',
+                            'balanceSnapshot': <String, dynamic>{
+                              'detectedBalance': 9900.0,
+                              'balanceCurrency': 'UAH',
+                              'balanceAccountId': 'mono_black',
+                            },
+                            'items': <dynamic>[],
+                          }),
+                        },
+                      ],
+                    },
+                  },
+                ],
+              }),
+            ),
+            200,
+            headers: const <String, String>{
+              'content-type': 'application/json; charset=utf-8',
+            },
+          );
+        }
+        return http.Response('Unexpected', 404);
+      });
+
+      final cachedService = GeminiAiService(
+        httpClient: cached503Client,
+        storageService: storage,
+        retryDelays: const <Duration>[
+          Duration(milliseconds: 1),
+          Duration(milliseconds: 1),
+        ],
+      );
+      addTearDown(cachedService.dispose);
+
+      await cachedService.prewarmConnection();
+      expect(listModelsCalls, 1);
+
+      final res503 = await cachedService.analyzeReceiptOrStatement(
+        Uint8List.fromList(<int>[1, 2, 3]),
+        'image/jpeg',
+        accounts,
+      );
+      expect(res503.usedGemini, isTrue);
+      expect(res503.usedModel, 'gemini-3.5-flash');
+      expect(res503.balanceSnapshot!.detectedBalance, 9900.0);
+      // Повторный GET /v1beta/models не потребовался — сработал прогретый кэш!
+      expect(listModelsCalls, 1);
+    });
   });
 }
+
 

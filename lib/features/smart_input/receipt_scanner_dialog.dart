@@ -77,6 +77,8 @@ class _PickedVisionFile {
   final String name;
   Uint8List bytes;
   final String? mimeType;
+  String? normalizedMimeType;
+  bool isNormalized = false;
   _PickedFileStatus status = _PickedFileStatus.pending;
   String? warning;
 }
@@ -147,12 +149,12 @@ class _DraftExpenseRow {
 
 /// Монохромный диалог пакетного анализа чеков, выписок и балансов (`CHAMP VISION // ЧЕКИ И ВЫПИСКИ`).
 ///
-/// Этап 1: мультивыбор 1..N фото чеков или скриншотов банка (`openFiles`),
-///         нормализация каждого файла через HTML5 Canvas JPEG (<= 1600 px, q=0.88),
-///         анализ через Gemini 3.8 Flash Vision с прогресс-баром и отменой.
-/// Этап 2: лента миниатюр, кнопка «+ Добавить ещё фото», предупреждения по проблемным файлам,
-///         сгруппированные по картам блоки «ОБНАРУЖЕН ОСТАТОК ПО СЧЁТУ» и единый дедуплицированный
-///         список распознанных операций.
+/// Этап 1: тихий прогрев соединения (`prewarmConnection`), мультивыбор 1..N фото (`openFiles`),
+///         нормализация через HTML5 Canvas JPEG (`1200 px / q=0.82` для пачек, `1600 px / q=0.88`
+///         для 1 фото), отправка чанками по 4 фото в один запрос с прогресс-баром и отменой.
+/// Этап 2: лента миниатюр, кнопка «+ Добавить ещё фото», предупреждения с кнопкой
+///         «Повторить нераспознанные (N)», сгруппированные по картам блоки
+///         «ОБНАРУЖЕН ОСТАТОК ПО СЧЁТУ» и единый дедуплицированный список операций.
 class ReceiptScannerDialog extends ConsumerStatefulWidget {
   const ReceiptScannerDialog({
     super.key,
@@ -161,6 +163,7 @@ class ReceiptScannerDialog extends ConsumerStatefulWidget {
     this.initialPreviewResult,
     this.imagePickerOverride,
     this.multiImagePickerOverride,
+    this.interChunkDelay = const Duration(milliseconds: 450),
   });
 
   final VoidCallback onOpenAiSettings;
@@ -175,6 +178,9 @@ class ReceiptScannerDialog extends ConsumerStatefulWidget {
   /// Опциональный перехватчик мультивыбора 1..N файлов (для тестирования пачек).
   final Future<List<VisionPickedFileData>> Function()? multiImagePickerOverride;
 
+  /// Пауза между пакетными чанками (по умолчанию `450 мс` для защиты от RPM-лимита).
+  final Duration interChunkDelay;
+
   static Future<ReceiptScanResult?> show(
     BuildContext context, {
     required VoidCallback onOpenAiSettings,
@@ -182,6 +188,7 @@ class ReceiptScannerDialog extends ConsumerStatefulWidget {
     AiParseResult? initialPreviewResult,
     Future<VisionPickedFileData?> Function()? imagePickerOverride,
     Future<List<VisionPickedFileData>> Function()? multiImagePickerOverride,
+    Duration interChunkDelay = const Duration(milliseconds: 450),
   }) {
     return showDialog<ReceiptScanResult>(
       context: context,
@@ -192,6 +199,7 @@ class ReceiptScannerDialog extends ConsumerStatefulWidget {
         initialPreviewResult: initialPreviewResult,
         imagePickerOverride: imagePickerOverride,
         multiImagePickerOverride: multiImagePickerOverride,
+        interChunkDelay: interChunkDelay,
       ),
     );
   }
@@ -218,7 +226,7 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
   Timer? _demoPhaseTimer;
   Timer? _demoFinishTimer;
 
-  // Выбранные файлы текущей пачки (для миниатюр и счётчика)
+  // Выбранные файлы текущей пачки (для миниатюр, счётчика и повтора нераспознанных)
   final List<_PickedVisionFile> _pickedFiles = <_PickedVisionFile>[];
   final List<String> _batchWarnings = <String>[];
   int _duplicatesRemoved = 0;
@@ -255,18 +263,21 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
         (accounts.isNotEmpty ? accounts.first.id : 'mono_black');
     _selectedAccountId = defaultAccId;
 
+    // Тихий фоновый прогрев соединения с Gemini API (DNS/TLS + кэш моделей),
+    // пока пользователь выбирает скриншоты в галерее iPhone / macOS.
+    unawaited(ref.read(geminiAiServiceProvider).prewarmConnection());
+
     final initial = widget.initialPreviewResult;
     if (initial != null && initial.hasAnyResult) {
+      final initialBalances = <String, DetectedBalanceSnapshot>{
+        for (final snap in initial.effectiveBalanceSnapshots)
+          snap.balanceAccountId: snap,
+      };
       _populatePreviewData(
         items: initial.transactions,
         usedGemini: initial.usedGemini,
         kind: initial.documentKind,
-        balanceSnapshots: initial.balanceSnapshot != null
-            ? <String, DetectedBalanceSnapshot>{
-                initial.balanceSnapshot!.balanceAccountId:
-                    initial.balanceSnapshot!,
-              }
-            : const <String, DetectedBalanceSnapshot>{},
+        balanceSnapshots: initialBalances,
       );
     }
   }
@@ -394,7 +405,67 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
     final picked = await _selectImagesFromPicker();
     if (picked.isEmpty || !mounted) return;
 
-    // Снимаем текущие отредактированные данные, если докидываем фото к уже открытой пачке.
+    final newPickedItems = picked
+        .map(
+          (f) => _PickedVisionFile(
+            name: f.name,
+            bytes: f.bytes,
+            mimeType: f.mimeType,
+          ),
+        )
+        .toList();
+
+    await _processVisionFiles(
+      newPickedItems,
+      appendToCurrent: appendToCurrent,
+      addToPickedList: true,
+      isRetry: false,
+    );
+  }
+
+  /// Повторно отправляет в Gemini Vision только файлы из текущей пачки, завершившиеся с ошибкой,
+  /// используя уже сохранённые нормализованные байты без повторного открытия галереи.
+  Future<void> _retryFailedFiles() async {
+    if (_isScanning) return;
+    final failedItems = _pickedFiles
+        .where((f) => f.status == _PickedFileStatus.error)
+        .toList();
+    if (failedItems.isEmpty || !mounted) return;
+
+    await _processVisionFiles(
+      failedItems,
+      appendToCurrent: true,
+      addToPickedList: false,
+      isRetry: true,
+    );
+  }
+
+  List<String> _buildCurrentFileWarnings({String? cancelNote}) {
+    final result = <String>[];
+    for (final file in _pickedFiles) {
+      if (file.status != _PickedFileStatus.error) continue;
+      final reason = (file.warning ?? '').trim();
+      result.add(
+        reason.isNotEmpty
+            ? '«${file.name}»: $reason'
+            : '«${file.name}»: не удалось распознать операции или баланс',
+      );
+    }
+    if (cancelNote != null && cancelNote.isNotEmpty) {
+      result.add(cancelNote);
+    }
+    return result;
+  }
+
+  Future<void> _processVisionFiles(
+    List<_PickedVisionFile> targetItems, {
+    required bool appendToCurrent,
+    required bool addToPickedList,
+    required bool isRetry,
+  }) async {
+    if (targetItems.isEmpty || !mounted) return;
+
+    // Снимаем текущие отредактированные данные, если докидываем фото или повторяем упавшие файлы.
     final existingTransactions = appendToCurrent
         ? _draftRows
             .where((r) => r.parsedAmount > 0)
@@ -413,19 +484,12 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
             .map((e) => e.selectedAccountId)
             .toSet()
         : <String>{};
-    final priorWarnings =
-        appendToCurrent ? List<String>.from(_batchWarnings) : <String>[];
     final priorDuplicates = appendToCurrent ? _duplicatesRemoved : 0;
 
-    final newPickedItems = picked
-        .map(
-          (f) => _PickedVisionFile(
-            name: f.name,
-            bytes: f.bytes,
-            mimeType: f.mimeType,
-          ),
-        )
-        .toList();
+    final isMultiBatch = targetItems.length > 1;
+    final normMaxSide = isMultiBatch ? 1200 : 1600;
+    final normQuality = isMultiBatch ? 0.82 : 0.88;
+    const chunkSize = GeminiAiService.maxVisionBatchChunkSize;
 
     setState(() {
       if (!appendToCurrent) {
@@ -435,15 +499,21 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
         _batchWarnings.clear();
         _duplicatesRemoved = 0;
       }
-      _pickedFiles.addAll(newPickedItems);
-      _selectedBytes = newPickedItems.first.bytes;
-      _selectedFileName = newPickedItems.first.name;
+      if (addToPickedList) {
+        _pickedFiles.addAll(targetItems);
+      }
+      for (final item in targetItems) {
+        item.status = _PickedFileStatus.pending;
+        item.warning = null;
+      }
+      _selectedBytes = targetItems.first.bytes;
+      _selectedFileName = targetItems.first.name;
       _isScanning = true;
       _batchCancelled = false;
       _batchCurrentIndex = 0;
-      _batchTotalCount = newPickedItems.length;
-      _status = newPickedItems.length > 1
-          ? 'Анализирую файл 1 из ${newPickedItems.length}...'
+      _batchTotalCount = targetItems.length;
+      _status = isMultiBatch
+          ? 'Оптимизация скриншотов (1–${targetItems.length})...'
           : 'Оптимизация изображения (JPEG ≤ 1600 px)...';
     });
     _scanController.repeat(reverse: true);
@@ -452,57 +522,147 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
     final gemini = ref.read(geminiAiServiceProvider);
     final normalizer = ref.read(imageNormalizerBridgeProvider);
     final outcomes = <VisionBatchFileOutcome>[];
+    var processedCount = 0;
 
-    for (var i = 0; i < newPickedItems.length; i++) {
+    // 1. Нормализуем те файлы, которые ещё не были приведены к компактному JPEG.
+    for (var i = 0; i < targetItems.length; i++) {
       if (_batchCancelled || !mounted) break;
-      final item = newPickedItems[i];
-      final rawMimeType = _detectMimeType(item.name, item.mimeType);
+      final item = targetItems[i];
+      if (item.isNormalized && item.normalizedMimeType != null) continue;
 
+      final rawMimeType = _detectMimeType(item.name, item.mimeType);
       setState(() {
         item.status = _PickedFileStatus.processing;
-        _batchCurrentIndex = i + 1;
         _selectedBytes = item.bytes;
         _selectedFileName = item.name;
-        _status = newPickedItems.length > 1
-            ? 'Анализирую файл ${i + 1} из ${newPickedItems.length}...'
-            : 'Оптимизация изображения (JPEG ≤ 1600 px)...';
+        if (isMultiBatch) {
+          _status =
+              'Оптимизация скриншота ${i + 1} из ${targetItems.length} (JPEG ≤ 1200 px)...';
+        }
       });
 
       final normalized = await normalizer.normalizeToJpeg(
         item.bytes,
         rawMimeType,
-        maxSide: 1600,
-        quality: 0.88,
+        maxSide: normMaxSide,
+        quality: normQuality,
       );
       if (_batchCancelled || !mounted) break;
 
+      item.bytes = normalized.bytes;
+      item.normalizedMimeType = normalized.mimeType;
+      item.isNormalized = true;
       setState(() {
-        item.bytes = normalized.bytes;
         _selectedBytes = normalized.bytes;
-        if (newPickedItems.length == 1) {
-          _status = 'Gemini 3.8 Flash анализирует чек, выписку и остаток счёта...';
-        }
       });
+    }
 
-      final result = await gemini.analyzeReceiptOrStatement(
-        normalized.bytes,
-        normalized.mimeType,
-        appState.accounts,
-        categoryTree: appState.expenseCategories,
-      );
-      if (!mounted) return;
+    // 2. Отправляем в Gemini Vision:
+    //    - 1 файл -> прямой `analyzeReceiptOrStatement`
+    //    - > 1 файла -> чанками по 4 изображения (`analyzeReceiptImagesChunk`) с паузой 450 мс между чанками.
+    if (!_batchCancelled && mounted) {
+      if (!isMultiBatch) {
+        final item = targetItems.first;
+        setState(() {
+          item.status = _PickedFileStatus.processing;
+          _batchCurrentIndex = 1;
+          _selectedBytes = item.bytes;
+          _selectedFileName = item.name;
+          _status = isRetry
+              ? 'Повторный анализ скриншота...'
+              : 'Gemini 3.8 Flash анализирует чек, выписку и остаток счёта...';
+        });
 
-      outcomes.add(
-        VisionBatchFileOutcome(fileName: item.name, result: result),
-      );
-      setState(() {
-        if (result.hasAnyResult) {
-          item.status = _PickedFileStatus.done;
-        } else {
-          item.status = _PickedFileStatus.error;
-          item.warning = result.fallbackReason;
+        final result = await gemini.analyzeReceiptOrStatement(
+          item.bytes,
+          item.normalizedMimeType ?? _detectMimeType(item.name, item.mimeType),
+          appState.accounts,
+          categoryTree: appState.expenseCategories,
+        );
+        if (!mounted) return;
+
+        processedCount = 1;
+        outcomes.add(
+          VisionBatchFileOutcome(fileName: item.name, result: result),
+        );
+        setState(() {
+          if (result.hasAnyResult) {
+            item.status = _PickedFileStatus.done;
+            item.warning = null;
+          } else {
+            item.status = _PickedFileStatus.error;
+            item.warning = result.fallbackReason;
+          }
+        });
+      } else {
+        for (var start = 0; start < targetItems.length; start += chunkSize) {
+          if (_batchCancelled || !mounted) break;
+
+          // Пауза между чанками (450 мс), чтобы не срабатывал лимит RPM в Google AI Studio.
+          if (start > 0 && widget.interChunkDelay > Duration.zero) {
+            await Future<void>.delayed(widget.interChunkDelay);
+            if (_batchCancelled || !mounted) break;
+          }
+
+          final end = (start + chunkSize < targetItems.length)
+              ? start + chunkSize
+              : targetItems.length;
+          final chunkItems = targetItems.sublist(start, end);
+          final startNum = start + 1;
+          final endNum = end;
+
+          setState(() {
+            for (final item in chunkItems) {
+              item.status = _PickedFileStatus.processing;
+            }
+            _batchCurrentIndex = endNum;
+            _selectedBytes = chunkItems.first.bytes;
+            _selectedFileName = chunkItems.first.name;
+            final prefix = isRetry ? 'Повтор: анализирую' : 'Анализирую';
+            _status = startNum == endNum
+                ? '$prefix скриншот $startNum из ${targetItems.length}...'
+                : '$prefix скриншоты $startNum–$endNum из ${targetItems.length}...';
+          });
+
+          final chunkImages = chunkItems
+              .map<VisionChunkImage>(
+                (item) => (
+                  fileName: item.name,
+                  bytes: item.bytes,
+                  mimeType: item.normalizedMimeType ??
+                      _detectMimeType(item.name, item.mimeType),
+                ),
+              )
+              .toList();
+
+          final result = await gemini.analyzeReceiptImagesChunk(
+            chunkImages,
+            appState.accounts,
+            categoryTree: appState.expenseCategories,
+          );
+          if (!mounted) return;
+
+          processedCount = end;
+          final chunkLabel = chunkItems.length == 1
+              ? chunkItems.first.name
+              : chunkItems.map((f) => f.name).join(', ');
+          outcomes.add(
+            VisionBatchFileOutcome(fileName: chunkLabel, result: result),
+          );
+
+          setState(() {
+            for (final item in chunkItems) {
+              if (result.hasAnyResult) {
+                item.status = _PickedFileStatus.done;
+                item.warning = null;
+              } else {
+                item.status = _PickedFileStatus.error;
+                item.warning = result.fallbackReason;
+              }
+            }
+          });
         }
-      });
+      }
     }
 
     if (!mounted) return;
@@ -514,12 +674,10 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
       existingBalances: existingBalances,
     );
 
-    final allWarnings = <String>[
-      ...priorWarnings,
-      ...merged.warnings,
-      if (_batchCancelled && outcomes.length < newPickedItems.length)
-        'Обработка остановлена: обработано ${outcomes.length} из ${newPickedItems.length}',
-    ];
+    final cancelNote = (_batchCancelled && processedCount < targetItems.length)
+        ? 'Обработка остановлена: обработано $processedCount из ${targetItems.length}'
+        : null;
+    final allWarnings = _buildCurrentFileWarnings(cancelNote: cancelNote);
 
     if (merged.hasAnyResult) {
       setState(() {
@@ -1209,6 +1367,10 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
               ),
             ),
           ] else ...[
+            if (_batchWarnings.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              _buildWarningsBox(c),
+            ],
             const SizedBox(height: 16),
             ChampPrimaryButton(
               onPressed: () => _pickAndScanImages(appendToCurrent: false),
@@ -1444,9 +1606,13 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
     );
   }
 
-  /// Монохромная плашка предупреждений по проблемным файлам пачки.
+  /// Монохромная плашка предупреждений по проблемным файлам пачки с кнопкой повтора.
   Widget _buildWarningsBox(ChampColors c) {
     if (_batchWarnings.isEmpty) return const SizedBox.shrink();
+    final failedCount = _pickedFiles
+        .where((f) => f.status == _PickedFileStatus.error)
+        .length;
+
     return Container(
       key: const ValueKey<String>('vision_batch_warnings_box'),
       padding: const EdgeInsets.all(10),
@@ -1456,7 +1622,7 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
         border: Border.all(color: c.borderStrong),
       ),
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
           Row(
             children: <Widget>[
@@ -1488,6 +1654,34 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
                 ),
               ),
             ),
+          if (failedCount > 0) ...[
+            const SizedBox(height: 8),
+            ChampOutlineButton(
+              key: const ValueKey<String>('vision_retry_failed_button'),
+              onPressed: _isScanning ? null : _retryFailedFiles,
+              minHeight: 38,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: <Widget>[
+                  Icon(Icons.refresh_rounded, size: 15, color: c.textPrimary),
+                  const SizedBox(width: 6),
+                  Flexible(
+                    child: Text(
+                      'Повторить нераспознанные ($failedCount)',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ChampTypography.mono(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: c.textPrimary,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
         ],
       ),
     );

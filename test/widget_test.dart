@@ -986,7 +986,28 @@ void main() {
     await storage.saveGeminiApiKey('AIza-test-http400');
 
     String? sentMimeType;
+    var prewarmCalled = false;
     final mockClient = MockClient((http.Request request) async {
+      if (request.method == 'GET' && request.url.path == '/v1beta/models') {
+        prewarmCalled = true;
+        return http.Response.bytes(
+          utf8.encode(
+            jsonEncode(<String, dynamic>{
+              'models': <Map<String, dynamic>>[
+                <String, dynamic>{
+                  'name': 'models/gemini-3.8-flash',
+                  'supportedGenerationMethods': <String>['generateContent'],
+                },
+              ],
+            }),
+          ),
+          200,
+          headers: const <String, String>{
+            'content-type': 'application/json; charset=utf-8',
+          },
+        );
+      }
+
       final body = jsonDecode(request.body) as Map<String, dynamic>;
       final parts = ((body['contents'] as List<dynamic>).first
           as Map<String, dynamic>)['parts'] as List<dynamic>;
@@ -1065,6 +1086,9 @@ void main() {
     await tester.tap(find.byKey(const ValueKey<String>('open_upload_400')));
     await tester.pumpAndSettle();
 
+    // При открытии диалога сразу отработал тихий prewarmConnection.
+    expect(prewarmCalled, isTrue);
+
     await tester.tap(find.text('Загрузить чеки / скрины выписок'));
     await tester.pumpAndSettle();
 
@@ -1078,27 +1102,58 @@ void main() {
   });
 
   testWidgets(
-      'ReceiptScannerDialog: пакетная загрузка 3 скриншотов, докидывание фото, дедупликация, группировка балансов и предупреждение об ошибке без overflow на 375x812',
+      'ReceiptScannerDialog: чанки по 4 фото (1200px/0.82), кнопка «Повторить нераспознанные (1)» доклеивает результаты с дедупликацией и обновлением баланса без overflow на 375x812',
       (WidgetTester tester) async {
     SharedPreferences.setMockInitialValues(<String, Object>{});
     final prefs = await SharedPreferences.getInstance();
     final storage = StorageService(prefs);
     await storage.saveGeminiApiKey('AIza-test-batch-vision');
 
-    var visionCallIndex = 0;
+    var prewarmCalls = 0;
+    var visionPostCalls = 0;
+    final inlineCountsPerPost = <int>[];
+
     final mockClient = MockClient((http.Request request) async {
-      visionCallIndex++;
-      // Вызов 1: Monobank скрин 1 (Сільпо 420 + Кофе 95, остаток mono_black 27347.55)
-      // Вызов 2: Monobank скрин 2 (перекрытие Сільпо 420 + Uklon 215, более свежий остаток mono_black 26927.05)
-      // Вызов 3: битый файл -> HTTP 400 (не должен прерывать пачку)
-      // Вызов 4 (по кнопке «+ Добавить ещё фото»): Приват24 (АТБ 310, остаток privat_payout 14850.00)
-      if (visionCallIndex == 3) {
+      if (request.method == 'GET' && request.url.path == '/v1beta/models') {
+        prewarmCalls++;
+        return http.Response.bytes(
+          utf8.encode(
+            jsonEncode(<String, dynamic>{
+              'models': <Map<String, dynamic>>[
+                <String, dynamic>{
+                  'name': 'models/gemini-3.8-flash',
+                  'supportedGenerationMethods': <String>['generateContent'],
+                },
+              ],
+            }),
+          ),
+          200,
+          headers: const <String, String>{
+            'content-type': 'application/json; charset=utf-8',
+          },
+        );
+      }
+
+      visionPostCalls++;
+      final body = jsonDecode(request.body) as Map<String, dynamic>;
+      final parts = ((body['contents'] as List<dynamic>).first
+          as Map<String, dynamic>)['parts'] as List<dynamic>;
+      final inlineCount = parts
+          .whereType<Map<String, dynamic>>()
+          .where((p) => p.containsKey('inlineData'))
+          .length;
+      inlineCountsPerPost.add(inlineCount);
+
+      // Запрос 1: чанк из 4 фото (Monobank) -> успех (3 операции + остаток mono_black 26927.05)
+      // Запрос 2: чанк из 1 оставшегося фото (5-е фото Приват24) -> HTTP 400 (уходит в предупреждения + кнопка Повторить)
+      // Запрос 3: повтор по кнопке «Повторить нераспознанные (1)» -> успех (дубль Сільпо отсекается + новая операция АТБ + остаток privat_payout 14850.00)
+      if (visionPostCalls == 2) {
         return http.Response.bytes(
           utf8.encode(
             jsonEncode(<String, dynamic>{
               'error': <String, dynamic>{
                 'code': 400,
-                'message': 'Corrupted screenshot bytes',
+                'message': 'Temporary vision parse glitch',
               },
             }),
           ),
@@ -1110,14 +1165,16 @@ void main() {
       }
 
       late final Map<String, dynamic> payload;
-      if (visionCallIndex == 1) {
+      if (visionPostCalls == 1) {
         payload = <String, dynamic>{
           'documentType': 'bank_statement',
-          'balanceSnapshot': <String, dynamic>{
-            'detectedBalance': 27347.55,
-            'balanceCurrency': 'UAH',
-            'balanceAccountId': 'mono_black',
-          },
+          'balanceSnapshots': <Map<String, dynamic>>[
+            <String, dynamic>{
+              'detectedBalance': 26927.05,
+              'balanceCurrency': 'UAH',
+              'balanceAccountId': 'mono_black',
+            },
+          ],
           'items': <Map<String, dynamic>>[
             <String, dynamic>{
               'type': 'expense',
@@ -1137,27 +1194,6 @@ void main() {
               'category': 'Кафе и рестораны',
               'subCategory': 'Кофейня',
               'description': 'Aroma Kava',
-              'date': '2026-12-25',
-            },
-          ],
-        };
-      } else if (visionCallIndex == 2) {
-        payload = <String, dynamic>{
-          'documentType': 'bank_statement',
-          'balanceSnapshot': <String, dynamic>{
-            'detectedBalance': 26927.05,
-            'balanceCurrency': 'UAH',
-            'balanceAccountId': 'mono_black',
-          },
-          'items': <Map<String, dynamic>>[
-            <String, dynamic>{
-              'type': 'expense',
-              'amount': 420.0,
-              'currency': 'UAH',
-              'accountId': 'mono_black',
-              'category': 'Продукты',
-              'subCategory': 'Мясо и птица',
-              'description': 'сільпо!',
               'date': '2026-12-25',
             },
             <String, dynamic>{
@@ -1181,6 +1217,16 @@ void main() {
             'balanceAccountId': 'privat_payout',
           },
           'items': <Map<String, dynamic>>[
+            <String, dynamic>{
+              'type': 'expense',
+              'amount': 420.0,
+              'currency': 'UAH',
+              'accountId': 'mono_black',
+              'category': 'Продукты',
+              'subCategory': 'Мясо и птица',
+              'description': 'сільпо!',
+              'date': '2026-12-25',
+            },
             <String, dynamic>{
               'type': 'expense',
               'amount': 310.0,
@@ -1219,11 +1265,15 @@ void main() {
     final geminiService = GeminiAiService(
       httpClient: mockClient,
       storageService: storage,
+      retryDelays: const <Duration>[
+        Duration(milliseconds: 1),
+        Duration(milliseconds: 1),
+      ],
     );
     addTearDown(geminiService.dispose);
 
     final fakeNormalizer = _FakeImageNormalizerBridge();
-    var pickerRound = 0;
+    var pickerCalls = 0;
     ReceiptScanResult? batchResult;
 
     tester.view.physicalSize = const Size(375, 812);
@@ -1250,32 +1300,34 @@ void main() {
                   batchResult = await ReceiptScannerDialog.show(
                     context,
                     onOpenAiSettings: () {},
+                    interChunkDelay: Duration.zero,
                     multiImagePickerOverride: () async {
-                      pickerRound++;
-                      if (pickerRound == 1) {
-                        return <VisionPickedFileData>[
-                          (
-                            bytes: Uint8List.fromList(<int>[1, 2, 3]),
-                            name: 'mono_screen_1.png',
-                            mimeType: 'image/png',
-                          ),
-                          (
-                            bytes: Uint8List.fromList(<int>[4, 5, 6]),
-                            name: 'mono_screen_2.png',
-                            mimeType: 'image/png',
-                          ),
-                          (
-                            bytes: Uint8List.fromList(<int>[7, 8, 9]),
-                            name: 'broken_3.heic',
-                            mimeType: 'image/heic',
-                          ),
-                        ];
-                      }
+                      pickerCalls++;
                       return <VisionPickedFileData>[
                         (
+                          bytes: Uint8List.fromList(<int>[1, 2, 3]),
+                          name: 'mono_1.png',
+                          mimeType: 'image/png',
+                        ),
+                        (
+                          bytes: Uint8List.fromList(<int>[4, 5, 6]),
+                          name: 'mono_2.png',
+                          mimeType: 'image/png',
+                        ),
+                        (
+                          bytes: Uint8List.fromList(<int>[7, 8, 9]),
+                          name: 'mono_3.png',
+                          mimeType: 'image/png',
+                        ),
+                        (
                           bytes: Uint8List.fromList(<int>[10, 11, 12]),
-                          name: 'privat_screen_4.jpg',
-                          mimeType: 'image/jpeg',
+                          name: 'mono_4.png',
+                          mimeType: 'image/png',
+                        ),
+                        (
+                          bytes: Uint8List.fromList(<int>[13, 14, 15]),
+                          name: 'privat_5.heic',
+                          mimeType: 'image/heic',
                         ),
                       ];
                     },
@@ -1292,32 +1344,47 @@ void main() {
 
     await tester.tap(find.byKey(const ValueKey<String>('open_batch_vision')));
     await tester.pumpAndSettle();
+    expect(prewarmCalls, 1);
 
-    // 1. Запускаем пакетную загрузку 3 скриншотов
+    // 1. Запускаем пакетную загрузку 5 скриншотов -> 2 чанка (4 фото + 1 фото), нормализация 1200 px / q=0.82.
     await tester.tap(find.text('Загрузить чеки / скрины выписок'));
     await tester.pumpAndSettle();
 
-    expect(fakeNormalizer.calls, 3);
+    expect(pickerCalls, 1);
+    expect(fakeNormalizer.calls, 5);
+    expect(fakeNormalizer.lastMaxSide, 1200);
+    expect(fakeNormalizer.lastQuality, 0.82);
+    expect(visionPostCalls, 2);
+    expect(inlineCountsPerPost, <int>[4, 1]);
+
     expect(find.byKey(const ValueKey<String>('vision_thumbnails_strip')),
         findsOneWidget);
-    expect(find.text('Выбрано файлов: 3'), findsOneWidget);
-    expect(find.text('Убрано дублей: 1'), findsOneWidget);
+    expect(find.text('Выбрано файлов: 5'), findsOneWidget);
     expect(find.byKey(const ValueKey<String>('vision_batch_warnings_box')),
         findsOneWidget);
-    expect(find.textContaining('broken_3.heic'), findsOneWidget);
+    expect(find.textContaining('privat_5.heic'), findsOneWidget);
 
-    // 2. Докидываем ещё 1 скриншот Приват24 через «+ Добавить ещё фото»
-    final addMoreBtn =
-        find.byKey(const ValueKey<String>('vision_add_more_photos_button'));
-    expect(addMoreBtn, findsOneWidget);
-    await tester.ensureVisible(addMoreBtn);
-    await tester.tap(addMoreBtn);
+    // Внутри блока предупреждений есть кнопка «Повторить нераспознанные (1)».
+    final retryBtn =
+        find.byKey(const ValueKey<String>('vision_retry_failed_button'));
+    expect(retryBtn, findsOneWidget);
+    expect(find.text('Повторить нераспознанные (1)'), findsOneWidget);
+
+    // 2. Нажимаем «Повторить нераспознанные (1)» — галерея и нормализация повторно НЕ вызываются!
+    await tester.ensureVisible(retryBtn);
+    await tester.tap(retryBtn);
     await tester.pumpAndSettle();
 
-    expect(fakeNormalizer.calls, 4);
-    expect(find.text('Выбрано файлов: 4'), findsOneWidget);
+    expect(pickerCalls, 1);
+    expect(fakeNormalizer.calls, 5);
+    expect(visionPostCalls, 3);
+    expect(inlineCountsPerPost, <int>[4, 1, 1]);
 
-    // На превью видны оба сгруппированных баланса: последний mono_black (26 927.05) и privat_payout (14 850.00).
+    // После успешного повтора предупреждения исчезли, дубль Сільпо схлопнулся,
+    // а второй сгруппированный баланс (privat_payout) и 4-я операция доклеились!
+    expect(find.byKey(const ValueKey<String>('vision_batch_warnings_box')),
+        findsNothing);
+    expect(find.text('Убрано дублей: 1'), findsOneWidget);
     expect(
       find.byKey(const ValueKey<String>('vision_balance_snapshot_card')),
       findsOneWidget,
@@ -1329,7 +1396,7 @@ void main() {
       findsOneWidget,
     );
 
-    // 3. Применяем все 2 баланса + все 4 уникальные операции в 1 клик.
+    // 3. Применяем все 2 баланса + 4 уникальные операции в 1 клик.
     final combinedApplyBtn = find.text('Обновить балансы (2) + добавить (4)');
     expect(combinedApplyBtn, findsOneWidget);
     await tester.ensureVisible(combinedApplyBtn);
@@ -1345,8 +1412,6 @@ void main() {
     };
     expect(byAcc['mono_black'], 26927.05);
     expect(byAcc['privat_payout'], 14850.00);
-    // Поскольку транзакции относятся к разным банкам (mono_black и privat_payout),
-    // selectedAccountId не принуждает перезаписать всё на один счёт.
     expect(batchResult!.selectedAccountId, isNull);
     expect(tester.takeException(), isNull);
   });
@@ -1355,6 +1420,7 @@ void main() {
 class _FakeImageNormalizerBridge extends ImageNormalizerBridge {
   int calls = 0;
   int? lastMaxSide;
+  double? lastQuality;
 
   @override
   Future<NormalizedImage> normalizeToJpeg(
@@ -1365,6 +1431,7 @@ class _FakeImageNormalizerBridge extends ImageNormalizerBridge {
   }) async {
     calls++;
     lastMaxSide = maxSide;
+    lastQuality = quality;
     return NormalizedImage(
       bytes: Uint8List.fromList(<int>[0xFF, 0xD8, 0xFF, 0xE0, 9, 9]),
       mimeType: 'image/jpeg',
