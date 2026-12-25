@@ -53,7 +53,7 @@ class VoiceRecorderBridge {
   const VoiceRecorderBridge();
 
   Future<VoiceStartResult> startRecording({
-    bool preferSpeechOnly = false,
+    bool preferSpeechOnly = true,
   }) async {
     return const VoiceStartResult(
       ok: false,
@@ -63,6 +63,9 @@ class VoiceRecorderBridge {
           'Запись голоса через микрофон доступна в Web / iOS Safari PWA. Введите операцию текстом.',
     );
   }
+
+  /// Возвращает текущий промежуточный текст потокового распознавания речи.
+  String getLiveTranscript() => '';
 
   Future<VoiceStopResult> stopRecording() async {
     return const VoiceStopResult(

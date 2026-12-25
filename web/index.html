@@ -122,7 +122,7 @@
   <script>
     // 1. Бесшовное удаление HTML-сплеша при готовности Flutter и автообновление кэша PWA
     (function () {
-      var CHAMP_PWA_VERSION = '2026-12-25-vision-precision-batch-v18';
+      var CHAMP_PWA_VERSION = '2026-12-25-account-statement-fast-voice-v19';
       var VERSION_KEY = 'champ_pwa_build_version';
       var flutterReady = false;
       var reloading = false;
@@ -570,6 +570,82 @@
         };
       }
 
+      var committedFinalTranscript = '';
+      var speechStoppingManually = false;
+
+      function getLiveTranscript() {
+        var parts = [];
+        if (committedFinalTranscript && committedFinalTranscript.trim()) {
+          parts.push(committedFinalTranscript.trim());
+        }
+        if (finalTranscript && finalTranscript.trim()) {
+          parts.push(finalTranscript.trim());
+        }
+        if (interimTranscript && interimTranscript.trim()) {
+          parts.push(interimTranscript.trim());
+        }
+        return parts.join(' ').replace(/\s+/g, ' ').trim();
+      }
+
+      function createSpeechRecognitionInstance(SpeechRec) {
+        var rec = new SpeechRec();
+        rec.lang = 'ru-RU';
+        rec.interimResults = true;
+        rec.continuous = false;
+        rec.maxAlternatives = 1;
+
+        rec.onresult = function (event) {
+          var finals = '';
+          var interims = '';
+          for (var i = 0; i < event.results.length; i++) {
+            var res = event.results[i];
+            if (!res || !res[0]) continue;
+            if (res.isFinal) {
+              finals += res[0].transcript + ' ';
+            } else {
+              interims += res[0].transcript + ' ';
+            }
+          }
+          finalTranscript = finals.trim();
+          interimTranscript = interims.trim();
+        };
+
+        rec.onerror = function (event) {
+          var errCode = (event && event.error) ? String(event.error) : 'unknown';
+          if (errCode === 'not-allowed' || errCode === 'service-not-allowed') {
+            speechError = 'Доступ к микрофону запрещён. Разрешите микрофон в Настройках iOS → Safari → Микрофон.';
+            speechStoppingManually = true;
+          } else if (errCode !== 'no-speech' && errCode !== 'aborted') {
+            speechError = 'Ошибка распознавания речи (' + errCode + ').';
+          }
+        };
+
+        // При continuous = false (стабильнее на iOS Safari) фиксируем фрагмент и
+        // автоматически продолжаем слушать до нажатия пользователем кнопки «Готово».
+        rec.onend = function () {
+          var segment = (finalTranscript || interimTranscript || '').trim();
+          if (segment) {
+            committedFinalTranscript = committedFinalTranscript
+              ? (committedFinalTranscript + ' ' + segment).trim()
+              : segment;
+          }
+          finalTranscript = '';
+          interimTranscript = '';
+
+          if (activeMode === 'speech_recognition' && !speechStoppingManually && !speechError) {
+            try {
+              var nextRec = createSpeechRecognitionInstance(SpeechRec);
+              recognition = nextRec;
+              nextRec.start();
+            } catch (_) {
+              // Если браузер не дал перезапустить без жеста, остаёмся с уже накопленным текстом.
+            }
+          }
+        };
+
+        return rec;
+      }
+
       function startSpeechRecognition() {
         var SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
         if (!SpeechRec) {
@@ -581,41 +657,13 @@
         }
 
         try {
+          committedFinalTranscript = '';
           finalTranscript = '';
           interimTranscript = '';
           speechError = null;
+          speechStoppingManually = false;
 
-          recognition = new SpeechRec();
-          recognition.lang = 'ru-RU';
-          recognition.interimResults = true;
-          recognition.continuous = true;
-          recognition.maxAlternatives = 1;
-
-          recognition.onresult = function (event) {
-            var finals = '';
-            var interims = '';
-            for (var i = 0; i < event.results.length; i++) {
-              var res = event.results[i];
-              if (!res || !res[0]) continue;
-              if (res.isFinal) {
-                finals += res[0].transcript + ' ';
-              } else {
-                interims += res[0].transcript + ' ';
-              }
-            }
-            if (finals.trim()) finalTranscript = finals.trim();
-            interimTranscript = interims.trim();
-          };
-
-          recognition.onerror = function (event) {
-            var errCode = (event && event.error) ? String(event.error) : 'unknown';
-            if (errCode === 'not-allowed' || errCode === 'service-not-allowed') {
-              speechError = 'Доступ к микрофону запрещён. Разрешите микрофон в Настройках iOS → Safari → Микрофон.';
-            } else if (errCode !== 'no-speech' && errCode !== 'aborted') {
-              speechError = 'Ошибка распознавания речи (' + errCode + ').';
-            }
-          };
-
+          recognition = createSpeechRecognitionInstance(SpeechRec);
           recognition.start();
           activeMode = 'speech_recognition';
           return Promise.resolve(JSON.stringify({
@@ -630,39 +678,27 @@
         }
       }
 
-      function startRecording(preferSpeechOnly) {
-        if (!window.isSecureContext) {
-          return Promise.resolve(JSON.stringify({
-            ok: false,
-            errorCode: 'InsecureContext',
-            errorMessage: 'Голосовой ввод доступен только по защищённому HTTPS-соединению.'
-          }));
-        }
-
-        cancelRecording();
-
-        var hasMediaRecorder = Boolean(
-          navigator.mediaDevices &&
-          typeof navigator.mediaDevices.getUserMedia === 'function' &&
-          typeof window.MediaRecorder !== 'undefined'
-        );
-
-        if (preferSpeechOnly || !hasMediaRecorder) {
-          return startSpeechRecognition();
-        }
-
+      function startCompressedMediaRecorder() {
         return navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
           mediaStream = stream;
           audioChunks = [];
           var picked = pickSupportedMimeType();
           try {
-            mediaRecorder = picked
-              ? new MediaRecorder(stream, { mimeType: picked })
-              : new MediaRecorder(stream);
+            var options = picked
+              ? { mimeType: picked, audioBitsPerSecond: 24000 }
+              : { audioBitsPerSecond: 24000 };
+            mediaRecorder = new MediaRecorder(stream, options);
             activeMimeType = normalizeMimeType(mediaRecorder.mimeType || picked || 'audio/mp4');
           } catch (_) {
-            cleanupStream();
-            return startSpeechRecognition();
+            try {
+              mediaRecorder = picked
+                ? new MediaRecorder(stream, { mimeType: picked })
+                : new MediaRecorder(stream);
+              activeMimeType = normalizeMimeType(mediaRecorder.mimeType || picked || 'audio/mp4');
+            } catch (err2) {
+              cleanupStream();
+              return JSON.stringify(mapMicError(err2));
+            }
           }
 
           mediaRecorder.ondataavailable = function (event) {
@@ -680,14 +716,47 @@
           });
         }).catch(function (err) {
           cleanupStream();
-          var name = (err && err.name) ? String(err.name) : '';
-          // Если пользователь явно запретил микрофон — сразу показываем понятное сообщение.
-          if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'SecurityError') {
-            return JSON.stringify(mapMicError(err));
-          }
-          // Иначе пробуем резервный SpeechRecognition.
-          return startSpeechRecognition();
+          return JSON.stringify(mapMicError(err));
         });
+      }
+
+      function startRecording(preferSpeechOnly) {
+        if (!window.isSecureContext) {
+          return Promise.resolve(JSON.stringify({
+            ok: false,
+            errorCode: 'InsecureContext',
+            errorMessage: 'Голосовой ввод доступен только по защищённому HTTPS-соединению.'
+          }));
+        }
+
+        cancelRecording();
+
+        var hasSpeechRec = Boolean(window.SpeechRecognition || window.webkitSpeechRecognition);
+        var hasMediaRecorder = Boolean(
+          navigator.mediaDevices &&
+          typeof navigator.mediaDevices.getUserMedia === 'function' &&
+          typeof window.MediaRecorder !== 'undefined'
+        );
+
+        // 1. Приоритетный быстрый режим — потоковый SpeechRecognition (ru-RU), без отправки тяжёлого аудио.
+        if (hasSpeechRec && preferSpeechOnly !== false) {
+          return startSpeechRecognition();
+        }
+
+        // 2. Резервный режим (fallback) — сжатый MediaRecorder (24 kbps) -> gemini-3.8-flash.
+        if (hasMediaRecorder) {
+          return startCompressedMediaRecorder();
+        }
+
+        if (hasSpeechRec) {
+          return startSpeechRecognition();
+        }
+
+        return Promise.resolve(JSON.stringify({
+          ok: false,
+          errorCode: 'NotSupported',
+          errorMessage: 'Голосовой ввод не поддерживается этим браузером. Используйте текстовый ввод.'
+        }));
       }
 
       function stopRecording() {
@@ -768,13 +837,14 @@
         if (activeMode === 'speech_recognition' && recognition) {
           var sr = recognition;
           activeMode = null;
+          speechStoppingManually = true;
           return new Promise(function (resolve) {
             var settled = false;
             function finishSpeech() {
               if (settled) return;
               settled = true;
+              var text = getLiveTranscript();
               recognition = null;
-              var text = (finalTranscript || interimTranscript || '').trim();
               if (speechError && !text) {
                 resolve(JSON.stringify({
                   ok: false,
@@ -800,7 +870,7 @@
 
             sr.onend = finishSpeech;
             try { sr.stop(); } catch (_) { finishSpeech(); }
-            setTimeout(finishSpeech, 1200);
+            setTimeout(finishSpeech, 900);
           });
         }
 
@@ -813,6 +883,7 @@
 
       function cancelRecording() {
         activeMode = null;
+        speechStoppingManually = true;
         audioChunks = [];
         try {
           if (mediaRecorder && mediaRecorder.state !== 'inactive') {
@@ -828,6 +899,7 @@
           }
         } catch (_) {}
         recognition = null;
+        committedFinalTranscript = '';
         finalTranscript = '';
         interimTranscript = '';
         speechError = null;
@@ -836,6 +908,7 @@
       return {
         startRecording: startRecording,
         stopRecording: stopRecording,
+        getLiveTranscript: getLiveTranscript,
         cancelRecording: cancelRecording
       };
     })();

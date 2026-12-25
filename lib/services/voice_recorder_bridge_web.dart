@@ -8,6 +8,7 @@ external _ChampVoiceRecorderJs? get _champVoiceRecorder;
 extension type _ChampVoiceRecorderJs(JSObject _) implements JSObject {
   external JSPromise<JSString> startRecording(JSBoolean preferSpeechOnly);
   external JSPromise<JSString> stopRecording();
+  external JSString getLiveTranscript();
   external void cancelRecording();
 }
 
@@ -35,8 +36,8 @@ class VoiceStartResult {
   final String? errorMessage;
 }
 
-/// Результат остановки записи голоса: либо бинарное аудио для Gemini 2.5 Flash,
-/// либо текстовая расшифровка от браузерного SpeechRecognition.
+/// Результат остановки записи голоса: либо текстовая расшифровка от потокового
+/// SpeechRecognition (приоритетный быстрый режим), либо сжатое аудио для Gemini (fallback).
 class VoiceStopResult {
   const VoiceStopResult({
     required this.ok,
@@ -65,7 +66,7 @@ class VoiceRecorderBridge {
   const VoiceRecorderBridge();
 
   Future<VoiceStartResult> startRecording({
-    bool preferSpeechOnly = false,
+    bool preferSpeechOnly = true,
   }) async {
     final bridge = _champVoiceRecorder;
     if (bridge == null) {
@@ -110,6 +111,17 @@ class VoiceRecorderBridge {
         errorMessage:
             'Не удалось получить доступ к микрофону. Проверьте разрешения в Safari.',
       );
+    }
+  }
+
+  /// Возвращает текущий промежуточный текст потокового распознавания речи в реальном времени.
+  String getLiveTranscript() {
+    final bridge = _champVoiceRecorder;
+    if (bridge == null) return '';
+    try {
+      return bridge.getLiveTranscript().toDart.trim();
+    } catch (_) {
+      return '';
     }
   }
 

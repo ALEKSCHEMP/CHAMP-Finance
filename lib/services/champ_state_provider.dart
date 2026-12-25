@@ -279,10 +279,14 @@ class TransactionActionFeedback {
   const TransactionActionFeedback({
     required this.primaryMessage,
     this.hasPendingGoalSuggestion = false,
+    this.transaction,
   });
 
   final String primaryMessage;
   final bool hasPendingGoalSuggestion;
+
+  /// Созданная транзакция (используется для квитанции и быстрого переноса на другой кошелёк).
+  final Transaction? transaction;
 }
 
 class RatesRefreshOutcome {
@@ -975,6 +979,7 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
 
     final txDate = date ?? MoneyFormatter.formatIsoDate(DateTime.now());
     var hasSuggestion = false;
+    late final Transaction createdTx;
 
     if (type == TransactionType.expense) {
       // Строгое списание только суммы расхода со счёта траты, без скрытых переводов.
@@ -985,40 +990,36 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
       );
       nextCategories = ensured.tree;
       accounts[accIndex] = account.copyWith(balance: account.balance - amount);
-      transactions.insert(
-        0,
-        Transaction(
-          id: _nextId('tx'),
-          date: txDate,
-          type: TransactionType.expense,
-          accountId: account.id,
-          amount: amount,
-          currency: account.currency,
-          category: ensured.category,
-          subCategory: ensured.subCategory,
-          description: description,
-        ),
+      createdTx = Transaction(
+        id: _nextId('tx'),
+        date: txDate,
+        type: TransactionType.expense,
+        accountId: account.id,
+        amount: amount,
+        currency: account.currency,
+        category: ensured.category,
+        subCategory: ensured.subCategory,
+        description: description,
       );
+      transactions.insert(0, createdTx);
     } else if (type == TransactionType.income) {
       // Строгое зачисление всей суммы дохода на счёт без скрытых автосписаний.
       accounts[accIndex] = account.copyWith(balance: account.balance + amount);
-      transactions.insert(
-        0,
-        Transaction(
-          id: _nextId('tx'),
-          date: txDate,
-          type: TransactionType.income,
-          accountId: account.id,
-          amount: amount,
-          currency: account.currency,
-          category: category,
-          subCategory:
-              (subCategory != null && subCategory.trim().isNotEmpty)
-                  ? subCategory.trim()
-                  : null,
-          description: description,
-        ),
+      createdTx = Transaction(
+        id: _nextId('tx'),
+        date: txDate,
+        type: TransactionType.income,
+        accountId: account.id,
+        amount: amount,
+        currency: account.currency,
+        category: category,
+        subCategory:
+            (subCategory != null && subCategory.trim().isNotEmpty)
+                ? subCategory.trim()
+                : null,
+        description: description,
       );
+      transactions.insert(0, createdTx);
 
       // Формируем добровольное предложение отложить % по целям, если у них задан incomePercent > 0.
       final prompt = _buildIncomeAllocationPrompt(
@@ -1044,24 +1045,24 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
       accounts[toIndex] =
           toAccount.copyWith(balance: toAccount.balance + converted);
 
-      transactions.insert(
-        0,
-        Transaction(
-          id: _nextId('tx'),
-          date: txDate,
-          type: TransactionType.transfer,
-          accountId: account.id,
-          toAccountId: toAccount.id,
-          amount: amount,
-          convertedAmount: converted,
-          currency: account.currency,
-          toCurrency: toAccount.currency,
-          category: category.isEmpty ? 'Перевод' : category,
-          description: description.isEmpty
-              ? '${account.name} → ${toAccount.name}'
-              : description,
-        ),
+      createdTx = Transaction(
+        id: _nextId('tx'),
+        date: txDate,
+        type: TransactionType.transfer,
+        accountId: account.id,
+        toAccountId: toAccount.id,
+        amount: amount,
+        convertedAmount: converted,
+        currency: account.currency,
+        toCurrency: toAccount.currency,
+        category: category.isEmpty ? 'Перевод' : category,
+        description: description.isEmpty
+            ? '${account.name} → ${toAccount.name}'
+            : description,
       );
+      transactions.insert(0, createdTx);
+    } else {
+      return null;
     }
 
     _commit(
@@ -1081,6 +1082,7 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
       primaryMessage:
           '$prefix${MoneyFormatter.format(amount, account.currency)} (${account.name})',
       hasPendingGoalSuggestion: hasSuggestion,
+      transaction: createdTx,
     );
   }
 
@@ -1243,6 +1245,102 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
     }
 
     _commit(state.copyWith(accounts: accounts, transactions: transactions));
+  }
+
+  /// Мгновенно переносит существующую транзакцию на другой кошелёк с точным
+  /// откатом старого счёта и пересчётом баланса нового счёта (включая конвертацию валют).
+  Transaction? reassignTransactionAccount({
+    required String txId,
+    required String newAccountId,
+  }) {
+    final txIdx = state.transactions.indexWhere((t) => t.id == txId);
+    if (txIdx == -1) return null;
+
+    final tx = state.transactions[txIdx];
+    if (tx.accountId == newAccountId) return tx;
+    if (tx.type == TransactionType.transfer && tx.toAccountId == newAccountId) {
+      return null;
+    }
+
+    final accounts = List<Account>.from(state.accounts);
+    final oldIdx = accounts.indexWhere((a) => a.id == tx.accountId);
+    final newIdx = accounts.indexWhere((a) => a.id == newAccountId);
+    if (newIdx == -1) return null;
+
+    // 1. Откатываем влияние исходной операции со старого счёта (и целевого при переводе).
+    if (oldIdx != -1) {
+      final oldAcc = accounts[oldIdx];
+      if (tx.type == TransactionType.expense) {
+        accounts[oldIdx] = oldAcc.copyWith(balance: oldAcc.balance + tx.amount);
+      } else if (tx.type == TransactionType.income) {
+        accounts[oldIdx] = oldAcc.copyWith(balance: oldAcc.balance - tx.amount);
+      } else if (tx.type == TransactionType.transfer) {
+        accounts[oldIdx] = oldAcc.copyWith(balance: oldAcc.balance + tx.amount);
+        if (tx.toAccountId != null) {
+          final toIdx = accounts.indexWhere((a) => a.id == tx.toAccountId);
+          if (toIdx != -1) {
+            final toAcc = accounts[toIdx];
+            final rollbackAmount = tx.convertedAmount ?? tx.amount;
+            accounts[toIdx] = toAcc.copyWith(
+              balance: toAcc.balance - rollbackAmount,
+            );
+          }
+        }
+      }
+    }
+
+    // 2. Пересчитываем сумму в валюте нового счёта и применяем к его балансу.
+    final newAcc = accounts[newIdx];
+    final nextAmount = tx.currency == newAcc.currency
+        ? tx.amount
+        : double.parse(
+            state.rates
+                .convert(tx.amount, tx.currency, newAcc.currency)
+                .toStringAsFixed(2),
+          );
+
+    double? nextConverted = tx.convertedAmount;
+    ChampCurrency? nextToCurrency = tx.toCurrency;
+
+    if (tx.type == TransactionType.expense) {
+      accounts[newIdx] = newAcc.copyWith(balance: newAcc.balance - nextAmount);
+    } else if (tx.type == TransactionType.income) {
+      accounts[newIdx] = newAcc.copyWith(balance: newAcc.balance + nextAmount);
+    } else if (tx.type == TransactionType.transfer && tx.toAccountId != null) {
+      final toIdx = accounts.indexWhere((a) => a.id == tx.toAccountId);
+      if (toIdx == -1) return null;
+      final toAcc = accounts[toIdx];
+      final converted = double.parse(
+        state.rates
+            .convert(nextAmount, newAcc.currency, toAcc.currency)
+            .toStringAsFixed(2),
+      );
+      accounts[newIdx] = newAcc.copyWith(balance: newAcc.balance - nextAmount);
+      accounts[toIdx] = toAcc.copyWith(balance: toAcc.balance + converted);
+      nextConverted = converted;
+      nextToCurrency = toAcc.currency;
+    }
+
+    final updatedTx = Transaction(
+      id: tx.id,
+      date: tx.date,
+      type: tx.type,
+      accountId: newAcc.id,
+      toAccountId: tx.toAccountId,
+      amount: nextAmount,
+      convertedAmount: nextConverted,
+      currency: newAcc.currency,
+      toCurrency: nextToCurrency,
+      category: tx.category,
+      subCategory: tx.subCategory,
+      description: tx.description,
+    );
+
+    final transactions = List<Transaction>.from(state.transactions);
+    transactions[txIdx] = updatedTx;
+
+    _commit(state.copyWith(accounts: accounts, transactions: transactions));
+    return updatedTx;
   }
 
   Future<void> resetToDefaults() async {

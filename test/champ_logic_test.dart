@@ -3098,7 +3098,140 @@ void main() {
       // Повторный GET /v1beta/models не потребовался — сработал прогретый кэш!
       expect(listModelsCalls, 1);
     });
+
+    test(
+        'SmartInputParser и GeminiAiService корректно определяют isAccountExplicitlySpecified, а reassignTransactionAccount точно пересчитывает балансы обоих кошельков',
+        () async {
+      // 1. Локальный парсер без упоминания карты -> isAccountExplicitlySpecified = false.
+      final implicit = SmartInputParser.parse(
+        'запиши расход на 190 грн за фильтр кофе',
+      );
+      expect(implicit, isNotNull);
+      expect(implicit!.amount, 190.0);
+      expect(implicit.accountId, 'mono_black');
+      expect(implicit.isAccountExplicitlySpecified, isFalse);
+      expect(implicit.category, 'Кафе и рестораны');
+
+      // 2. Локальный парсер с явным упоминанием карты -> isAccountExplicitlySpecified = true.
+      final explicit = SmartInputParser.parse(
+        'фильтр кофе 190 грн с карты для выплат приват',
+      );
+      expect(explicit, isNotNull);
+      expect(explicit!.accountId, 'privat_payout');
+      expect(explicit.isAccountExplicitlySpecified, isTrue);
+
+      // 3. GeminiAiService.parseNaturalInput сохраняет признак (как из JSON, так и по эвристике).
+      final prefs = await SharedPreferences.getInstance();
+      final storage = StorageService(prefs);
+      await storage.saveGeminiApiKey('AIza-test-explicit-flag');
+      final accounts = StorageService.createDefaultState().accounts;
+
+      final mockClient = MockClient((http.Request request) async {
+        final payload = <String, dynamic>{
+          'transactions': <Map<String, dynamic>>[
+            <String, dynamic>{
+              'amount': 190,
+              'currency': 'UAH',
+              'type': 'expense',
+              'category': 'Кафе и рестораны',
+              'subCategory': 'Кофейня',
+              'accountId': 'mono_black',
+              'accountName': 'Monobank Black',
+              'description': 'Фильтр кофе',
+              'isAccountExplicitlySpecified': false,
+            },
+          ],
+        };
+        return http.Response.bytes(
+          utf8.encode(
+            jsonEncode(<String, dynamic>{
+              'candidates': <Map<String, dynamic>>[
+                <String, dynamic>{
+                  'content': <String, dynamic>{
+                    'parts': <Map<String, dynamic>>[
+                      <String, dynamic>{'text': jsonEncode(payload)},
+                    ],
+                  },
+                },
+              ],
+            }),
+          ),
+          200,
+          headers: const <String, String>{
+            'content-type': 'application/json; charset=utf-8',
+          },
+        );
+      });
+      final gemini = GeminiAiService(
+        httpClient: mockClient,
+        storageService: storage,
+      );
+      addTearDown(gemini.dispose);
+
+      final aiRes = await gemini.parseNaturalInput(
+        'запиши расход на 190 грн за фильтр кофе',
+        accounts,
+      );
+      expect(aiRes.usedGemini, isTrue);
+      expect(aiRes.transactions.single.isAccountExplicitlySpecified, isFalse);
+
+      // 4. ChampStateNotifier.reassignTransactionAccount переносит расход с mono_black на privat_payout
+      //    с точным откатом старого счёта и списанием с нового.
+      final container = ProviderContainer(
+        overrides: [storageServiceProvider.overrideWithValue(storage)],
+      );
+      addTearDown(container.dispose);
+
+      final notifier = container.read(champStateProvider.notifier);
+      final beforeMono =
+          container.read(champStateProvider).accountById('mono_black')!.balance;
+      final beforePrivat = container
+          .read(champStateProvider)
+          .accountById('privat_payout')!
+          .balance;
+
+      final feedback = notifier.addTransaction(
+        type: TransactionType.expense,
+        accountId: 'mono_black',
+        amount: 190.0,
+        category: 'Кафе и рестораны',
+        subCategory: 'Кофейня',
+        description: 'Фильтр кофе',
+      );
+      expect(feedback, isNotNull);
+      expect(feedback!.transaction, isNotNull);
+      final txId = feedback.transaction!.id;
+
+      expect(
+        container.read(champStateProvider).accountById('mono_black')!.balance,
+        closeTo(beforeMono - 190.0, 0.01),
+      );
+
+      final reassigned = notifier.reassignTransactionAccount(
+        txId: txId,
+        newAccountId: 'privat_payout',
+      );
+      expect(reassigned, isNotNull);
+      expect(reassigned!.accountId, 'privat_payout');
+      expect(reassigned.amount, 190.0);
+
+      // Monobank Black вернулся к исходному балансу, а ПриватБанк • Для выплат уменьшился на 190 ₴.
+      final afterState = container.read(champStateProvider);
+      expect(
+        afterState.accountById('mono_black')!.balance,
+        closeTo(beforeMono, 0.01),
+      );
+      expect(
+        afterState.accountById('privat_payout')!.balance,
+        closeTo(beforePrivat - 190.0, 0.01),
+      );
+      expect(
+        afterState.transactions.firstWhere((t) => t.id == txId).accountId,
+        'privat_payout',
+      );
+    });
   });
 }
+
 
 

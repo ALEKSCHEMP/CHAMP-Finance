@@ -5,15 +5,32 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/theme/champ_theme.dart';
 import '../../core/theme/champ_widgets.dart';
+import '../../core/utils/money_formatter.dart';
+import '../../models/models.dart';
 import '../../services/champ_state_provider.dart';
 import '../../services/gemini_ai_service.dart';
 import '../../services/voice_recorder_bridge.dart';
 import 'receipt_scanner_dialog.dart';
 
+/// Запись для блока-квитанции о только что созданной операции в CHAMP AI.
+class _SmartReceiptEntry {
+  _SmartReceiptEntry({
+    required this.txId,
+    required this.isAccountExplicitlySpecified,
+    required this.engineLabel,
+  });
+
+  final String txId;
+  bool isAccountExplicitlySpecified;
+  final String engineLabel;
+}
+
 /// Карточка CHAMP AI Smart Input с поддержкой:
-/// - Gemini 2.5 Flash (текстовые мульти-транзакции и прямой разбор голоса);
-/// - двухступенчатого голосового ввода (MediaRecorder -> Gemini Audio, fallback SpeechRecognition);
-/// - бесшовного локального fallback, настройки API-ключа и сканера чеков Vision OCR.
+/// - приоритетного потокового голосового ввода (`SpeechRecognition` ru-RU + live-текст);
+/// - резервного сжатого `MediaRecorder` (24 kbps -> `gemini-3.8-flash`);
+/// - текстовых мульти-транзакций с бесшовным локальным fallback;
+/// - явного блока-квитанции «Списано с: ...» с переключением кошелька в 1 тап;
+/// - сканера чеков и выписок CHAMP Vision.
 class SmartInputCard extends ConsumerStatefulWidget {
   const SmartInputCard({
     super.key,
@@ -37,7 +54,12 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard>
   bool _isRecording = false;
   VoiceCaptureMode _captureMode = VoiceCaptureMode.unsupported;
   int _recordingSeconds = 0;
+  String _liveTranscript = '';
   Timer? _recordingTimer;
+  Timer? _liveTranscriptTimer;
+
+  // Последние созданные через голосовой / умный ввод операции (для блока-квитанции и смены счёта).
+  final List<_SmartReceiptEntry> _recentReceipts = <_SmartReceiptEntry>[];
 
   static const List<({String label, String prompt})> _presets =
       <({String label, String prompt})>[
@@ -71,6 +93,7 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard>
   @override
   void dispose() {
     _recordingTimer?.cancel();
+    _liveTranscriptTimer?.cancel();
     if (_isRecording) {
       ref.read(voiceRecorderBridgeProvider).cancelRecording();
     }
@@ -88,12 +111,15 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard>
   void _stopLocalRecordingUi() {
     _recordingTimer?.cancel();
     _recordingTimer = null;
+    _liveTranscriptTimer?.cancel();
+    _liveTranscriptTimer = null;
     _recordPulseController.stop();
     _recordPulseController.value = 0.0;
     if (mounted) {
       setState(() {
         _isRecording = false;
         _recordingSeconds = 0;
+        _liveTranscript = '';
         _captureMode = VoiceCaptureMode.unsupported;
       });
     }
@@ -102,14 +128,11 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard>
   Future<void> _startVoiceRecording() async {
     if (_isParsing || _isRecording) return;
 
-    final hasGeminiKey = ref.read(geminiApiKeyProvider).isNotEmpty;
     final recorder = ref.read(voiceRecorderBridgeProvider);
 
-    // Если ключ Gemini задан — используем основной режим MediaRecorder (прямой аудио-разбор);
-    // если ключа нет — сразу запускаем браузерное SpeechRecognition с локальным AI-парсером.
-    final startRes = await recorder.startRecording(
-      preferSpeechOnly: !hasGeminiKey,
-    );
+    // Приоритетный быстрый режим — потоковый SpeechRecognition (ru-RU),
+    // резервный fallback — сжатый MediaRecorder (24 kbps -> Gemini).
+    final startRes = await recorder.startRecording(preferSpeechOnly: true);
 
     if (!mounted) return;
 
@@ -124,6 +147,7 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard>
     setState(() {
       _isRecording = true;
       _recordingSeconds = 0;
+      _liveTranscript = '';
       _captureMode = startRes.mode;
     });
     _recordPulseController.repeat(reverse: true);
@@ -132,6 +156,22 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard>
       if (!mounted || !_isRecording) return;
       setState(() => _recordingSeconds++);
     });
+
+    // В потоковом режиме SpeechRecognition обновляем промежуточный текст в реальном времени.
+    _liveTranscriptTimer?.cancel();
+    if (startRes.mode == VoiceCaptureMode.speechRecognition) {
+      _liveTranscriptTimer =
+          Timer.periodic(const Duration(milliseconds: 180), (_) {
+        if (!mounted || !_isRecording) return;
+        final live = recorder.getLiveTranscript().trim();
+        if (live.isNotEmpty && live != _liveTranscript) {
+          setState(() {
+            _liveTranscript = live;
+            _controller.text = live;
+          });
+        }
+      });
+    }
   }
 
   void _cancelVoiceRecording() {
@@ -145,6 +185,7 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard>
     if (!_isRecording || _isParsing) return;
 
     final recorder = ref.read(voiceRecorderBridgeProvider);
+    final cachedLive = _liveTranscript.trim();
     _stopLocalRecordingUi();
 
     setState(() => _isParsing = true);
@@ -153,6 +194,12 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard>
       if (!mounted) return;
 
       if (!stopRes.ok) {
+        if (cachedLive.isNotEmpty) {
+          _controller.text = cachedLive;
+          setState(() => _isParsing = false);
+          await _submitText(cachedLive, fromVoice: true);
+          return;
+        }
         widget.onNotify(
           stopRes.errorMessage ??
               'Не удалось записать голосовую команду. Попробуйте снова.',
@@ -160,7 +207,16 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard>
         return;
       }
 
-      // 1. Основной режим: бинарное аудио -> прямой AI-разбор через gemini-2.5-flash.
+      // 1. Приоритетный быстрый режим: текст от SpeechRecognition -> прямой текстовый парсинг (доля секунды).
+      if (stopRes.hasTranscript) {
+        final recognized = stopRes.transcript!.trim();
+        _controller.text = recognized;
+        setState(() => _isParsing = false);
+        await _submitText(recognized, fromVoice: true);
+        return;
+      }
+
+      // 2. Резервный режим: сжатое аудио (24 kbps) -> прямой разбор через gemini-3.8-flash.
       if (stopRes.hasAudio) {
         final appState = ref.read(champStateProvider);
         final gemini = ref.read(geminiAiServiceProvider);
@@ -193,15 +249,6 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard>
         return;
       }
 
-      // 2. Резервный режим: SpeechRecognition -> подстановка текста и AI-парсинг.
-      if (stopRes.hasTranscript) {
-        final recognized = stopRes.transcript!.trim();
-        _controller.text = recognized;
-        setState(() => _isParsing = false);
-        await _submitText(recognized);
-        return;
-      }
-
       widget.onNotify('Речь не распознана. Попробуйте говорить чуть чётче.');
     } finally {
       if (mounted) {
@@ -216,6 +263,7 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard>
   }) {
     final notifier = ref.read(champStateProvider.notifier);
     final messages = <String>[];
+    final createdReceipts = <_SmartReceiptEntry>[];
     var hasGoalSuggestion = false;
 
     for (final tx in items) {
@@ -231,6 +279,15 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard>
       );
       if (feedback != null) {
         messages.add(feedback.primaryMessage);
+        if (feedback.transaction != null) {
+          createdReceipts.add(
+            _SmartReceiptEntry(
+              txId: feedback.transaction!.id,
+              isAccountExplicitlySpecified: tx.isAccountExplicitlySpecified,
+              engineLabel: engineLabel,
+            ),
+          );
+        }
         if (feedback.hasPendingGoalSuggestion) {
           hasGoalSuggestion = true;
         }
@@ -238,6 +295,14 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard>
     }
 
     if (messages.isEmpty) return;
+
+    if (createdReceipts.isNotEmpty && mounted) {
+      setState(() {
+        _recentReceipts
+          ..clear()
+          ..addAll(createdReceipts);
+      });
+    }
 
     final goalHint = hasGoalSuggestion ? ' • Доступно отложение по целям' : '';
     if (messages.length == 1) {
@@ -256,7 +321,7 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard>
     }
   }
 
-  Future<void> _submitText(String raw) async {
+  Future<void> _submitText(String raw, {bool fromVoice = false}) async {
     final text = raw.trim();
     if (text.isEmpty || _isParsing) return;
 
@@ -264,7 +329,7 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard>
     try {
       final appState = ref.read(champStateProvider);
       final gemini = ref.read(geminiAiServiceProvider);
-      final result = await gemini.parseNaturalLanguageTransactions(
+      final result = await gemini.parseNaturalInput(
         text,
         appState.accounts,
         categoryTree: appState.expenseCategories,
@@ -280,13 +345,30 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard>
       _controller.clear();
       _applyParsedTransactions(
         result.transactions,
-        engineLabel: result.usedGemini ? 'Gemini AI' : 'Локальный AI',
+        engineLabel: fromVoice
+            ? (result.usedGemini ? 'Голос • Gemini AI' : 'Голосовой AI')
+            : (result.usedGemini ? 'Gemini AI' : 'Локальный AI'),
       );
     } finally {
       if (mounted) {
         setState(() => _isParsing = false);
       }
     }
+  }
+
+  void _reassignReceiptAccount(
+    _SmartReceiptEntry entry,
+    Account targetAccount,
+  ) {
+    final updated = ref.read(champStateProvider.notifier).reassignTransactionAccount(
+          txId: entry.txId,
+          newAccountId: targetAccount.id,
+        );
+    if (updated == null) return;
+    setState(() {
+      entry.isAccountExplicitlySpecified = true;
+    });
+    widget.onNotify('Операция перенесена на «${targetAccount.name}»');
   }
 
   Future<void> _handleScanReceipt() async {
@@ -366,8 +448,8 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard>
 
   Widget _buildRecordingBar(ChampColors c) {
     final modeHint = _captureMode == VoiceCaptureMode.mediaRecorder
-        ? 'Голос → Gemini AI'
-        : 'Распознавание речи';
+        ? 'Аудио (24 kbps) → Gemini AI'
+        : 'Потоковый голос (ru-RU)';
 
     final statusRow = Row(
       children: <Widget>[
@@ -414,6 +496,27 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard>
         ),
       ],
     );
+
+    final livePreviewWidget = _liveTranscript.isNotEmpty
+        ? Container(
+            key: const ValueKey<String>('smart_input_live_transcript'),
+            margin: const EdgeInsets.only(top: 8),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+            decoration: BoxDecoration(
+              color: c.bgPrimary,
+              borderRadius: BorderRadius.circular(6),
+              border: Border.all(color: c.border),
+            ),
+            child: Text(
+              '«$_liveTranscript»',
+              style: TextStyle(
+                fontSize: 12.5,
+                height: 1.3,
+                color: c.textPrimary,
+              ),
+            ),
+          )
+        : null;
 
     final cancelButton = ChampOutlineButton(
       onPressed: _cancelVoiceRecording,
@@ -466,6 +569,7 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard>
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
                 statusRow,
+                if (livePreviewWidget != null) livePreviewWidget,
                 const SizedBox(height: 10),
                 Row(
                   children: <Widget>[
@@ -478,13 +582,19 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard>
             );
           }
 
-          return Row(
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: <Widget>[
-              Expanded(child: statusRow),
-              const SizedBox(width: 8),
-              cancelButton,
-              const SizedBox(width: 6),
-              doneButton,
+              Row(
+                children: <Widget>[
+                  Expanded(child: statusRow),
+                  const SizedBox(width: 8),
+                  cancelButton,
+                  const SizedBox(width: 6),
+                  doneButton,
+                ],
+              ),
+              if (livePreviewWidget != null) livePreviewWidget,
             ],
           );
         },
@@ -492,10 +602,270 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard>
     );
   }
 
+  /// Монохромный блок-квитанция о последней выполненной операции через голосовой / умный ввод
+  /// с крупным указанием кошелька списания и быстрой сменой карты в 1 тап.
+  Widget _buildReceiptsSection(ChampColors c, ChampAppState state) {
+    final activeEntries = <({_SmartReceiptEntry entry, Transaction tx})>[];
+    for (final entry in _recentReceipts) {
+      final idx = state.transactions.indexWhere((t) => t.id == entry.txId);
+      if (idx != -1) {
+        activeEntries.add((entry: entry, tx: state.transactions[idx]));
+      }
+    }
+    if (activeEntries.isEmpty) return const SizedBox.shrink();
+
+    return Padding(
+      padding: const EdgeInsets.only(top: 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          for (var i = 0; i < activeEntries.length; i++) ...[
+            _buildSingleReceiptCard(
+              c: c,
+              state: state,
+              entry: activeEntries[i].entry,
+              tx: activeEntries[i].tx,
+              isPrimary: i == 0,
+            ),
+            if (i < activeEntries.length - 1) const SizedBox(height: 8),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSingleReceiptCard({
+    required ChampColors c,
+    required ChampAppState state,
+    required _SmartReceiptEntry entry,
+    required Transaction tx,
+    required bool isPrimary,
+  }) {
+    final account = state.accountById(tx.accountId);
+    final sign = switch (tx.type) {
+      TransactionType.expense => '−',
+      TransactionType.income => '+',
+      TransactionType.transfer => '⇄ ',
+    };
+    final actionVerb = switch (tx.type) {
+      TransactionType.expense => 'Списано с:',
+      TransactionType.income => 'Зачислено на:',
+      TransactionType.transfer => 'Перевод с:',
+    };
+
+    final sub = tx.subCategory?.trim();
+    final catLabel =
+        (sub != null && sub.isNotEmpty) ? '${tx.category} → $sub' : tx.category;
+    final availableTargets = state.accounts
+        .where(
+          (a) => tx.type != TransactionType.transfer || a.id != tx.toAccountId,
+        )
+        .toList();
+
+    return Container(
+      key: isPrimary
+          ? const ValueKey<String>('smart_input_receipt_card')
+          : ValueKey<String>('smart_input_receipt_card_${tx.id}'),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: c.bgSecondary,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: c.borderStrong),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          // Верхняя строка: бейдж «ЗАПИСАНО» + источник + закрыть
+          Row(
+            children: <Widget>[
+              const ChampBadge(label: 'ЗАПИСАНО', inverted: true),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  entry.engineLabel,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ChampTypography.mono(
+                    fontSize: 10,
+                    color: c.textSecondary,
+                  ),
+                ),
+              ),
+              InkWell(
+                onTap: () {
+                  setState(() {
+                    _recentReceipts.removeWhere((e) => e.txId == entry.txId);
+                  });
+                },
+                borderRadius: BorderRadius.circular(4),
+                child: Padding(
+                  padding: const EdgeInsets.all(4),
+                  child: Icon(
+                    Icons.close_rounded,
+                    size: 15,
+                    color: c.textSecondary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+
+          // Сумма и описание операции
+          Text(
+            '$sign${MoneyFormatter.format(tx.amount, tx.currency)} • ${tx.description}',
+            key: isPrimary
+                ? const ValueKey<String>('smart_input_receipt_summary')
+                : null,
+            style: ChampTypography.mono(
+              fontSize: 13.5,
+              fontWeight: FontWeight.w700,
+              color: c.textPrimary,
+            ),
+          ),
+          const SizedBox(height: 3),
+          Text(
+            catLabel,
+            style: ChampTypography.mono(
+              fontSize: 10.5,
+              color: c.textSecondary,
+            ),
+          ),
+
+          const SizedBox(height: 10),
+
+          // Явный блок кошелька списания/зачисления + пометка «по умолчанию» + актуальный остаток
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: c.bgPrimary,
+              borderRadius: BorderRadius.circular(6),
+              border: Border.all(color: c.border),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(
+                  '$actionVerb ${account?.name ?? tx.accountId}',
+                  key: isPrimary
+                      ? const ValueKey<String>(
+                          'smart_input_receipt_account_label',
+                        )
+                      : null,
+                  style: ChampTypography.mono(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w700,
+                    color: c.textPrimary,
+                  ),
+                ),
+                if (!entry.isAccountExplicitlySpecified) ...[
+                  const SizedBox(height: 2),
+                  Text(
+                    '(по умолчанию — счёт не был указан)',
+                    key: isPrimary
+                        ? const ValueKey<String>(
+                            'smart_input_receipt_default_hint',
+                          )
+                        : null,
+                    style: ChampTypography.mono(
+                      fontSize: 10,
+                      color: c.textSecondary,
+                    ),
+                  ),
+                ],
+                if (account != null) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    'Остаток: ${MoneyFormatter.format(account.balance, account.currency)}',
+                    key: isPrimary
+                        ? const ValueKey<String>(
+                            'smart_input_receipt_balance_after',
+                          )
+                        : null,
+                    style: ChampTypography.mono(
+                      fontSize: 11,
+                      color: c.textSecondary,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+
+          const SizedBox(height: 10),
+
+          // Быстрая смена кошелька в 1 тап
+          Text(
+            'Сменить кошелёк в один тап:',
+            style: ChampTypography.mono(
+              fontSize: 10,
+              color: c.textSecondary,
+            ),
+          ),
+          const SizedBox(height: 6),
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: <Widget>[
+                for (var idx = 0; idx < availableTargets.length; idx++) ...[
+                  _buildAccountSwitchChip(
+                    c: c,
+                    account: availableTargets[idx],
+                    isSelected: availableTargets[idx].id == tx.accountId,
+                    isPrimaryReceipt: isPrimary,
+                    onTap: () => _reassignReceiptAccount(
+                      entry,
+                      availableTargets[idx],
+                    ),
+                  ),
+                  if (idx < availableTargets.length - 1)
+                    const SizedBox(width: 6),
+                ],
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildAccountSwitchChip({
+    required ChampColors c,
+    required Account account,
+    required bool isSelected,
+    required bool isPrimaryReceipt,
+    required VoidCallback onTap,
+  }) {
+    return InkWell(
+      key: isPrimaryReceipt
+          ? ValueKey<String>('receipt_switch_account_${account.id}')
+          : null,
+      onTap: isSelected ? null : onTap,
+      borderRadius: BorderRadius.circular(6),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 160),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        decoration: BoxDecoration(
+          color: isSelected ? c.accentBg : c.bgPrimary,
+          borderRadius: BorderRadius.circular(6),
+          border: Border.all(color: isSelected ? c.accentBg : c.border),
+        ),
+        child: Text(
+          account.name,
+          style: ChampTypography.mono(
+            fontSize: 10.5,
+            fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
+            color: isSelected ? c.accentText : c.textPrimary,
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = context.champColors;
-    ref.watch(champStateProvider);
+    final state = ref.watch(champStateProvider);
     final hasGeminiKey = ref.watch(geminiApiKeyProvider).isNotEmpty;
     final advisorText =
         ref.read(champStateProvider.notifier).buildAiAdvisorInsight();
@@ -599,7 +969,7 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard>
                       controller: _controller,
                       enabled: !_isParsing,
                       textInputAction: TextInputAction.send,
-                      onSubmitted: _submitText,
+                      onSubmitted: (v) => _submitText(v),
                       style: TextStyle(fontSize: 14, color: c.textPrimary),
                       decoration: const InputDecoration(
                         hintText:
@@ -654,6 +1024,10 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard>
                     );
                   },
                 ),
+
+              // Монохромный блок-квитанция о выполненной операции со сменой кошелька в 1 тап
+              _buildReceiptsSection(c, state),
+
               const SizedBox(height: 12),
 
               // Быстрые пресеты для проверки AI-парсинга

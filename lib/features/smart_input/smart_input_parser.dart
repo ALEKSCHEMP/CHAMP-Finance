@@ -1,7 +1,7 @@
 import '../../models/currency.dart';
 import '../../models/transaction.dart';
 
-/// Result of parsing natural-language Russian/Ukrainian financial input.
+/// Результат локального парсинга текстового/голосового ввода на русском/украинском языке.
 class ParsedSmartInput {
   const ParsedSmartInput({
     required this.type,
@@ -11,6 +11,7 @@ class ParsedSmartInput {
     required this.category,
     required this.description,
     this.detectedCurrency,
+    this.isAccountExplicitlySpecified = false,
   });
 
   final TransactionType type;
@@ -20,10 +21,14 @@ class ParsedSmartInput {
   final String category;
   final String description;
   final ChampCurrency? detectedCurrency;
+
+  /// `true`, если пользователь явно назвал карту/банк/наличные в тексте;
+  /// `false`, если кошелёк подставлен по умолчанию.
+  final bool isAccountExplicitlySpecified;
 }
 
-/// Natural-language parser for CHAMP AI Smart Input.
-/// Example inputs:
+/// Локальный парсер естественного языка для CHAMP AI Smart Input.
+/// Примеры фраз:
 /// - "Кофе 125 грн с моно черной"
 /// - "Продукты Сильпо 845 грн моно белая"
 /// - "Зарплата 1200 USDT на WhiteBIT"
@@ -41,20 +46,57 @@ class SmartInputParser {
     caseSensitive: false,
   );
 
+  /// Проверяет, указал ли пользователь в фразе конкретный счёт/карту/банк/наличные явно.
+  static bool hasExplicitAccountMention(String rawText) {
+    final lower = rawText.trim().toLowerCase();
+    if (lower.isEmpty) return false;
+    final hasWhiteBit =
+        RegExp(r'(whitebit|вайтбит|бирж)', caseSensitive: false)
+            .hasMatch(lower);
+    if (hasWhiteBit) return true;
+    if (RegExp(r'(бел|біл|white)', caseSensitive: false).hasMatch(lower)) {
+      return true;
+    }
+    if (RegExp(r'(черн|чорн|black|моно)', caseSensitive: false)
+        .hasMatch(lower)) {
+      return true;
+    }
+    if (RegExp(r'(конверт|копилка)', caseSensitive: false).hasMatch(lower)) {
+      return true;
+    }
+    if (RegExp(r'(приват|privat)', caseSensitive: false).hasMatch(lower)) {
+      return true;
+    }
+    if (RegExp(r'(кредитк|кредитн|кредит|универсальн|універсальн)',
+            caseSensitive: false)
+        .hasMatch(lower)) {
+      return true;
+    }
+    if (RegExp(r'(выплат|виплат|дебетов|зарплатн)', caseSensitive: false)
+        .hasMatch(lower)) {
+      return true;
+    }
+    if (RegExp(r'(налич|готівк|кэш|кеш)', caseSensitive: false)
+        .hasMatch(lower)) {
+      return true;
+    }
+    return false;
+  }
+
   static ParsedSmartInput? parse(String rawText) {
     final trimmed = rawText.trim();
     if (trimmed.isEmpty) return null;
 
     final lower = trimmed.toLowerCase();
 
-    // 1. Extract amount
+    // 1. Извлечение суммы
     final amountMatch = _amountRegex.firstMatch(lower);
     if (amountMatch == null) return null;
     final amountStr = amountMatch.group(1)!.replaceAll(',', '.');
     final amount = double.tryParse(amountStr);
     if (amount == null || amount <= 0) return null;
 
-    // 2. Detect transaction type
+    // 2. Определение типа операции
     var type = TransactionType.expense;
     if (_incomeRegex.hasMatch(lower)) {
       type = TransactionType.income;
@@ -62,7 +104,7 @@ class SmartInputParser {
       type = TransactionType.transfer;
     }
 
-    // 3. Detect currency hint
+    // 3. Подсказка валюты
     ChampCurrency? detectedCurrency;
     if (RegExp(r'(usdt|юсдт|тезер|крипт)', caseSensitive: false)
         .hasMatch(lower)) {
@@ -78,8 +120,9 @@ class SmartInputParser {
       detectedCurrency = ChampCurrency.uah;
     }
 
-    // 4. Определение счёта списания / зачисления
+    // 4. Определение счёта списания / зачисления и факта явного упоминания карты
     var accountId = 'mono_black';
+    var isAccountExplicitlySpecified = false;
     final hasWhiteBit =
         RegExp(r'(whitebit|вайтбит|бирж)', caseSensitive: false)
             .hasMatch(lower);
@@ -97,37 +140,47 @@ class SmartInputParser {
     if (RegExp(r'(бел|біл|white)', caseSensitive: false).hasMatch(lower) &&
         !hasWhiteBit) {
       accountId = 'mono_white';
+      isAccountExplicitlySpecified = true;
     } else if (RegExp(r'(черн|чорн|black|моно)', caseSensitive: false)
         .hasMatch(lower)) {
       accountId = 'mono_black';
+      isAccountExplicitlySpecified = true;
     } else if (RegExp(r'(конверт|копилка)', caseSensitive: false)
         .hasMatch(lower)) {
       accountId = 'privat_envelope';
+      isAccountExplicitlySpecified = true;
     } else if (hasPayoutKeyword &&
         (hasPrivat ||
             RegExp(r'(выплат|виплат)', caseSensitive: false).hasMatch(lower))) {
       // «приват выплат», «карта для выплат», «дебетовая приват», «зарплатная приват»
       accountId = 'privat_payout';
+      isAccountExplicitlySpecified = true;
     } else if (hasCreditKeyword) {
       // «приват кредитка», «универсальная», «с кредитной приват»
       accountId = 'privat_credit';
+      isAccountExplicitlySpecified = true;
     } else if (hasPrivat) {
       // Просто «приват» без упоминания кредита -> дебетовая «ПриватБанк • Для выплат»
       accountId = 'privat_payout';
+      isAccountExplicitlySpecified = true;
     } else if (hasWhiteBit ||
         RegExp(r'(крипт|usdt)', caseSensitive: false).hasMatch(lower)) {
       accountId = 'whitebit_usdt';
+      isAccountExplicitlySpecified = hasWhiteBit;
     } else if (RegExp(r'(налич|готівк|кэш|кеш)', caseSensitive: false)
         .hasMatch(lower)) {
       accountId =
           detectedCurrency == ChampCurrency.eur ? 'cash_eur' : 'cash_uah';
+      isAccountExplicitlySpecified = true;
     } else if (detectedCurrency == ChampCurrency.eur) {
       accountId = 'cash_eur';
+      isAccountExplicitlySpecified = false;
     } else if (detectedCurrency == ChampCurrency.usdt) {
       accountId = 'whitebit_usdt';
+      isAccountExplicitlySpecified = false;
     }
 
-    // 5. Detect category
+    // 5. Определение категории
     var category =
         type == TransactionType.income ? 'Зарплата / Фриланс' : 'Другое';
     if (type == TransactionType.expense) {
@@ -190,6 +243,8 @@ class SmartInputParser {
         category: 'Накопления',
         description: cleanDesc,
         detectedCurrency: detectedCurrency,
+        isAccountExplicitlySpecified:
+            accountId != targetId && isAccountExplicitlySpecified,
       );
     }
 
@@ -200,6 +255,7 @@ class SmartInputParser {
       category: category,
       description: cleanDesc,
       detectedCurrency: detectedCurrency,
+      isAccountExplicitlySpecified: isAccountExplicitlySpecified,
     );
   }
 }

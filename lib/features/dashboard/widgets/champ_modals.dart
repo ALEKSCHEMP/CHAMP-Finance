@@ -91,10 +91,15 @@ Future<void> showAddTransactionModal(
   BuildContext context, {
   required TransactionType type,
   required ValueChanged<String> onNotify,
+  String? initialAccountId,
 }) {
   return _showChampModal<void>(
     context,
-    _AddTransactionForm(type: type, onNotify: onNotify),
+    _AddTransactionForm(
+      type: type,
+      onNotify: onNotify,
+      initialAccountId: initialAccountId,
+    ),
   );
 }
 
@@ -102,10 +107,12 @@ class _AddTransactionForm extends ConsumerStatefulWidget {
   const _AddTransactionForm({
     required this.type,
     required this.onNotify,
+    this.initialAccountId,
   });
 
   final TransactionType type;
   final ValueChanged<String> onNotify;
+  final String? initialAccountId;
 
   @override
   ConsumerState<_AddTransactionForm> createState() =>
@@ -134,8 +141,12 @@ class _AddTransactionFormState extends ConsumerState<_AddTransactionForm> {
   void initState() {
     super.initState();
     final state = ref.read(champStateProvider);
-    _accountId =
-        state.accounts.isNotEmpty ? state.accounts.first.id : 'mono_black';
+    final requested = widget.initialAccountId;
+    final hasRequested = requested != null &&
+        state.accounts.any((a) => a.id == requested);
+    _accountId = hasRequested
+        ? requested
+        : (state.accounts.isNotEmpty ? state.accounts.first.id : 'mono_black');
     final cats = _resolveCategories(state);
     _category = cats.isNotEmpty ? cats.first : 'Другое';
   }
@@ -514,14 +525,25 @@ class _AddTransactionFormState extends ConsumerState<_AddTransactionForm> {
 Future<void> showTransferModal(
   BuildContext context, {
   required ValueChanged<String> onNotify,
+  String? initialFromAccountId,
 }) {
-  return _showChampModal<void>(context, _TransferForm(onNotify: onNotify));
+  return _showChampModal<void>(
+    context,
+    _TransferForm(
+      onNotify: onNotify,
+      initialFromAccountId: initialFromAccountId,
+    ),
+  );
 }
 
 class _TransferForm extends ConsumerStatefulWidget {
-  const _TransferForm({required this.onNotify});
+  const _TransferForm({
+    required this.onNotify,
+    this.initialFromAccountId,
+  });
 
   final ValueChanged<String> onNotify;
+  final String? initialFromAccountId;
 
   @override
   ConsumerState<_TransferForm> createState() => _TransferFormState();
@@ -536,8 +558,14 @@ class _TransferFormState extends ConsumerState<_TransferForm> {
   void initState() {
     super.initState();
     final accounts = ref.read(champStateProvider).accounts;
-    _fromId = accounts.isNotEmpty ? accounts.first.id : 'mono_black';
-    _toId = accounts.length > 1 ? accounts[1].id : _fromId;
+    final requested = widget.initialFromAccountId;
+    final hasRequested =
+        requested != null && accounts.any((a) => a.id == requested);
+    _fromId = hasRequested
+        ? requested
+        : (accounts.isNotEmpty ? accounts.first.id : 'mono_black');
+    final other = accounts.where((a) => a.id != _fromId).toList();
+    _toId = other.isNotEmpty ? other.first.id : _fromId;
   }
 
   @override

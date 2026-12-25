@@ -11,6 +11,7 @@ import '../savings_analytics/analytics_panel.dart';
 import '../savings_analytics/goals_panel.dart';
 import '../security/sync_security_modal.dart';
 import '../smart_input/smart_input_card.dart';
+import 'widgets/account_statement_sheet.dart';
 import 'widgets/accounts_section.dart';
 import 'widgets/champ_header.dart';
 import 'widgets/champ_modals.dart';
@@ -106,6 +107,16 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
 
     final accountsSection = AccountsSection(
       defaultVerticalOnMobile: isMobileNav,
+      onSelectAccount: (acc) => showAccountStatementSheet(
+        context,
+        accountId: acc.id,
+        onEditAccount: (editedAcc) => showEditAccountModal(
+          context,
+          account: editedAcc,
+          onNotify: (m) => _notify(context, m),
+        ),
+        onNotify: (m) => _notify(context, m),
+      ),
       onEditAccount: (acc) => showEditAccountModal(
         context,
         account: acc,

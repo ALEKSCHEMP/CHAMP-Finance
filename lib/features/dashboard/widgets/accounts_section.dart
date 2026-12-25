@@ -15,10 +15,15 @@ class AccountsSection extends ConsumerStatefulWidget {
   const AccountsSection({
     super.key,
     required this.onEditAccount,
+    this.onSelectAccount,
     this.defaultVerticalOnMobile = false,
   });
 
   final ValueChanged<Account> onEditAccount;
+
+  /// Колбэк открытия детальной выписки по выбранному кошельку.
+  /// Если не задан, используется `onEditAccount` (обратная совместимость).
+  final ValueChanged<Account>? onSelectAccount;
   final bool defaultVerticalOnMobile;
 
   @override
@@ -32,6 +37,15 @@ class _AccountsSectionState extends ConsumerState<AccountsSection> {
   void initState() {
     super.initState();
     _mobileHorizontalMode = !widget.defaultVerticalOnMobile;
+  }
+
+  void _handleAccountTap(Account account) {
+    final onSelect = widget.onSelectAccount;
+    if (onSelect != null) {
+      onSelect(account);
+    } else {
+      widget.onEditAccount(account);
+    }
   }
 
   @override
@@ -94,7 +108,7 @@ class _AccountsSectionState extends ConsumerState<AccountsSection> {
                   )
                 else
                   Text(
-                    'Нажмите на счет для редактирования баланса и лимита',
+                    'Нажмите на счет для выписки, баланса и операций',
                     style: ChampTypography.mono(
                       fontSize: 11,
                       color: c.textSecondary,
@@ -123,7 +137,7 @@ class _AccountsSectionState extends ConsumerState<AccountsSection> {
                       child: _AccountCard(
                         account: accounts[index],
                         state: state,
-                        onTap: () => widget.onEditAccount(accounts[index]),
+                        onTap: () => _handleAccountTap(accounts[index]),
                       ),
                     );
                   },
@@ -149,7 +163,7 @@ class _AccountsSectionState extends ConsumerState<AccountsSection> {
                   child: _AccountCard(
                     account: acc,
                     state: state,
-                    onTap: () => widget.onEditAccount(acc),
+                    onTap: () => _handleAccountTap(acc),
                   ),
                 );
               }).toList(),
@@ -177,6 +191,7 @@ class _AccountCard extends StatelessWidget {
     final c = context.champColors;
 
     return ChampCard(
+      key: ValueKey<String>('account_card_${account.id}'),
       onTap: onTap,
       padding: const EdgeInsets.all(16),
       child: Column(

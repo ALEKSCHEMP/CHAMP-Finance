@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:champ_finance/app.dart';
 import 'package:champ_finance/core/theme/champ_theme.dart';
+import 'package:champ_finance/core/utils/money_formatter.dart';
 import 'package:champ_finance/features/security/biometric_lock_screen.dart';
 import 'package:champ_finance/features/security/champ_launch_splash.dart';
 import 'package:champ_finance/features/security/glass_brand_widgets.dart';
@@ -310,13 +311,25 @@ void main() {
     expect(find.text('ПриватБанк • Для выплат'), findsOneWidget);
     expect(find.text('КРЕДИТКА'), findsNWidgets(2));
 
-    // Нажимаем на Monobank Black -> открывается модалка с полями кредитной карты.
+    // Нажимаем на Monobank Black -> открывается детальная выписка, из неё через «Настройки счёта» — модалка кредитной карты.
     await tester.tap(find.text('Monobank Black'));
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey<String>('account_statement_sheet')),
+      findsOneWidget,
+    );
+    await tester.tap(
+      find.byKey(const ValueKey<String>('statement_settings_button')),
+    );
     await tester.pumpAndSettle();
     expect(find.text('НАСТРОЙКА КРЕДИТНОЙ КАРТЫ'), findsOneWidget);
     expect(find.textContaining('Кредитный лимит'), findsOneWidget);
     expect(find.textContaining('Доступный остаток на карте'), findsOneWidget);
     await tester.tap(find.text('Отмена'));
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.byKey(const ValueKey<String>('statement_close_button')),
+    );
     await tester.pumpAndSettle();
 
     // Переходим на вкладку «Цели»: видим раздел ЦЕЛИ, базовую цель и кнопку «+ Новая цель».
@@ -1415,6 +1428,254 @@ void main() {
     expect(batchResult!.selectedAccountId, isNull);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+      'AccountStatementSheet: тап по карте открывает детальную выписку с фильтрами и операциями только этого кошелька, удалением с откатом баланса и без overflow на 375x812',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    final prefs = await SharedPreferences.getInstance();
+    final storage = StorageService(prefs);
+
+    final baseState = StorageService.createDefaultState();
+    final today = MoneyFormatter.formatIsoDate(DateTime.now());
+    final seededState = baseState.copyWith(
+      transactions: <Transaction>[
+        Transaction(
+          id: 'tx_mono_exp',
+          date: today,
+          type: TransactionType.expense,
+          accountId: 'mono_black',
+          amount: 250.0,
+          currency: ChampCurrency.uah,
+          category: 'Кафе и рестораны',
+          subCategory: 'Кофейня',
+          description: 'Фильтр кофе Monobank',
+        ),
+        Transaction(
+          id: 'tx_mono_inc',
+          date: today,
+          type: TransactionType.income,
+          accountId: 'mono_black',
+          amount: 1500.0,
+          currency: ChampCurrency.uah,
+          category: 'Кэшбэк и проценты',
+          description: 'Кэшбэк Monobank',
+        ),
+        Transaction(
+          id: 'tx_mono_tr',
+          date: today,
+          type: TransactionType.transfer,
+          accountId: 'mono_black',
+          toAccountId: 'privat_envelope',
+          amount: 500.0,
+          convertedAmount: 500.0,
+          currency: ChampCurrency.uah,
+          toCurrency: ChampCurrency.uah,
+          category: 'Перевод',
+          description: 'Накопления в конверт',
+        ),
+        Transaction(
+          id: 'tx_other_cash',
+          date: today,
+          type: TransactionType.expense,
+          accountId: 'cash_uah',
+          amount: 999.0,
+          currency: ChampCurrency.uah,
+          category: 'Продукты',
+          description: 'Покупка за наличные (чужой счёт)',
+        ),
+      ],
+    );
+    await storage.saveState(seededState);
+    final initialMonoBalance = seededState.accountById('mono_black')!.balance;
+
+    tester.view.physicalSize = const Size(375, 812);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [storageServiceProvider.overrideWithValue(storage)],
+        child: const ChampFinanceApp(
+          autoSyncRatesOnStart: false,
+          autoSyncRemoteVaultOnStart: false,
+          playLaunchAnimation: false,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Переходим на вкладку «Кошельки» и нажимаем на карточку Monobank Black.
+    await tester.tap(find.text('Кошельки'));
+    await tester.pumpAndSettle();
+
+    final monoCard = find.byKey(const ValueKey<String>('account_card_mono_black'));
+    expect(monoCard, findsOneWidget);
+    await tester.ensureVisible(monoCard);
+    await tester.tap(monoCard);
+    await tester.pumpAndSettle();
+
+    // Открылась детальная выписка по Monobank Black.
+    expect(
+      find.byKey(const ValueKey<String>('account_statement_sheet')),
+      findsOneWidget,
+    );
+    expect(find.text('Всего расходов'), findsOneWidget);
+    expect(find.text('Всего доходов'), findsOneWidget);
+    expect(find.text('Настройки счёта'), findsOneWidget);
+    expect(find.text('+ Операция'), findsOneWidget);
+
+    // Видны операции только Monobank Black (3 шт), чужая операция cash_uah НЕ отображается.
+    expect(find.text('Фильтр кофе Monobank'), findsOneWidget);
+    expect(find.text('Кафе и рестораны → Кофейня'), findsOneWidget);
+    expect(find.text('Кэшбэк Monobank'), findsOneWidget);
+    expect(find.text('Накопления в конверт'), findsOneWidget);
+    expect(find.text('Покупка за наличные (чужой счёт)'), findsNothing);
+
+    // Проверяем фильтр «Расходы» и «Переводы».
+    await tester.tap(find.byKey(const ValueKey<String>('statement_filter_expense')));
+    await tester.pumpAndSettle();
+    expect(find.text('Фильтр кофе Monobank'), findsOneWidget);
+    expect(find.text('Кэшбэк Monobank'), findsNothing);
+    expect(find.text('Накопления в конверт'), findsNothing);
+
+    await tester.tap(find.byKey(const ValueKey<String>('statement_filter_transfer')));
+    await tester.pumpAndSettle();
+    expect(find.text('Накопления в конверт'), findsOneWidget);
+    expect(find.text('Monobank Black → ПриватБанк Конверт'), findsOneWidget);
+
+    // Возвращаемся к «Все» и удаляем расход 250 ₴ — баланс Monobank Black откатывается на +250 ₴.
+    await tester.tap(find.byKey(const ValueKey<String>('statement_filter_all')));
+    await tester.pumpAndSettle();
+    final deleteBtn =
+        find.byKey(const ValueKey<String>('statement_delete_tx_tx_mono_exp'));
+    await tester.ensureVisible(deleteBtn);
+    await tester.tap(deleteBtn);
+    await tester.pumpAndSettle();
+
+    expect(find.text('Фильтр кофе Monobank'), findsNothing);
+    expect(
+      storage.loadState().accountById('mono_black')!.balance,
+      closeTo(initialMonoBalance + 250.0, 0.01),
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'SmartInputCard: быстрый потоковый голосовой ввод показывает live-текст, квитанцию «Списано с: ...» и переносит операцию на другой кошелёк в 1 тап на 375x812',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    final prefs = await SharedPreferences.getInstance();
+    final storage = StorageService(prefs);
+
+    final fakeVoice = _FakeVoiceRecorderBridge(
+      nextStart: const VoiceStartResult(
+        ok: true,
+        mode: VoiceCaptureMode.speechRecognition,
+      ),
+      nextStop: const VoiceStopResult(
+        ok: true,
+        transcript: 'Запиши расход на 190 грн за фильтр кофе',
+      ),
+      liveTranscript: 'Запиши расход на 190 грн за фильтр кофе',
+    );
+
+    tester.view.physicalSize = const Size(375, 812);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          storageServiceProvider.overrideWithValue(storage),
+          voiceRecorderBridgeProvider.overrideWithValue(fakeVoice),
+        ],
+        child: const ChampFinanceApp(
+          autoSyncRatesOnStart: false,
+          autoSyncRemoteVaultOnStart: false,
+          playLaunchAnimation: false,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final beforeMono = storage.loadState().accountById('mono_black')!.balance;
+    final beforePrivat =
+        storage.loadState().accountById('privat_payout')!.balance;
+
+    // 1. Запускаем потоковый голосовой ввод -> preferSpeechOnly == true и виден live-текст.
+    final micBtn = find.byKey(const ValueKey<String>('smart_input_mic_button'));
+    await tester.ensureVisible(micBtn);
+    await tester.tap(micBtn);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 220));
+
+    expect(fakeVoice.lastPreferSpeechOnly, isTrue);
+    expect(
+      find.byKey(const ValueKey<String>('smart_input_live_transcript')),
+      findsOneWidget,
+    );
+    expect(
+      find.text('«Запиши расход на 190 грн за фильтр кофе»'),
+      findsOneWidget,
+    );
+
+    // 2. Нажимаем «Готово» -> операция записана, показан блок-квитанция «Списано с: Monobank Black»
+    //    с пометкой «(по умолчанию — счёт не был указан)».
+    await tester.tap(find.text('Готово'));
+    await tester.pumpAndSettle();
+
+    expect(
+      find.byKey(const ValueKey<String>('smart_input_receipt_card')),
+      findsOneWidget,
+    );
+    expect(
+      find.text('Списано с: Monobank Black'),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const ValueKey<String>('smart_input_receipt_default_hint')),
+      findsOneWidget,
+    );
+    expect(
+      storage.loadState().accountById('mono_black')!.balance,
+      closeTo(beforeMono - 190.0, 0.01),
+    );
+
+    // 3. Переключаем списание на «ПриватБанк • Для выплат» в 1 тап прямо из квитанции!
+    final switchChip = find.byKey(
+      const ValueKey<String>('receipt_switch_account_privat_payout'),
+    );
+    expect(switchChip, findsOneWidget);
+    await tester.ensureVisible(switchChip);
+    await tester.tap(switchChip);
+    await tester.pumpAndSettle();
+
+    // Балансы обоих счетов пересчитаны, квитанция обновила кошелёк и убрала пометку «по умолчанию».
+    expect(
+      find.text('Списано с: ПриватБанк • Для выплат'),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const ValueKey<String>('smart_input_receipt_default_hint')),
+      findsNothing,
+    );
+    expect(
+      storage.loadState().accountById('mono_black')!.balance,
+      closeTo(beforeMono, 0.01),
+    );
+    expect(
+      storage.loadState().accountById('privat_payout')!.balance,
+      closeTo(beforePrivat - 190.0, 0.01),
+    );
+    expect(tester.takeException(), isNull);
+  });
 }
 
 class _FakeImageNormalizerBridge extends ImageNormalizerBridge {
@@ -1444,18 +1705,25 @@ class _FakeVoiceRecorderBridge extends VoiceRecorderBridge {
   _FakeVoiceRecorderBridge({
     required this.nextStart,
     required this.nextStop,
+    this.liveTranscript = '',
   });
 
   VoiceStartResult nextStart;
   VoiceStopResult nextStop;
+  String liveTranscript;
+  bool? lastPreferSpeechOnly;
   int cancelCalls = 0;
 
   @override
   Future<VoiceStartResult> startRecording({
-    bool preferSpeechOnly = false,
+    bool preferSpeechOnly = true,
   }) async {
+    lastPreferSpeechOnly = preferSpeechOnly;
     return nextStart;
   }
+
+  @override
+  String getLiveTranscript() => liveTranscript;
 
   @override
   Future<VoiceStopResult> stopRecording() async {

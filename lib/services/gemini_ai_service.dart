@@ -80,6 +80,7 @@ class GeminiParsedTransaction {
     this.subCategory,
     required this.description,
     this.date,
+    this.isAccountExplicitlySpecified = true,
   });
 
   final TransactionType type;
@@ -96,6 +97,10 @@ class GeminiParsedTransaction {
   /// Дата в формате `YYYY-MM-DD`, если определена из фразы, чека или выписки.
   final String? date;
 
+  /// `true`, если пользователь явно указал карту/кошелёк (или счёт виден на скрине),
+  /// `false`, если кошелёк подставлен по умолчанию.
+  final bool isAccountExplicitlySpecified;
+
   GeminiParsedTransaction copyWith({
     TransactionType? type,
     double? amount,
@@ -107,6 +112,7 @@ class GeminiParsedTransaction {
     bool clearSubCategory = false,
     String? description,
     String? date,
+    bool? isAccountExplicitlySpecified,
   }) {
     return GeminiParsedTransaction(
       type: type ?? this.type,
@@ -118,6 +124,8 @@ class GeminiParsedTransaction {
       subCategory: clearSubCategory ? null : (subCategory ?? this.subCategory),
       description: description ?? this.description,
       date: date ?? this.date,
+      isAccountExplicitlySpecified:
+          isAccountExplicitlySpecified ?? this.isAccountExplicitlySpecified,
     );
   }
 }
@@ -959,6 +967,8 @@ class GeminiAiService {
         bodyText,
         accounts,
         categoryTree: categoryTree,
+        defaultAccountExplicitlySpecified:
+            SmartInputParser.hasExplicitAccountMention(trimmed),
       );
       if (parsed.isEmpty) {
         return _fallbackLocalParse(
@@ -1364,6 +1374,9 @@ class GeminiAiService {
       rawResponseBody,
       accounts,
       categoryTree: categoryTree,
+      defaultAccountExplicitlySpecified: transcript != null
+          ? SmartInputParser.hasExplicitAccountMention(transcript)
+          : true,
     );
     return (transcript: transcript, transactions: txs);
   }
@@ -1373,6 +1386,7 @@ class GeminiAiService {
     String rawResponseBody,
     List<Account> accounts, {
     Map<String, List<String>>? categoryTree,
+    bool? defaultAccountExplicitlySpecified,
   }) {
     final structuredJson = _extractStructuredJsonText(rawResponseBody);
     if (structuredJson == null) return const <GeminiParsedTransaction>[];
@@ -1398,6 +1412,7 @@ class GeminiAiService {
         item,
         accounts,
         categoryTree: categoryTree,
+        defaultAccountExplicitlySpecified: defaultAccountExplicitlySpecified,
       );
       if (parsed != null) {
         result.add(parsed);
@@ -1773,6 +1788,7 @@ class GeminiAiService {
     Map<String, dynamic> map,
     List<Account> accounts, {
     Map<String, List<String>>? categoryTree,
+    bool? defaultAccountExplicitlySpecified,
   }) {
     final rawAmount = map['amount'];
     final parsedAmount = rawAmount is num
@@ -1846,6 +1862,13 @@ class GeminiAiService {
             ? rawDate
             : null;
 
+    final rawExplicit = map['isAccountExplicitlySpecified'] ??
+        map['accountExplicitlySpecified'] ??
+        map['account_explicitly_specified'];
+    final isExplicit = rawExplicit is bool
+        ? rawExplicit
+        : (defaultAccountExplicitlySpecified ?? true);
+
     return GeminiParsedTransaction(
       type: type,
       amount: double.parse(amount.toStringAsFixed(2)),
@@ -1856,6 +1879,7 @@ class GeminiAiService {
       subCategory: subCategory,
       description: description,
       date: validDate,
+      isAccountExplicitlySpecified: isExplicit,
     );
   }
 
@@ -2064,6 +2088,7 @@ class GeminiAiService {
           toAccountId: parsed.toAccountId,
           category: parsed.category,
           description: parsed.description,
+          isAccountExplicitlySpecified: parsed.isAccountExplicitlySpecified,
         ),
       );
     }
@@ -2106,7 +2131,7 @@ $_accountSynonymsPromptRules
 Дополнительные правила:
 - Если во фразе несколько трат/доходов/переводов (например «Кофе 125 грн моно черная и такси 210 грн приват»), верни каждую операцию отдельным элементом массива transactions.
 - Для расходов подбирай раздел (category) и подраздел (subCategory) в первую очередь из дерева пользователя; если подходящего подраздела нет, предложи лаконичный новый подраздел на русском языке.
-- Выбирай accountId строго из списка доступных счетов. Если счет не указан явно, используй mono_black для UAH, cash_eur для EUR, whitebit_usdt для USDT.
+- Выбирай accountId строго из списка доступных счетов. Если счет не указан явно, используй mono_black для UAH, cash_eur для EUR, whitebit_usdt для USDT и укажи isAccountExplicitlySpecified: false. Если пользователь явно назвал карту/банк/наличные — укажи isAccountExplicitlySpecified: true.
 - Описание (description) пиши кратко на русском/украинском языке.
 - Валюта строго одна из: UAH, USD, EUR, USDT.
 - Тип строго один из: expense, income, transfer.
@@ -2150,6 +2175,9 @@ $_accountSynonymsPromptRules
                   'toAccountId': <String, dynamic>{'type': 'STRING'},
                   'description': <String, dynamic>{'type': 'STRING'},
                   'date': <String, dynamic>{'type': 'STRING'},
+                  'isAccountExplicitlySpecified': <String, dynamic>{
+                    'type': 'BOOLEAN',
+                  },
                 },
                 'required': <String>[
                   'amount',
