@@ -171,6 +171,7 @@ class GeminiAiService {
     StorageService? storageService,
     this.apiKeyProvider,
     String? initialModel,
+    this.retryDelays = defaultRetryDelays,
   })  : _client = httpClient ?? http.Client(),
         _storage = storageService {
     final storedModel = initialModel ?? _storage?.loadGeminiModel();
@@ -187,6 +188,15 @@ class GeminiAiService {
   final http.Client _client;
   final StorageService? _storage;
   final String Function()? apiKeyProvider;
+
+  /// Задержки между автоматическими повторами при временной перегрузке (`HTTP 503` / `HTTP 429`).
+  final List<Duration> retryDelays;
+
+  /// Стандартные паузы backoff: 2 ретрая через `800 мс` и `1600 мс`.
+  static const List<Duration> defaultRetryDelays = <Duration>[
+    Duration(milliseconds: 800),
+    Duration(milliseconds: 1600),
+  ];
 
   static const String modelName = 'gemini-3.8-flash';
 
@@ -383,12 +393,56 @@ class GeminiAiService {
         msg.contains('unsupported');
   }
 
-  /// Выполняет POST к `generateContent` для активной модели; если сервер вернул
-  /// HTTP 404 или HTTP 400 с ошибкой модели/модальности/схемы:
-  /// 1. При HTTP 404 сначала извлекает рекомендованную сервером модель (`use models/<name>`),
-  ///    кэширует её и мгновенно повторяет запрос.
-  /// 2. Иначе запрашивает `GET /v1beta/models`, выбирает лучшую безопасную мультимодальную
-  ///    модель линейки `gemini-3.*` / `gemini-2.*` без `-tts`/`-audio`/`-embedding`/`-imagen`/`-veo`.
+  static bool _isTransientOverloadStatus(int statusCode) {
+    return statusCode == 503 || statusCode == 429;
+  }
+
+  /// Выполняет POST к `generateContent` для указанной модели с авто-ретраем при `HTTP 503` / `HTTP 429`
+  /// (до 2 повторов с задержками `800 мс` и `1600 мс`).
+  Future<http.Response> _postWithTransientRetries({
+    required String model,
+    required String encodedBody,
+    required Map<String, String> headers,
+    required String apiKey,
+    required Duration timeout,
+  }) async {
+    var response = await _client
+        .post(
+          buildGenerateContentUri(model, apiKey: apiKey),
+          headers: headers,
+          body: encodedBody,
+        )
+        .timeout(timeout);
+
+    if (!_isTransientOverloadStatus(response.statusCode)) {
+      return response;
+    }
+
+    for (final delay in retryDelays) {
+      if (delay > Duration.zero) {
+        await Future<void>.delayed(delay);
+      }
+      response = await _client
+          .post(
+            buildGenerateContentUri(model, apiKey: apiKey),
+            headers: headers,
+            body: encodedBody,
+          )
+          .timeout(timeout);
+      if (!_isTransientOverloadStatus(response.statusCode)) {
+        return response;
+      }
+    }
+
+    return response;
+  }
+
+  /// Выполняет POST к `generateContent` для активной модели; устойчиво обрабатывает:
+  /// 1. Временную перегрузку (`HTTP 503` / `HTTP 429`): до 2 авто-ретраев (`800 мс`, `1600 мс`),
+  ///    а если основная модель всё ещё перегружена — временное переключение на следующую доступную
+  ///    мультимодальную модель из `GET /v1beta/models` (без перезаписи дефолтной модели пользователя).
+  /// 2. `HTTP 400` со схемой/моделью: повтор без `responseSchema` или подбор модели.
+  /// 3. `HTTP 404`: извлечение рекомендованной сервером модели (`use models/<name>`) или подбор через `/v1beta/models`.
   Future<({http.Response response, String model})> _postWithModelFallback({
     required Map<String, dynamic> body,
     required String apiKey,
@@ -404,15 +458,42 @@ class GeminiAiService {
         : _activeModel;
     _activeModel = currentModel;
 
-    var response = await _client
-        .post(
-          buildGenerateContentUri(currentModel, apiKey: apiKey),
-          headers: headers,
-          body: encodedBody,
-        )
-        .timeout(timeout);
+    var response = await _postWithTransientRetries(
+      model: currentModel,
+      encodedBody: encodedBody,
+      headers: headers,
+      apiKey: apiKey,
+      timeout: timeout,
+    );
 
     if (response.statusCode == 200) {
+      return (response: response, model: currentModel);
+    }
+
+    // При сохраняющейся перегрузке (HTTP 503 / HTTP 429) временно пробуем следующие доступные
+    // мультимодальные модели из /v1beta/models, НЕ перезаписывая дефолтную модель пользователя.
+    if (_isTransientOverloadStatus(response.statusCode)) {
+      final fallbackCandidates = await _discoverFallbackModels(
+        apiKey: apiKey,
+        excludeModels: <String>{currentModel},
+        timeout: timeout,
+      );
+      var attempts = 0;
+      for (final candidate in fallbackCandidates) {
+        if (attempts >= 3) break;
+        attempts++;
+        final fallbackResponse = await _client
+            .post(
+              buildGenerateContentUri(candidate, apiKey: apiKey),
+              headers: headers,
+              body: encodedBody,
+            )
+            .timeout(timeout);
+        if (fallbackResponse.statusCode == 200) {
+          return (response: fallbackResponse, model: candidate);
+        }
+        response = fallbackResponse;
+      }
       return (response: response, model: currentModel);
     }
 
@@ -494,6 +575,28 @@ class GeminiAiService {
     return (response: response, model: currentModel);
   }
 
+  /// Запрашивает `GET /v1beta/models?key=...` и возвращает отранжированный список
+  /// доступных мультимодальных моделей (без запрещённых токенов и исключённых моделей).
+  Future<List<String>> _discoverFallbackModels({
+    required String apiKey,
+    required Set<String> excludeModels,
+    required Duration timeout,
+  }) async {
+    try {
+      final res = await _client
+          .get(buildListModelsUri(apiKey))
+          .timeout(timeout);
+      if (res.statusCode != 200) return const <String>[];
+      final bodyText = utf8.decode(res.bodyBytes, allowMalformed: true);
+      return selectRankedAvailableModels(
+        bodyText,
+        excludeModels: excludeModels,
+      );
+    } catch (_) {
+      return const <String>[];
+    }
+  }
+
   /// Запрашивает `GET /v1beta/models?key=...` и выбирает лучшую доступную мультимодальную модель
   /// с поддержкой `generateContent` по приоритету, строго исключая специализированные модели.
   Future<String?> _discoverFallbackModel({
@@ -516,27 +619,27 @@ class GeminiAiService {
     }
   }
 
-  /// Выбирает оптимальную универсальную мультимодальную модель из ответа `GET /v1beta/models`.
+  /// Возвращает отранжированный список универсальных мультимодальных моделей из `GET /v1beta/models`.
   ///
   /// 1. Жёстко исключает специализированные модели (`tts`, `audio`, `native-audio`,
   ///    `embedding`, `imagen`, `veo`, `bisociative`, `aqa`).
-  /// 2. Сначала ищет **точное совпадение** по приоритетному списку
-  ///    (`gemini-3.8-flash` -> `gemini-3.8-pro` -> `gemini-3.5-flash` -> `gemini-3.0-flash` -> `gemini-2.5-flash` -> `gemini-2.0-flash`).
-  /// 3. Затем ищет безопасные префиксные варианты из приоритетного списка.
-  /// 4. Если модель не найдена в фиксированном списке, выбирает любую доступную
-  ///    `gemini-3.*` или `gemini-2.*` модель с поддержкой `generateContent`, отдавая предпочтение `-flash`.
-  static String? selectBestAvailableModel(
+  /// 2. Сначала добавляет **точные совпадения** из `fallbackModelPriority`.
+  /// 3. Затем — безопасные префиксные варианты из `fallbackModelPriority`.
+  /// 4. Затем — любые доступные `gemini-3.*` и `gemini-2.*` модели (отдавая предпочтение `-flash`).
+  static List<String> selectRankedAvailableModels(
     String rawModelsJson, {
-    String? excludeModel,
+    Set<String> excludeModels = const <String>{},
   }) {
     try {
       final decoded = jsonDecode(rawModelsJson);
-      if (decoded is! Map<String, dynamic>) return null;
+      if (decoded is! Map<String, dynamic>) return const <String>[];
       final rawModels = decoded['models'];
-      if (rawModels is! List<dynamic>) return null;
+      if (rawModels is! List<dynamic>) return const <String>[];
 
-      final normalizedExclude =
-          (excludeModel ?? '').replaceFirst(RegExp(r'^models/'), '').trim();
+      final normalizedExcludes = excludeModels
+          .map((m) => m.replaceFirst(RegExp(r'^models/'), '').trim())
+          .where((m) => m.isNotEmpty)
+          .toSet();
       final available = <String>[];
 
       for (final item in rawModels) {
@@ -549,35 +652,37 @@ class GeminiAiService {
         if (!supportsGenerate) continue;
         final shortName = rawName.replaceFirst(RegExp(r'^models/'), '').trim();
         if (shortName.isEmpty) continue;
-        // Жёсткий фильтр специализированных моделей (TTS, audio, embedding, imagen, veo, aqa).
         if (isSpecializedOrDisallowedModel(shortName)) continue;
-        available.add(shortName);
-      }
-
-      if (available.isEmpty) return null;
-
-      // 1. Сначала ищем ТОЧНОЕ совпадение по приоритетному списку (исключая упавшую).
-      for (final preferred in fallbackModelPriority) {
-        for (final candidate in available) {
-          if (candidate == normalizedExclude) continue;
-          if (candidate == preferred) {
-            return candidate;
-          }
+        if (!available.contains(shortName)) {
+          available.add(shortName);
         }
       }
 
-      // 2. Затем ищем безопасные префиксные варианты (без tts/audio и других спецтокенов).
-      for (final preferred in fallbackModelPriority) {
-        for (final candidate in available) {
-          if (candidate == normalizedExclude) continue;
-          if (candidate.startsWith('$preferred-')) {
-            return candidate;
-          }
+      if (available.isEmpty) return const <String>[];
+
+      final ranked = <String>[];
+      void addCandidate(String candidate) {
+        if (normalizedExcludes.contains(candidate)) return;
+        if (!ranked.contains(candidate)) {
+          ranked.add(candidate);
         }
       }
 
-      // 3. Динамический подбор для будущих версий: сначала gemini-3.* (-flash в приоритете),
-      //    затем gemini-2.* (-flash в приоритете), затем любая безопасная gemini-*.
+      // 1. Точные совпадения по приоритетному списку.
+      for (final preferred in fallbackModelPriority) {
+        for (final candidate in available) {
+          if (candidate == preferred) addCandidate(candidate);
+        }
+      }
+
+      // 2. Безопасные префиксные варианты.
+      for (final preferred in fallbackModelPriority) {
+        for (final candidate in available) {
+          if (candidate.startsWith('$preferred-')) addCandidate(candidate);
+        }
+      }
+
+      // 3. Динамический подбор: gemini-3.* (-flash), gemini-3.*, gemini-2.* (-flash), gemini-2.*, gemini-*.
       final dynamicMatchers = <bool Function(String)>[
         (c) => c.startsWith('gemini-3.') && c.contains('flash'),
         (c) => c.startsWith('gemini-3.'),
@@ -587,22 +692,54 @@ class GeminiAiService {
       ];
       for (final matches in dynamicMatchers) {
         for (final candidate in available) {
-          if (candidate == normalizedExclude) continue;
-          if (matches(candidate)) {
-            return candidate;
-          }
+          if (matches(candidate)) addCandidate(candidate);
         }
       }
 
-      // 4. Если других нет, возвращаем точное совпадение из приоритетных (даже если совпадала).
-      for (final preferred in fallbackModelPriority) {
-        if (available.contains(preferred)) return preferred;
-      }
-
-      return available.first;
+      return ranked;
     } catch (_) {
-      return null;
+      return const <String>[];
     }
+  }
+
+  /// Выбирает оптимальную универсальную мультимодальную модель из ответа `GET /v1beta/models`.
+  static String? selectBestAvailableModel(
+    String rawModelsJson, {
+    String? excludeModel,
+  }) {
+    final normalizedExclude =
+        (excludeModel ?? '').replaceFirst(RegExp(r'^models/'), '').trim();
+    final ranked = selectRankedAvailableModels(
+      rawModelsJson,
+      excludeModels: normalizedExclude.isEmpty
+          ? const <String>{}
+          : <String>{normalizedExclude},
+    );
+    if (ranked.isNotEmpty) {
+      return ranked.first;
+    }
+
+    // Если единственная доступная модель совпала с excludeModel, возвращаем её как последний шанс.
+    final fallbackAll = selectRankedAvailableModels(rawModelsJson);
+    if (fallbackAll.isNotEmpty) {
+      return fallbackAll.first;
+    }
+    return null;
+  }
+
+  /// Алиас для текстового умного ввода (`parseNaturalLanguageTransactions`).
+  Future<AiParseResult> parseNaturalInput(
+    String text,
+    List<Account> accounts, {
+    Map<String, List<String>>? categoryTree,
+    Duration timeout = const Duration(seconds: 15),
+  }) {
+    return parseNaturalLanguageTransactions(
+      text,
+      accounts,
+      categoryTree: categoryTree,
+      timeout: timeout,
+    );
   }
 
   /// Извлекает одну или несколько транзакций из текстовой фразы пользователя.

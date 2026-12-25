@@ -2250,5 +2250,261 @@ void main() {
         'gemini-3.8-flash',
       );
     });
+
+    test(
+        'при HTTP 503/429 выполняет до 2 ретраев (800 мс / 1600 мс) и временно переключается на резервную модель без перезаписи дефолтной (Vision, голос, текст)',
+        () async {
+      // Проверяем стандартные паузы backoff.
+      expect(
+        GeminiAiService.defaultRetryDelays,
+        const <Duration>[
+          Duration(milliseconds: 800),
+          Duration(milliseconds: 1600),
+        ],
+      );
+
+      final prefs = await SharedPreferences.getInstance();
+      final storage = StorageService(prefs);
+      await storage.saveGeminiApiKey('AIza-503-retry-key');
+      final accounts = StorageService.createDefaultState().accounts;
+      final fakeJpeg = Uint8List.fromList(<int>[0xFF, 0xD8, 0xFF, 0xE0, 1, 2]);
+
+      // Сценарий 1: временный HTTP 503 проходит со 2-го ретрая (3-й запрос) без вызова /v1beta/models.
+      var retryAttempt = 0;
+      final retryLog = <String>[];
+      final retryClient = MockClient((http.Request request) async {
+        retryLog.add('${request.method} ${request.url.path}');
+        retryAttempt++;
+        if (retryAttempt <= 2) {
+          return http.Response(
+            '{"error":{"code":503,"message":"This model is currently experiencing high demand. Spikes in demand are usually temporary."}}',
+            503,
+          );
+        }
+        final okBody = jsonEncode(<String, dynamic>{
+          'documentType': 'balance_screen',
+          'balanceSnapshot': <String, dynamic>{
+            'detectedBalance': 26927.05,
+            'balanceCurrency': 'UAH',
+            'balanceAccountId': 'mono_black',
+          },
+          'items': <dynamic>[],
+        });
+        return http.Response.bytes(
+          utf8.encode(
+            jsonEncode(<String, dynamic>{
+              'candidates': <Map<String, dynamic>>[
+                <String, dynamic>{
+                  'content': <String, dynamic>{
+                    'parts': <Map<String, dynamic>>[
+                      <String, dynamic>{'text': okBody},
+                    ],
+                  },
+                },
+              ],
+            }),
+          ),
+          200,
+          headers: const <String, String>{
+            'content-type': 'application/json; charset=utf-8',
+          },
+        );
+      });
+
+      final retryService = GeminiAiService(
+        httpClient: retryClient,
+        storageService: storage,
+        retryDelays: const <Duration>[
+          Duration(milliseconds: 1),
+          Duration(milliseconds: 1),
+        ],
+      );
+      addTearDown(retryService.dispose);
+
+      final retryRes = await retryService.analyzeReceiptOrStatement(
+        fakeJpeg,
+        'image/jpeg',
+        accounts,
+      );
+      expect(retryRes.usedGemini, isTrue);
+      expect(retryRes.usedModel, 'gemini-3.8-flash');
+      expect(retryRes.balanceSnapshot!.detectedBalance, 26927.05);
+      expect(
+        retryLog,
+        <String>[
+          'POST /v1beta/models/gemini-3.8-flash:generateContent',
+          'POST /v1beta/models/gemini-3.8-flash:generateContent',
+          'POST /v1beta/models/gemini-3.8-flash:generateContent',
+        ],
+      );
+
+      // Сценарий 2: основная модель стабильно отвечает 503/429 (все 3 попытки) ->
+      // сервис запрашивает /v1beta/models, фильтрует -tts/-audio, временно переключается на gemini-3.5-flash
+      // (если gemini-3.8-pro тоже перегружена) и НЕ перезаписывает дефолтную модель пользователя.
+      final fallbackLog = <String>[];
+      final fallbackClient = MockClient((http.Request request) async {
+        fallbackLog.add('${request.method} ${request.url.path}');
+        if (request.method == 'POST' &&
+            request.url.path.contains('models/gemini-3.8-flash:generateContent')) {
+          return http.Response(
+            '{"error":{"code":503,"message":"This model is currently experiencing high demand."}}',
+            503,
+          );
+        }
+        if (request.method == 'GET' && request.url.path == '/v1beta/models') {
+          return http.Response.bytes(
+            utf8.encode(
+              jsonEncode(<String, dynamic>{
+                'models': <Map<String, dynamic>>[
+                  <String, dynamic>{
+                    'name': 'models/gemini-3.8-flash-preview-tts',
+                    'supportedGenerationMethods': <String>['generateContent'],
+                  },
+                  <String, dynamic>{
+                    'name': 'models/gemini-3.8-flash-native-audio',
+                    'supportedGenerationMethods': <String>['generateContent'],
+                  },
+                  <String, dynamic>{
+                    'name': 'models/gemini-3.8-pro',
+                    'supportedGenerationMethods': <String>['generateContent'],
+                  },
+                  <String, dynamic>{
+                    'name': 'models/gemini-3.5-flash',
+                    'supportedGenerationMethods': <String>['generateContent'],
+                  },
+                ],
+              }),
+            ),
+            200,
+            headers: const <String, String>{
+              'content-type': 'application/json; charset=utf-8',
+            },
+          );
+        }
+        if (request.method == 'POST' &&
+            request.url.path.contains('models/gemini-3.8-pro:generateContent')) {
+          return http.Response(
+            '{"error":{"code":429,"message":"Resource exhausted"}}',
+            429,
+          );
+        }
+        if (request.method == 'POST' &&
+            request.url.path.contains('models/gemini-3.5-flash:generateContent')) {
+          final isAudio = request.body.contains('audio/mp4');
+          final isImage = request.body.contains('image/jpeg');
+          final payload = isImage
+              ? jsonEncode(<String, dynamic>{
+                  'documentType': 'balance_screen',
+                  'balanceSnapshot': <String, dynamic>{
+                    'detectedBalance': 15400.0,
+                    'balanceCurrency': 'UAH',
+                    'balanceAccountId': 'privat_payout',
+                  },
+                  'items': <dynamic>[],
+                })
+              : isAudio
+                  ? jsonEncode(<String, dynamic>{
+                      'transcript': 'Кофе 120 грн моно черная',
+                      'transactions': <Map<String, dynamic>>[
+                        <String, dynamic>{
+                          'amount': 120,
+                          'currency': 'UAH',
+                          'type': 'expense',
+                          'category': 'Кафе и рестораны',
+                          'accountId': 'mono_black',
+                          'description': 'Кофе',
+                        },
+                      ],
+                    })
+                  : jsonEncode(<String, dynamic>{
+                      'transactions': <Map<String, dynamic>>[
+                        <String, dynamic>{
+                          'amount': 350,
+                          'currency': 'UAH',
+                          'type': 'expense',
+                          'category': 'Продукты',
+                          'accountId': 'privat_payout',
+                          'description': 'Продукты',
+                        },
+                      ],
+                    });
+          return http.Response.bytes(
+            utf8.encode(
+              jsonEncode(<String, dynamic>{
+                'candidates': <Map<String, dynamic>>[
+                  <String, dynamic>{
+                    'content': <String, dynamic>{
+                      'parts': <Map<String, dynamic>>[
+                        <String, dynamic>{'text': payload},
+                      ],
+                    },
+                  },
+                ],
+              }),
+            ),
+            200,
+            headers: const <String, String>{
+              'content-type': 'application/json; charset=utf-8',
+            },
+          );
+        }
+        return http.Response('Unexpected ${request.url}', 500);
+      });
+
+      final fallbackService = GeminiAiService(
+        httpClient: fallbackClient,
+        storageService: storage,
+        retryDelays: const <Duration>[
+          Duration(milliseconds: 1),
+          Duration(milliseconds: 1),
+        ],
+      );
+      addTearDown(fallbackService.dispose);
+
+      // 2a. Vision (чеки и скрины)
+      final visionRes = await fallbackService.analyzeReceiptOrStatement(
+        fakeJpeg,
+        'image/jpeg',
+        accounts,
+      );
+      expect(visionRes.usedGemini, isTrue);
+      expect(visionRes.usedModel, 'gemini-3.5-flash');
+      expect(visionRes.balanceSnapshot!.detectedBalance, 15400.0);
+      // Основная модель пользователя НЕ перезаписана навсегда!
+      expect(fallbackService.activeModel, 'gemini-3.8-flash');
+      expect(storage.loadGeminiModel(), 'gemini-3.8-flash');
+      expect(
+        fallbackLog,
+        <String>[
+          'POST /v1beta/models/gemini-3.8-flash:generateContent',
+          'POST /v1beta/models/gemini-3.8-flash:generateContent',
+          'POST /v1beta/models/gemini-3.8-flash:generateContent',
+          'GET /v1beta/models',
+          'POST /v1beta/models/gemini-3.8-pro:generateContent',
+          'POST /v1beta/models/gemini-3.5-flash:generateContent',
+        ],
+      );
+
+      // 2b. Голосовой AI-ввод (parseVoiceAudio)
+      final voiceRes = await fallbackService.parseVoiceAudio(
+        Uint8List.fromList(<int>[1, 2, 3, 4]),
+        'audio/mp4',
+        accounts,
+      );
+      expect(voiceRes.usedGemini, isTrue);
+      expect(voiceRes.usedModel, 'gemini-3.5-flash');
+      expect(voiceRes.transactions.first.amount, 120.0);
+      expect(fallbackService.activeModel, 'gemini-3.8-flash');
+
+      // 2c. Текстовый умный ввод (parseNaturalInput)
+      final textRes = await fallbackService.parseNaturalInput(
+        'Продукты 350 грн приват выплат',
+        accounts,
+      );
+      expect(textRes.usedGemini, isTrue);
+      expect(textRes.usedModel, 'gemini-3.5-flash');
+      expect(textRes.transactions.first.amount, 350.0);
+      expect(fallbackService.activeModel, 'gemini-3.8-flash');
+    });
   });
 }
