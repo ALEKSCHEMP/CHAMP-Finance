@@ -1065,7 +1065,7 @@ void main() {
     await tester.tap(find.byKey(const ValueKey<String>('open_upload_400')));
     await tester.pumpAndSettle();
 
-    await tester.tap(find.text('Загрузить чек / скрин выписки'));
+    await tester.tap(find.text('Загрузить чеки / скрины выписок'));
     await tester.pumpAndSettle();
 
     expect(fakeNormalizer.calls, 1);
@@ -1075,6 +1075,280 @@ void main() {
       find.text('Gemini Vision (HTTP 400): API key not valid'),
       findsOneWidget,
     );
+  });
+
+  testWidgets(
+      'ReceiptScannerDialog: пакетная загрузка 3 скриншотов, докидывание фото, дедупликация, группировка балансов и предупреждение об ошибке без overflow на 375x812',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    final prefs = await SharedPreferences.getInstance();
+    final storage = StorageService(prefs);
+    await storage.saveGeminiApiKey('AIza-test-batch-vision');
+
+    var visionCallIndex = 0;
+    final mockClient = MockClient((http.Request request) async {
+      visionCallIndex++;
+      // Вызов 1: Monobank скрин 1 (Сільпо 420 + Кофе 95, остаток mono_black 27347.55)
+      // Вызов 2: Monobank скрин 2 (перекрытие Сільпо 420 + Uklon 215, более свежий остаток mono_black 26927.05)
+      // Вызов 3: битый файл -> HTTP 400 (не должен прерывать пачку)
+      // Вызов 4 (по кнопке «+ Добавить ещё фото»): Приват24 (АТБ 310, остаток privat_payout 14850.00)
+      if (visionCallIndex == 3) {
+        return http.Response.bytes(
+          utf8.encode(
+            jsonEncode(<String, dynamic>{
+              'error': <String, dynamic>{
+                'code': 400,
+                'message': 'Corrupted screenshot bytes',
+              },
+            }),
+          ),
+          400,
+          headers: const <String, String>{
+            'content-type': 'application/json; charset=utf-8',
+          },
+        );
+      }
+
+      late final Map<String, dynamic> payload;
+      if (visionCallIndex == 1) {
+        payload = <String, dynamic>{
+          'documentType': 'bank_statement',
+          'balanceSnapshot': <String, dynamic>{
+            'detectedBalance': 27347.55,
+            'balanceCurrency': 'UAH',
+            'balanceAccountId': 'mono_black',
+          },
+          'items': <Map<String, dynamic>>[
+            <String, dynamic>{
+              'type': 'expense',
+              'amount': 420.0,
+              'currency': 'UAH',
+              'accountId': 'mono_black',
+              'category': 'Продукты',
+              'subCategory': 'Мясо и птица',
+              'description': 'Сільпо',
+              'date': '2026-12-25',
+            },
+            <String, dynamic>{
+              'type': 'expense',
+              'amount': 95.0,
+              'currency': 'UAH',
+              'accountId': 'mono_black',
+              'category': 'Кафе и рестораны',
+              'subCategory': 'Кофейня',
+              'description': 'Aroma Kava',
+              'date': '2026-12-25',
+            },
+          ],
+        };
+      } else if (visionCallIndex == 2) {
+        payload = <String, dynamic>{
+          'documentType': 'bank_statement',
+          'balanceSnapshot': <String, dynamic>{
+            'detectedBalance': 26927.05,
+            'balanceCurrency': 'UAH',
+            'balanceAccountId': 'mono_black',
+          },
+          'items': <Map<String, dynamic>>[
+            <String, dynamic>{
+              'type': 'expense',
+              'amount': 420.0,
+              'currency': 'UAH',
+              'accountId': 'mono_black',
+              'category': 'Продукты',
+              'subCategory': 'Мясо и птица',
+              'description': 'сільпо!',
+              'date': '2026-12-25',
+            },
+            <String, dynamic>{
+              'type': 'expense',
+              'amount': 215.0,
+              'currency': 'UAH',
+              'accountId': 'mono_black',
+              'category': 'Транспорт и такси',
+              'subCategory': 'Такси',
+              'description': 'Uklon',
+              'date': '2026-12-25',
+            },
+          ],
+        };
+      } else {
+        payload = <String, dynamic>{
+          'documentType': 'bank_statement',
+          'balanceSnapshot': <String, dynamic>{
+            'detectedBalance': 14850.00,
+            'balanceCurrency': 'UAH',
+            'balanceAccountId': 'privat_payout',
+          },
+          'items': <Map<String, dynamic>>[
+            <String, dynamic>{
+              'type': 'expense',
+              'amount': 310.0,
+              'currency': 'UAH',
+              'accountId': 'privat_payout',
+              'category': 'Продукты',
+              'subCategory': 'Молочные продукты',
+              'description': 'АТБ',
+              'date': '2026-12-25',
+            },
+          ],
+        };
+      }
+
+      return http.Response.bytes(
+        utf8.encode(
+          jsonEncode(<String, dynamic>{
+            'candidates': <Map<String, dynamic>>[
+              <String, dynamic>{
+                'content': <String, dynamic>{
+                  'parts': <Map<String, dynamic>>[
+                    <String, dynamic>{'text': jsonEncode(payload)},
+                  ],
+                },
+              },
+            ],
+          }),
+        ),
+        200,
+        headers: const <String, String>{
+          'content-type': 'application/json; charset=utf-8',
+        },
+      );
+    });
+
+    final geminiService = GeminiAiService(
+      httpClient: mockClient,
+      storageService: storage,
+    );
+    addTearDown(geminiService.dispose);
+
+    final fakeNormalizer = _FakeImageNormalizerBridge();
+    var pickerRound = 0;
+    ReceiptScanResult? batchResult;
+
+    tester.view.physicalSize = const Size(375, 812);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          storageServiceProvider.overrideWithValue(storage),
+          geminiAiServiceProvider.overrideWithValue(geminiService),
+          imageNormalizerBridgeProvider.overrideWithValue(fakeNormalizer),
+        ],
+        child: MaterialApp(
+          theme: ChampTheme.oledDark,
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => ElevatedButton(
+                key: const ValueKey<String>('open_batch_vision'),
+                onPressed: () async {
+                  batchResult = await ReceiptScannerDialog.show(
+                    context,
+                    onOpenAiSettings: () {},
+                    multiImagePickerOverride: () async {
+                      pickerRound++;
+                      if (pickerRound == 1) {
+                        return <VisionPickedFileData>[
+                          (
+                            bytes: Uint8List.fromList(<int>[1, 2, 3]),
+                            name: 'mono_screen_1.png',
+                            mimeType: 'image/png',
+                          ),
+                          (
+                            bytes: Uint8List.fromList(<int>[4, 5, 6]),
+                            name: 'mono_screen_2.png',
+                            mimeType: 'image/png',
+                          ),
+                          (
+                            bytes: Uint8List.fromList(<int>[7, 8, 9]),
+                            name: 'broken_3.heic',
+                            mimeType: 'image/heic',
+                          ),
+                        ];
+                      }
+                      return <VisionPickedFileData>[
+                        (
+                          bytes: Uint8List.fromList(<int>[10, 11, 12]),
+                          name: 'privat_screen_4.jpg',
+                          mimeType: 'image/jpeg',
+                        ),
+                      ];
+                    },
+                  );
+                },
+                child: const Text('Пакет'),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const ValueKey<String>('open_batch_vision')));
+    await tester.pumpAndSettle();
+
+    // 1. Запускаем пакетную загрузку 3 скриншотов
+    await tester.tap(find.text('Загрузить чеки / скрины выписок'));
+    await tester.pumpAndSettle();
+
+    expect(fakeNormalizer.calls, 3);
+    expect(find.byKey(const ValueKey<String>('vision_thumbnails_strip')),
+        findsOneWidget);
+    expect(find.text('Выбрано файлов: 3'), findsOneWidget);
+    expect(find.text('Убрано дублей: 1'), findsOneWidget);
+    expect(find.byKey(const ValueKey<String>('vision_batch_warnings_box')),
+        findsOneWidget);
+    expect(find.textContaining('broken_3.heic'), findsOneWidget);
+
+    // 2. Докидываем ещё 1 скриншот Приват24 через «+ Добавить ещё фото»
+    final addMoreBtn =
+        find.byKey(const ValueKey<String>('vision_add_more_photos_button'));
+    expect(addMoreBtn, findsOneWidget);
+    await tester.ensureVisible(addMoreBtn);
+    await tester.tap(addMoreBtn);
+    await tester.pumpAndSettle();
+
+    expect(fakeNormalizer.calls, 4);
+    expect(find.text('Выбрано файлов: 4'), findsOneWidget);
+
+    // На превью видны оба сгруппированных баланса: последний mono_black (26 927.05) и privat_payout (14 850.00).
+    expect(
+      find.byKey(const ValueKey<String>('vision_balance_snapshot_card')),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(
+        const ValueKey<String>('vision_balance_snapshot_card_privat_payout'),
+      ),
+      findsOneWidget,
+    );
+
+    // 3. Применяем все 2 баланса + все 4 уникальные операции в 1 клик.
+    final combinedApplyBtn = find.text('Обновить балансы (2) + добавить (4)');
+    expect(combinedApplyBtn, findsOneWidget);
+    await tester.ensureVisible(combinedApplyBtn);
+    await tester.tap(combinedApplyBtn);
+    await tester.pumpAndSettle();
+
+    expect(batchResult, isNotNull);
+    expect(batchResult!.transactions.length, 4);
+    expect(batchResult!.effectiveBalanceSnapshots.length, 2);
+    final byAcc = <String, double>{
+      for (final s in batchResult!.effectiveBalanceSnapshots)
+        s.balanceAccountId: s.detectedBalance,
+    };
+    expect(byAcc['mono_black'], 26927.05);
+    expect(byAcc['privat_payout'], 14850.00);
+    // Поскольку транзакции относятся к разным банкам (mono_black и privat_payout),
+    // selectedAccountId не принуждает перезаписать всё на один счёт.
+    expect(batchResult!.selectedAccountId, isNull);
+    expect(tester.takeException(), isNull);
   });
 }
 

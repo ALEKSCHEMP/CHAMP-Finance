@@ -12,7 +12,14 @@ import '../../models/models.dart';
 import '../../services/champ_state_provider.dart';
 import '../../services/gemini_ai_service.dart';
 
-/// Результат работы диалога анализа чеков, скриншотов выписок и баланса счёта.
+/// Тип элемента, возвращаемого тестовым/кастомным перехватчиком выбора файла.
+typedef VisionPickedFileData = ({
+  Uint8List bytes,
+  String name,
+  String? mimeType,
+});
+
+/// Результат работы диалога пакетного анализа чеков, скриншотов выписок и балансов счетов.
 class ReceiptScanResult {
   const ReceiptScanResult({
     required this.transactions,
@@ -21,19 +28,69 @@ class ReceiptScanResult {
     required this.documentKind,
     this.selectedAccountId,
     this.appliedBalanceSnapshot,
+    this.appliedBalanceSnapshots = const <DetectedBalanceSnapshot>[],
   });
 
   final List<GeminiParsedTransaction> transactions;
   final bool usedGeminiVision;
   final String statusMessage;
   final ReceiptDocumentKind documentKind;
+
+  /// Общий счёт списания (если все операции по одной карте или пользователь выбрал его вручную).
   final String? selectedAccountId;
 
-  /// Заполняется, если пользователь применил обновление остатка кошелька по скриншоту.
+  /// Первый применённый снимок баланса (сохранено для обратной совместимости).
   final DetectedBalanceSnapshot? appliedBalanceSnapshot;
 
+  /// Все применённые снимки балансов по разным картам из пачки скриншотов.
+  final List<DetectedBalanceSnapshot> appliedBalanceSnapshots;
+
+  /// Полный список всех применённых снимков балансов (учитывает оба поля).
+  List<DetectedBalanceSnapshot> get effectiveBalanceSnapshots {
+    if (appliedBalanceSnapshots.isNotEmpty) return appliedBalanceSnapshots;
+    if (appliedBalanceSnapshot != null) {
+      return <DetectedBalanceSnapshot>[appliedBalanceSnapshot!];
+    }
+    return const <DetectedBalanceSnapshot>[];
+  }
+
   bool get hasChanges =>
-      transactions.isNotEmpty || appliedBalanceSnapshot != null;
+      transactions.isNotEmpty || effectiveBalanceSnapshots.isNotEmpty;
+}
+
+/// Статус обработки отдельного файла в пачке.
+enum _PickedFileStatus {
+  pending,
+  processing,
+  done,
+  error,
+}
+
+/// Файл, выбранный пользователем для пакетного анализа CHAMP Vision.
+class _PickedVisionFile {
+  _PickedVisionFile({
+    required this.name,
+    required this.bytes,
+    this.mimeType,
+  });
+
+  final String name;
+  Uint8List bytes;
+  final String? mimeType;
+  _PickedFileStatus status = _PickedFileStatus.pending;
+  String? warning;
+}
+
+/// Редактируемая карточка обнаруженного остатка по конкретному счёту.
+class _BalanceDraftEntry {
+  _BalanceDraftEntry({
+    required this.snapshot,
+    required this.selectedAccountId,
+  });
+
+  DetectedBalanceSnapshot snapshot;
+  String selectedAccountId;
+  bool applied = false;
 }
 
 /// Внутренняя редактируемая строка предпросмотра распознанной позиции.
@@ -41,6 +98,7 @@ class _DraftExpenseRow {
   _DraftExpenseRow({
     required this.id,
     required this.currency,
+    required this.accountId,
     required this.category,
     required String? subCategory,
     required String title,
@@ -53,6 +111,7 @@ class _DraftExpenseRow {
 
   final int id;
   final ChampCurrency currency;
+  String accountId;
   String category;
   final TextEditingController titleCtrl;
   final TextEditingController amountCtrl;
@@ -62,6 +121,22 @@ class _DraftExpenseRow {
   double get parsedAmount =>
       double.tryParse(amountCtrl.text.trim().replaceAll(',', '.')) ?? 0.0;
 
+  GeminiParsedTransaction toParsedTransaction({String? overrideAccountId}) {
+    final sub = subCategoryCtrl.text.trim();
+    final title = titleCtrl.text.trim();
+    final date = dateCtrl.text.trim();
+    return GeminiParsedTransaction(
+      type: TransactionType.expense,
+      amount: double.parse(parsedAmount.toStringAsFixed(2)),
+      currency: currency,
+      accountId: overrideAccountId ?? accountId,
+      category: category,
+      subCategory: sub.isEmpty ? null : sub,
+      description: title.isEmpty ? category : title,
+      date: RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(date) ? date : null,
+    );
+  }
+
   void dispose() {
     titleCtrl.dispose();
     amountCtrl.dispose();
@@ -70,12 +145,14 @@ class _DraftExpenseRow {
   }
 }
 
-/// Монохромный диалог анализа чеков, выписок и баланса счёта (`CHAMP VISION // ЧЕКИ, ВЫПИСКИ И БАЛАНС`).
+/// Монохромный диалог пакетного анализа чеков, выписок и балансов (`CHAMP VISION // ЧЕКИ И ВЫПИСКИ`).
 ///
-/// Этап 1: выбор фото чека или скриншота банка (`file_selector`, поддержка iOS PWA / macOS / Android)
-///         + анализ через Gemini 2.5 Flash Vision с определением `balanceSnapshot` и транзакций.
-/// Этап 2: блок «ОБНАРУЖЕН ОСТАТОК ПО СЧЁТУ» с обновлением баланса кошелька в 1 клик
-///         и/или список предпросмотра распознанных расходов с редактированием разделов/подразделов.
+/// Этап 1: мультивыбор 1..N фото чеков или скриншотов банка (`openFiles`),
+///         нормализация каждого файла через HTML5 Canvas JPEG (<= 1600 px, q=0.88),
+///         анализ через Gemini 3.8 Flash Vision с прогресс-баром и отменой.
+/// Этап 2: лента миниатюр, кнопка «+ Добавить ещё фото», предупреждения по проблемным файлам,
+///         сгруппированные по картам блоки «ОБНАРУЖЕН ОСТАТОК ПО СЧЁТУ» и единый дедуплицированный
+///         список распознанных операций.
 class ReceiptScannerDialog extends ConsumerStatefulWidget {
   const ReceiptScannerDialog({
     super.key,
@@ -83,6 +160,7 @@ class ReceiptScannerDialog extends ConsumerStatefulWidget {
     this.initialAccountId,
     this.initialPreviewResult,
     this.imagePickerOverride,
+    this.multiImagePickerOverride,
   });
 
   final VoidCallback onOpenAiSettings;
@@ -91,17 +169,19 @@ class ReceiptScannerDialog extends ConsumerStatefulWidget {
   /// Опциональный предзагруженный результат анализа (удобно для прямого предпросмотра и тестов).
   final AiParseResult? initialPreviewResult;
 
-  /// Опциональный перехватчик выбора файла (для тестирования загрузки и нормализации).
-  final Future<({Uint8List bytes, String name, String? mimeType})?> Function()?
-      imagePickerOverride;
+  /// Опциональный перехватчик выбора 1 файла (обратная совместимость тестов).
+  final Future<VisionPickedFileData?> Function()? imagePickerOverride;
+
+  /// Опциональный перехватчик мультивыбора 1..N файлов (для тестирования пачек).
+  final Future<List<VisionPickedFileData>> Function()? multiImagePickerOverride;
 
   static Future<ReceiptScanResult?> show(
     BuildContext context, {
     required VoidCallback onOpenAiSettings,
     String? initialAccountId,
     AiParseResult? initialPreviewResult,
-    Future<({Uint8List bytes, String name, String? mimeType})?> Function()?
-        imagePickerOverride,
+    Future<VisionPickedFileData?> Function()? imagePickerOverride,
+    Future<List<VisionPickedFileData>> Function()? multiImagePickerOverride,
   }) {
     return showDialog<ReceiptScanResult>(
       context: context,
@@ -111,6 +191,7 @@ class ReceiptScannerDialog extends ConsumerStatefulWidget {
         initialAccountId: initialAccountId,
         initialPreviewResult: initialPreviewResult,
         imagePickerOverride: imagePickerOverride,
+        multiImagePickerOverride: multiImagePickerOverride,
       ),
     );
   }
@@ -126,22 +207,30 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
   Uint8List? _selectedBytes;
   String? _selectedFileName;
   bool _isScanning = false;
+  bool _batchCancelled = false;
+  int _batchCurrentIndex = 0;
+  int _batchTotalCount = 0;
+
   bool _usedGemini = false;
   ReceiptDocumentKind _documentKind = ReceiptDocumentKind.unknown;
   String _status =
-      'Загрузите фото чека, скрин выписки или экрана баланса банка';
+      'Выберите один или несколько чеков, скринов выписок или экранов баланса';
   Timer? _demoPhaseTimer;
   Timer? _demoFinishTimer;
+
+  // Выбранные файлы текущей пачки (для миниатюр и счётчика)
+  final List<_PickedVisionFile> _pickedFiles = <_PickedVisionFile>[];
+  final List<String> _batchWarnings = <String>[];
+  int _duplicatesRemoved = 0;
 
   // Данные этапа предпросмотра
   final List<_DraftExpenseRow> _draftRows = <_DraftExpenseRow>[];
   late String _selectedAccountId;
+  bool _userChangedBatchAccount = false;
   int _rowSeq = 0;
 
-  // Обнаруженный снимок остатка по счёту (`Залишок` / `Баланс`)
-  DetectedBalanceSnapshot? _balanceSnapshot;
-  late String _balanceAccountId;
-  bool _balanceApplied = false;
+  // Сгруппированные по картам снимки остатков (`Залишок` / `Баланс`)
+  final List<_BalanceDraftEntry> _balanceEntries = <_BalanceDraftEntry>[];
 
   static const XTypeGroup _imageTypeGroup = XTypeGroup(
     label: 'Фото чеков и скриншоты банка',
@@ -165,7 +254,6 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
     final defaultAccId = widget.initialAccountId ??
         (accounts.isNotEmpty ? accounts.first.id : 'mono_black');
     _selectedAccountId = defaultAccId;
-    _balanceAccountId = defaultAccId;
 
     final initial = widget.initialPreviewResult;
     if (initial != null && initial.hasAnyResult) {
@@ -173,13 +261,19 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
         items: initial.transactions,
         usedGemini: initial.usedGemini,
         kind: initial.documentKind,
-        balanceSnapshot: initial.balanceSnapshot,
+        balanceSnapshots: initial.balanceSnapshot != null
+            ? <String, DetectedBalanceSnapshot>{
+                initial.balanceSnapshot!.balanceAccountId:
+                    initial.balanceSnapshot!,
+              }
+            : const <String, DetectedBalanceSnapshot>{},
       );
     }
   }
 
   @override
   void dispose() {
+    _batchCancelled = true;
     _demoPhaseTimer?.cancel();
     _demoFinishTimer?.cancel();
     _clearDraftRows();
@@ -205,13 +299,22 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
     return 'image/jpeg';
   }
 
+  String _resolveValidAccountId(String candidateId, List<Account> accounts) {
+    if (accounts.any((a) => a.id == candidateId)) return candidateId;
+    if (accounts.isNotEmpty) return accounts.first.id;
+    return _selectedAccountId;
+  }
+
   void _populatePreviewData({
     required List<GeminiParsedTransaction> items,
     required bool usedGemini,
     required ReceiptDocumentKind kind,
-    DetectedBalanceSnapshot? balanceSnapshot,
+    required Map<String, DetectedBalanceSnapshot> balanceSnapshots,
+    List<String> warnings = const <String>[],
+    int duplicatesRemoved = 0,
   }) {
     _clearDraftRows();
+    final accounts = ref.read(champStateProvider).accounts;
     final today = MoneyFormatter.formatIsoDate(DateTime.now());
     for (final tx in items) {
       _rowSeq++;
@@ -219,6 +322,7 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
         _DraftExpenseRow(
           id: _rowSeq,
           currency: tx.currency,
+          accountId: _resolveValidAccountId(tx.accountId, accounts),
           category: tx.category,
           subCategory: tx.subCategory,
           title: tx.description,
@@ -228,119 +332,234 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
       );
     }
 
-    final accounts = ref.read(champStateProvider).accounts;
-    // Если операции указывают на распознанный счёт, подставляем его по умолчанию.
+    // Если все операции указывают на один распознанный счёт, подставляем его по умолчанию.
     if (widget.initialAccountId == null && items.isNotEmpty) {
       final candidateId = items.first.accountId;
       if (accounts.any((a) => a.id == candidateId)) {
         _selectedAccountId = candidateId;
       }
     }
+    _userChangedBatchAccount = false;
 
-    _balanceSnapshot = balanceSnapshot;
-    _balanceApplied = false;
-    if (balanceSnapshot != null) {
-      if (accounts.any((a) => a.id == balanceSnapshot.balanceAccountId)) {
-        _balanceAccountId = balanceSnapshot.balanceAccountId;
-      } else if (accounts.isNotEmpty) {
-        _balanceAccountId = accounts.first.id;
-      }
+    _balanceEntries.clear();
+    for (final snap in balanceSnapshots.values) {
+      _balanceEntries.add(
+        _BalanceDraftEntry(
+          snapshot: snap,
+          selectedAccountId:
+              _resolveValidAccountId(snap.balanceAccountId, accounts),
+        ),
+      );
     }
 
+    _batchWarnings
+      ..clear()
+      ..addAll(warnings);
+    _duplicatesRemoved = duplicatesRemoved;
     _isScanning = false;
     _usedGemini = usedGemini;
     _documentKind = kind;
   }
 
-  void _enterPreviewMode({
-    required List<GeminiParsedTransaction> items,
-    required bool usedGemini,
-    required ReceiptDocumentKind kind,
-    DetectedBalanceSnapshot? balanceSnapshot,
-  }) {
+  Future<List<VisionPickedFileData>> _selectImagesFromPicker() async {
+    if (widget.multiImagePickerOverride != null) {
+      return widget.multiImagePickerOverride!();
+    }
+    if (widget.imagePickerOverride != null) {
+      final single = await widget.imagePickerOverride!();
+      return single != null
+          ? <VisionPickedFileData>[single]
+          : const <VisionPickedFileData>[];
+    }
+    final files = await openFiles(
+      acceptedTypeGroups: const <XTypeGroup>[_imageTypeGroup],
+    );
+    final result = <VisionPickedFileData>[];
+    for (final file in files) {
+      final bytes = await file.readAsBytes();
+      result.add((bytes: bytes, name: file.name, mimeType: file.mimeType));
+    }
+    return result;
+  }
+
+  void _cancelBatchProcessing() {
+    if (!_isScanning) return;
     setState(() {
-      _populatePreviewData(
-        items: items,
-        usedGemini: usedGemini,
-        kind: kind,
-        balanceSnapshot: balanceSnapshot,
-      );
+      _batchCancelled = true;
+      _status = 'Отмена пакетного анализа...';
     });
   }
 
-  Future<void> _pickAndScanRealImage() async {
-    Uint8List rawBytes;
-    String fileName;
-    String? providedMime;
+  Future<void> _pickAndScanImages({bool appendToCurrent = false}) async {
+    final picked = await _selectImagesFromPicker();
+    if (picked.isEmpty || !mounted) return;
 
-    if (widget.imagePickerOverride != null) {
-      final picked = await widget.imagePickerOverride!();
-      if (picked == null || !mounted) return;
-      rawBytes = picked.bytes;
-      fileName = picked.name;
-      providedMime = picked.mimeType;
-    } else {
-      final file = await openFile(
-        acceptedTypeGroups: const <XTypeGroup>[_imageTypeGroup],
-      );
-      if (file == null || !mounted) return;
-      rawBytes = await file.readAsBytes();
-      if (!mounted) return;
-      fileName = file.name;
-      providedMime = file.mimeType;
-    }
+    // Снимаем текущие отредактированные данные, если докидываем фото к уже открытой пачке.
+    final existingTransactions = appendToCurrent
+        ? _draftRows
+            .where((r) => r.parsedAmount > 0)
+            .map((r) => r.toParsedTransaction())
+            .toList()
+        : const <GeminiParsedTransaction>[];
+    final existingBalances = appendToCurrent
+        ? <String, DetectedBalanceSnapshot>{
+            for (final entry in _balanceEntries)
+              entry.selectedAccountId: entry.snapshot,
+          }
+        : const <String, DetectedBalanceSnapshot>{};
+    final priorAppliedAccountIds = appendToCurrent
+        ? _balanceEntries
+            .where((e) => e.applied)
+            .map((e) => e.selectedAccountId)
+            .toSet()
+        : <String>{};
+    final priorWarnings =
+        appendToCurrent ? List<String>.from(_batchWarnings) : <String>[];
+    final priorDuplicates = appendToCurrent ? _duplicatesRemoved : 0;
 
-    final rawMimeType = _detectMimeType(fileName, providedMime);
+    final newPickedItems = picked
+        .map(
+          (f) => _PickedVisionFile(
+            name: f.name,
+            bytes: f.bytes,
+            mimeType: f.mimeType,
+          ),
+        )
+        .toList();
+
     setState(() {
-      _selectedBytes = rawBytes;
-      _selectedFileName = fileName;
+      if (!appendToCurrent) {
+        _pickedFiles.clear();
+        _clearDraftRows();
+        _balanceEntries.clear();
+        _batchWarnings.clear();
+        _duplicatesRemoved = 0;
+      }
+      _pickedFiles.addAll(newPickedItems);
+      _selectedBytes = newPickedItems.first.bytes;
+      _selectedFileName = newPickedItems.first.name;
       _isScanning = true;
-      _status = 'Оптимизация изображения (JPEG ≤ 1600 px)...';
+      _batchCancelled = false;
+      _batchCurrentIndex = 0;
+      _batchTotalCount = newPickedItems.length;
+      _status = newPickedItems.length > 1
+          ? 'Анализирую файл 1 из ${newPickedItems.length}...'
+          : 'Оптимизация изображения (JPEG ≤ 1600 px)...';
     });
     _scanController.repeat(reverse: true);
 
-    // Принудительно перекодируем iPhone HEIC / тяжёлый PNG / WEBP в чистый JPEG <= 1600px.
-    final normalized = await ref
-        .read(imageNormalizerBridgeProvider)
-        .normalizeToJpeg(
-          rawBytes,
-          rawMimeType,
-          maxSide: 1600,
-          quality: 0.88,
-        );
-    if (!mounted) return;
-
-    setState(() {
-      _selectedBytes = normalized.bytes;
-      _status = 'Gemini 3.8 Flash анализирует чек, выписку и остаток счёта...';
-    });
-
     final appState = ref.read(champStateProvider);
     final gemini = ref.read(geminiAiServiceProvider);
-    final result = await gemini.analyzeReceiptOrStatement(
-      normalized.bytes,
-      normalized.mimeType,
-      appState.accounts,
-      categoryTree: appState.expenseCategories,
-    );
+    final normalizer = ref.read(imageNormalizerBridgeProvider);
+    final outcomes = <VisionBatchFileOutcome>[];
+
+    for (var i = 0; i < newPickedItems.length; i++) {
+      if (_batchCancelled || !mounted) break;
+      final item = newPickedItems[i];
+      final rawMimeType = _detectMimeType(item.name, item.mimeType);
+
+      setState(() {
+        item.status = _PickedFileStatus.processing;
+        _batchCurrentIndex = i + 1;
+        _selectedBytes = item.bytes;
+        _selectedFileName = item.name;
+        _status = newPickedItems.length > 1
+            ? 'Анализирую файл ${i + 1} из ${newPickedItems.length}...'
+            : 'Оптимизация изображения (JPEG ≤ 1600 px)...';
+      });
+
+      final normalized = await normalizer.normalizeToJpeg(
+        item.bytes,
+        rawMimeType,
+        maxSide: 1600,
+        quality: 0.88,
+      );
+      if (_batchCancelled || !mounted) break;
+
+      setState(() {
+        item.bytes = normalized.bytes;
+        _selectedBytes = normalized.bytes;
+        if (newPickedItems.length == 1) {
+          _status = 'Gemini 3.8 Flash анализирует чек, выписку и остаток счёта...';
+        }
+      });
+
+      final result = await gemini.analyzeReceiptOrStatement(
+        normalized.bytes,
+        normalized.mimeType,
+        appState.accounts,
+        categoryTree: appState.expenseCategories,
+      );
+      if (!mounted) return;
+
+      outcomes.add(
+        VisionBatchFileOutcome(fileName: item.name, result: result),
+      );
+      setState(() {
+        if (result.hasAnyResult) {
+          item.status = _PickedFileStatus.done;
+        } else {
+          item.status = _PickedFileStatus.error;
+          item.warning = result.fallbackReason;
+        }
+      });
+    }
 
     if (!mounted) return;
     _scanController.stop();
 
-    if (result.hasAnyResult) {
-      _enterPreviewMode(
-        items: result.transactions,
-        usedGemini: result.usedGemini,
-        kind: result.documentKind,
-        balanceSnapshot: result.balanceSnapshot,
-      );
+    final merged = GeminiAiService.mergeBatchResults(
+      outcomes,
+      existingTransactions: existingTransactions,
+      existingBalances: existingBalances,
+    );
+
+    final allWarnings = <String>[
+      ...priorWarnings,
+      ...merged.warnings,
+      if (_batchCancelled && outcomes.length < newPickedItems.length)
+        'Обработка остановлена: обработано ${outcomes.length} из ${newPickedItems.length}',
+    ];
+
+    if (merged.hasAnyResult) {
+      setState(() {
+        _populatePreviewData(
+          items: merged.transactions,
+          usedGemini: merged.usedGemini || _usedGemini,
+          kind: merged.documentKind == ReceiptDocumentKind.unknown
+              ? _documentKind
+              : merged.documentKind,
+          balanceSnapshots: merged.balanceSnapshotsByAccount,
+          warnings: allWarnings,
+          duplicatesRemoved: priorDuplicates + merged.duplicatesRemoved,
+        );
+        // Восстанавливаем статус уже применённых балансов, если остаток по карте не изменился.
+        for (final entry in _balanceEntries) {
+          final prevSnap = existingBalances[entry.selectedAccountId];
+          if (priorAppliedAccountIds.contains(entry.selectedAccountId) &&
+              prevSnap != null &&
+              prevSnap.detectedBalance == entry.snapshot.detectedBalance) {
+            entry.applied = true;
+          }
+        }
+      });
       return;
     }
 
+    // Если не удалось распознать ни одного файла — остаёмся на шаге загрузки и показываем точную ошибку.
+    final singleFallbackReason =
+        outcomes.length == 1 ? outcomes.first.result.fallbackReason : null;
     setState(() {
       _isScanning = false;
-      _status = result.fallbackReason ??
-          'Не удалось распознать позиции или остаток. Попробуйте более четкое фото или демо-режим.';
+      _batchWarnings
+        ..clear()
+        ..addAll(allWarnings);
+      _status = _batchCancelled
+          ? 'Пакетная обработка отменена.'
+          : (singleFallbackReason ??
+              (allWarnings.isNotEmpty
+                  ? allWarnings.first
+                  : 'Не удалось распознать позиции или остаток. Попробуйте более четкие фото или демо-режим.'));
     });
   }
 
@@ -351,11 +570,16 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
     );
 
     setState(() {
+      _pickedFiles.clear();
+      _batchWarnings.clear();
+      _duplicatesRemoved = 0;
       _selectedBytes = null;
       _selectedFileName = isStatement
           ? 'monobank_statement_demo.png'
           : 'silpo_receipt_demo.jpg';
       _isScanning = true;
+      _batchCurrentIndex = 1;
+      _batchTotalCount = 1;
       _status = isStatement
           ? 'Анализ скриншота выписки и распределение по подразделам...'
           : 'Разбивка товарного чека по подразделам «Продукты»...';
@@ -443,13 +667,16 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
               ),
             ];
 
-      _enterPreviewMode(
-        items: demoItems,
-        usedGemini: false,
-        kind: isStatement
-            ? ReceiptDocumentKind.bankStatement
-            : ReceiptDocumentKind.receipt,
-      );
+      setState(() {
+        _populatePreviewData(
+          items: demoItems,
+          usedGemini: false,
+          kind: isStatement
+              ? ReceiptDocumentKind.bankStatement
+              : ReceiptDocumentKind.receipt,
+          balanceSnapshots: const <String, DetectedBalanceSnapshot>{},
+        );
+      });
     });
   }
 
@@ -465,107 +692,159 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
   void _resetToPicker() {
     setState(() {
       _clearDraftRows();
-      _balanceSnapshot = null;
-      _balanceApplied = false;
+      _balanceEntries.clear();
+      _pickedFiles.clear();
+      _batchWarnings.clear();
+      _duplicatesRemoved = 0;
+      _selectedBytes = null;
+      _selectedFileName = null;
       _documentKind = ReceiptDocumentKind.unknown;
-      _status = 'Загрузите фото чека, скрин выписки или экрана баланса банка';
+      _status =
+          'Выберите один или несколько чеков, скринов выписок или экранов баланса';
     });
   }
 
-  /// Применяет найденный остаток к выбранному счёту и сохраняет в локальное хранилище + облако.
-  void _applyDetectedBalanceOnly() {
-    final snapshot = _balanceSnapshot;
-    if (snapshot == null) return;
-
+  /// Применяет найденный остаток по конкретной карте из пачки.
+  void _applySingleBalanceEntry(_BalanceDraftEntry entry) {
     final updated = ref.read(champStateProvider.notifier).setAccountBalance(
-          accountId: _balanceAccountId,
-          balance: snapshot.detectedBalance,
+          accountId: entry.selectedAccountId,
+          balance: entry.snapshot.detectedBalance,
         );
     if (updated == null) return;
 
-    final appliedSnapshot = DetectedBalanceSnapshot(
+    final appliedSnap = DetectedBalanceSnapshot(
       detectedBalance: updated.balance,
       balanceCurrency: updated.currency,
       balanceAccountId: updated.id,
     );
+    entry.snapshot = appliedSnap;
+    entry.applied = true;
 
-    // Если на скриншоте только остаток (без операций) — сразу закрываем диалог в один клик.
-    if (_draftRows.isEmpty) {
+    // Если на скриншотах только 1 остаток и 0 транзакций — закрываем диалог в один клик.
+    if (_draftRows.isEmpty && _balanceEntries.every((e) => e.applied)) {
+      final appliedList = _balanceEntries
+          .where((e) => e.applied)
+          .map((e) => e.snapshot)
+          .toList();
       Navigator.of(context).pop(
         ReceiptScanResult(
           transactions: const <GeminiParsedTransaction>[],
           usedGeminiVision: _usedGemini,
           documentKind: _documentKind,
           selectedAccountId: updated.id,
-          appliedBalanceSnapshot: appliedSnapshot,
-          statusMessage:
-              'Баланс «${updated.name}» обновлён: ${MoneyFormatter.format(updated.balance, updated.currency)}',
+          appliedBalanceSnapshot: appliedList.first,
+          appliedBalanceSnapshots: appliedList,
+          statusMessage: appliedList.length == 1
+              ? 'Баланс «${updated.name}» обновлён: ${MoneyFormatter.format(updated.balance, updated.currency)}'
+              : 'Обновлено балансов счетов: ${appliedList.length}',
         ),
       );
       return;
     }
 
-    // Если помимо остатка есть ещё и транзакции, фиксируем баланс и позволяем
-    // либо завершить кнопкой «Готово», либо дополнительно добавить операции.
-    setState(() {
-      _balanceApplied = true;
-      _balanceSnapshot = appliedSnapshot;
-    });
+    setState(() {});
   }
 
-  void _closeWithAppliedBalanceOnly() {
-    final snapshot = _balanceSnapshot;
-    if (!_balanceApplied || snapshot == null) {
-      Navigator.of(context).pop();
-      return;
+  /// Применяет все ещё не применённые балансы счетов одним нажатием (когда транзакций нет).
+  void _applyAllBalancesOnly() {
+    final notifier = ref.read(champStateProvider.notifier);
+    final appliedList = <DetectedBalanceSnapshot>[];
+
+    for (final entry in _balanceEntries) {
+      if (!entry.applied) {
+        final updated = notifier.setAccountBalance(
+          accountId: entry.selectedAccountId,
+          balance: entry.snapshot.detectedBalance,
+        );
+        if (updated != null) {
+          entry.snapshot = DetectedBalanceSnapshot(
+            detectedBalance: updated.balance,
+            balanceCurrency: updated.currency,
+            balanceAccountId: updated.id,
+          );
+          entry.applied = true;
+        }
+      }
+      if (entry.applied) {
+        appliedList.add(entry.snapshot);
+      }
     }
-    final acc = ref.read(champStateProvider).accountById(snapshot.balanceAccountId);
-    final accName = acc?.name ?? snapshot.balanceAccountId;
+
+    if (appliedList.isEmpty) return;
+
     Navigator.of(context).pop(
       ReceiptScanResult(
         transactions: const <GeminiParsedTransaction>[],
         usedGeminiVision: _usedGemini,
         documentKind: _documentKind,
-        selectedAccountId: snapshot.balanceAccountId,
-        appliedBalanceSnapshot: snapshot,
-        statusMessage:
-            'Баланс «$accName» обновлён: ${MoneyFormatter.format(snapshot.detectedBalance, snapshot.balanceCurrency)}',
+        selectedAccountId: appliedList.first.balanceAccountId,
+        appliedBalanceSnapshot: appliedList.first,
+        appliedBalanceSnapshots: appliedList,
+        statusMessage: appliedList.length == 1
+            ? 'Баланс обновлён: ${MoneyFormatter.format(appliedList.first.detectedBalance, appliedList.first.balanceCurrency)}'
+            : 'Обновлено балансов счетов: ${appliedList.length}',
       ),
     );
   }
 
-  void _confirmAddAll({bool alsoApplyBalance = false}) {
+  void _closeWithAppliedBalancesOnly() {
+    final appliedList = _balanceEntries
+        .where((e) => e.applied)
+        .map((e) => e.snapshot)
+        .toList();
+    if (appliedList.isEmpty) {
+      Navigator.of(context).pop();
+      return;
+    }
+    final first = appliedList.first;
+    final acc = ref.read(champStateProvider).accountById(first.balanceAccountId);
+    final accName = acc?.name ?? first.balanceAccountId;
+    Navigator.of(context).pop(
+      ReceiptScanResult(
+        transactions: const <GeminiParsedTransaction>[],
+        usedGeminiVision: _usedGemini,
+        documentKind: _documentKind,
+        selectedAccountId: first.balanceAccountId,
+        appliedBalanceSnapshot: first,
+        appliedBalanceSnapshots: appliedList,
+        statusMessage: appliedList.length == 1
+            ? 'Баланс «$accName» обновлён: ${MoneyFormatter.format(first.detectedBalance, first.balanceCurrency)}'
+            : 'Обновлено балансов счетов: ${appliedList.length}',
+      ),
+    );
+  }
+
+  void _confirmAddAll({bool alsoApplyBalances = false}) {
+    final uniqueRowAccounts = _draftRows.map((r) => r.accountId).toSet();
+    final forceSingleAccount = _userChangedBatchAccount ||
+        widget.initialAccountId != null ||
+        uniqueRowAccounts.length <= 1;
+
     final resultItems = <GeminiParsedTransaction>[];
     for (final row in _draftRows) {
-      final amount = row.parsedAmount;
-      if (amount <= 0) continue;
-      final sub = row.subCategoryCtrl.text.trim();
-      final title = row.titleCtrl.text.trim();
-      final date = row.dateCtrl.text.trim();
+      if (row.parsedAmount <= 0) continue;
       resultItems.add(
-        GeminiParsedTransaction(
-          type: TransactionType.expense,
-          amount: double.parse(amount.toStringAsFixed(2)),
-          currency: row.currency,
-          accountId: _selectedAccountId,
-          category: row.category,
-          subCategory: sub.isEmpty ? null : sub,
-          description: title.isEmpty ? row.category : title,
-          date: RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(date) ? date : null,
+        row.toParsedTransaction(
+          overrideAccountId: forceSingleAccount ? _selectedAccountId : null,
         ),
       );
     }
 
     if (resultItems.isEmpty) return;
 
-    DetectedBalanceSnapshot? appliedBalance;
-    if (_balanceSnapshot != null && (alsoApplyBalance || _balanceApplied)) {
-      final acc = ref.read(champStateProvider).accountById(_balanceAccountId);
-      appliedBalance = DetectedBalanceSnapshot(
-        detectedBalance: _balanceSnapshot!.detectedBalance,
-        balanceCurrency: acc?.currency ?? _balanceSnapshot!.balanceCurrency,
-        balanceAccountId: _balanceAccountId,
-      );
+    final appState = ref.read(champStateProvider);
+    final appliedBalances = <DetectedBalanceSnapshot>[];
+    for (final entry in _balanceEntries) {
+      if (alsoApplyBalances || entry.applied) {
+        final acc = appState.accountById(entry.selectedAccountId);
+        appliedBalances.add(
+          DetectedBalanceSnapshot(
+            detectedBalance: entry.snapshot.detectedBalance,
+            balanceCurrency: acc?.currency ?? entry.snapshot.balanceCurrency,
+            balanceAccountId: entry.selectedAccountId,
+          ),
+        );
+      }
     }
 
     Navigator.of(context).pop(
@@ -573,10 +852,12 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
         transactions: resultItems,
         usedGeminiVision: _usedGemini,
         documentKind: _documentKind,
-        selectedAccountId: _selectedAccountId,
-        appliedBalanceSnapshot: appliedBalance,
-        statusMessage: appliedBalance != null
-            ? 'Добавлено расходов (${resultItems.length}) и обновлён баланс'
+        selectedAccountId: forceSingleAccount ? _selectedAccountId : null,
+        appliedBalanceSnapshot:
+            appliedBalances.isNotEmpty ? appliedBalances.first : null,
+        appliedBalanceSnapshots: appliedBalances,
+        statusMessage: appliedBalances.isNotEmpty
+            ? 'Добавлено расходов (${resultItems.length}) и обновлено балансов (${appliedBalances.length})'
             : 'Добавлено расходов (${resultItems.length}) из «${_documentKind.label}»',
       ),
     );
@@ -586,7 +867,8 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
   Widget build(BuildContext context) {
     final c = context.champColors;
     final hasKey = ref.watch(geminiApiKeyProvider).isNotEmpty;
-    final isPreview = _draftRows.isNotEmpty || _balanceSnapshot != null;
+    final isPreview =
+        !_isScanning && (_draftRows.isNotEmpty || _balanceEntries.isNotEmpty);
 
     return Dialog(
       backgroundColor: c.bgPrimary,
@@ -611,11 +893,137 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
     );
   }
 
+  /// Горизонтальная монохромная лента миниатюр выбранных файлов со счётчиком.
+  Widget _buildThumbnailsStrip(ChampColors c) {
+    if (_pickedFiles.isEmpty) return const SizedBox.shrink();
+
+    return Column(
+      key: const ValueKey<String>('vision_thumbnails_strip'),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        Row(
+          children: <Widget>[
+            Expanded(
+              child: Text(
+                'Выбрано файлов: ${_pickedFiles.length}',
+                style: ChampTypography.mono(
+                  fontSize: 10.5,
+                  fontWeight: FontWeight.w600,
+                  color: c.textSecondary,
+                ),
+              ),
+            ),
+            if (_duplicatesRemoved > 0)
+              Text(
+                'Убрано дублей: $_duplicatesRemoved',
+                style: ChampTypography.mono(
+                  fontSize: 10,
+                  color: c.textSecondary,
+                ),
+              ),
+          ],
+        ),
+        const SizedBox(height: 6),
+        SizedBox(
+          height: 54,
+          child: ListView.separated(
+            scrollDirection: Axis.horizontal,
+            itemCount: _pickedFiles.length,
+            separatorBuilder: (_, __) => const SizedBox(width: 6),
+            itemBuilder: (context, idx) {
+              final item = _pickedFiles[idx];
+              final isActive = item.status == _PickedFileStatus.processing;
+              final isError = item.status == _PickedFileStatus.error;
+              final isDone = item.status == _PickedFileStatus.done;
+
+              return Container(
+                width: 54,
+                height: 54,
+                clipBehavior: Clip.hardEdge,
+                decoration: BoxDecoration(
+                  color: c.bgSecondary,
+                  borderRadius: BorderRadius.circular(6),
+                  border: Border.all(
+                    color: isActive ? c.textPrimary : c.border,
+                    width: isActive ? 1.5 : 1,
+                  ),
+                ),
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: <Widget>[
+                    ColorFiltered(
+                      colorFilter: const ColorFilter.matrix(<double>[
+                        0.2126, 0.7152, 0.0722, 0, 0,
+                        0.2126, 0.7152, 0.0722, 0, 0,
+                        0.2126, 0.7152, 0.0722, 0, 0,
+                        0, 0, 0, 1, 0,
+                      ]),
+                      child: Image.memory(
+                        item.bytes,
+                        fit: BoxFit.cover,
+                        errorBuilder: (_, __, ___) => Center(
+                          child: Text(
+                            '${idx + 1}',
+                            style: ChampTypography.mono(
+                              fontSize: 11,
+                              color: c.textSecondary,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    Positioned(
+                      right: 3,
+                      bottom: 3,
+                      child: Container(
+                        width: 16,
+                        height: 16,
+                        decoration: BoxDecoration(
+                          color: c.bgPrimary.withOpacity(0.88),
+                          shape: BoxShape.circle,
+                          border: Border.all(color: c.border, width: 0.8),
+                        ),
+                        alignment: Alignment.center,
+                        child: isDone
+                            ? Icon(
+                                Icons.check_rounded,
+                                size: 11,
+                                color: c.textPrimary,
+                              )
+                            : isError
+                                ? Icon(
+                                    Icons.priority_high_rounded,
+                                    size: 11,
+                                    color: c.textPrimary,
+                                  )
+                                : Text(
+                                    '${idx + 1}',
+                                    style: ChampTypography.mono(
+                                      fontSize: 8.5,
+                                      color: c.textSecondary,
+                                    ),
+                                  ),
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            },
+          ),
+        ),
+      ],
+    );
+  }
+
   Widget _buildUploadStep(
     BuildContext context,
     ChampColors c,
     bool hasKey,
   ) {
+    final progressValue = (_isScanning && _batchTotalCount > 0)
+        ? (_batchCurrentIndex / _batchTotalCount).clamp(0.05, 1.0)
+        : null;
+
     return SingleChildScrollView(
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -719,7 +1127,7 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
                           ),
                           const SizedBox(height: 5),
                           Text(
-                            'ИИ отличит экран баланса («Залишок») от чека или выписки и предложит обновить остаток или добавить расходы.',
+                            'Можно выбрать сразу несколько фото и скриншотов выписок — ИИ объединит расходы и остатки по счетам.',
                             textAlign: TextAlign.center,
                             style: TextStyle(
                               fontSize: 11.5,
@@ -757,6 +1165,12 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
               ],
             ),
           ),
+
+          if (_pickedFiles.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            _buildThumbnailsStrip(c),
+          ],
+
           const SizedBox(height: 12),
 
           Text(
@@ -768,93 +1182,114 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
               color: c.textSecondary,
             ),
           ),
-          const SizedBox(height: 16),
 
-          ChampPrimaryButton(
-            onPressed: _isScanning ? null : _pickAndScanRealImage,
-            minHeight: 44,
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.center,
+          if (_isScanning) ...[
+            const SizedBox(height: 10),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(2),
+              child: LinearProgressIndicator(
+                key: const ValueKey<String>('vision_batch_progress_bar'),
+                value: progressValue,
+                minHeight: 3,
+                backgroundColor: c.border,
+                valueColor: AlwaysStoppedAnimation<Color>(c.textPrimary),
+              ),
+            ),
+            const SizedBox(height: 10),
+            ChampOutlineButton(
+              key: const ValueKey<String>('vision_cancel_batch_button'),
+              onPressed: _cancelBatchProcessing,
+              minHeight: 38,
+              child: Text(
+                'Отменить обработку',
+                style: ChampTypography.mono(
+                  fontSize: 11,
+                  color: c.textPrimary,
+                ),
+              ),
+            ),
+          ] else ...[
+            const SizedBox(height: 16),
+            ChampPrimaryButton(
+              onPressed: () => _pickAndScanImages(appendToCurrent: false),
+              minHeight: 44,
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: <Widget>[
+                  const Icon(Icons.photo_library_outlined, size: 16),
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: Text(
+                      'Загрузить чеки / скрины выписок',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: ChampTypography.mono(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w700,
+                        color: c.accentText,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 8),
+            Row(
               children: <Widget>[
-                const Icon(Icons.photo_library_outlined, size: 16),
+                Expanded(
+                  child: ChampOutlineButton(
+                    onPressed: () => _runDemoScan(isStatement: false),
+                    minHeight: 38,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 6,
+                    ),
+                    child: Text(
+                      'Тест чека',
+                      style: ChampTypography.mono(
+                        fontSize: 11,
+                        color: c.textPrimary,
+                      ),
+                    ),
+                  ),
+                ),
                 const SizedBox(width: 8),
-                Flexible(
-                  child: Text(
-                    'Загрузить чек / скрин выписки',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: ChampTypography.mono(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w700,
-                      color: c.accentText,
+                Expanded(
+                  child: ChampOutlineButton(
+                    onPressed: () => _runDemoScan(isStatement: true),
+                    minHeight: 38,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 6,
+                    ),
+                    child: Text(
+                      'Тест выписки',
+                      style: ChampTypography.mono(
+                        fontSize: 11,
+                        color: c.textPrimary,
+                      ),
                     ),
                   ),
                 ),
               ],
             ),
-          ),
-          const SizedBox(height: 8),
-          Row(
-            children: <Widget>[
-              Expanded(
-                child: ChampOutlineButton(
-                  onPressed: _isScanning
-                      ? null
-                      : () => _runDemoScan(isStatement: false),
-                  minHeight: 38,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 6,
-                  ),
-                  child: Text(
-                    'Тест чека',
-                    style: ChampTypography.mono(
-                      fontSize: 11,
-                      color: c.textPrimary,
-                    ),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: ChampOutlineButton(
-                  onPressed: _isScanning
-                      ? null
-                      : () => _runDemoScan(isStatement: true),
-                  minHeight: 38,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 6,
-                  ),
-                  child: Text(
-                    'Тест выписки',
-                    style: ChampTypography.mono(
-                      fontSize: 11,
-                      color: c.textPrimary,
-                    ),
+            if (!hasKey) ...[
+              const SizedBox(height: 8),
+              ChampOutlineButton(
+                onPressed: () {
+                  Navigator.of(context).pop();
+                  widget.onOpenAiSettings();
+                },
+                minHeight: 38,
+                child: Text(
+                  'Настроить API-ключ Gemini Vision',
+                  style: ChampTypography.mono(
+                    fontSize: 11,
+                    color: c.textSecondary,
                   ),
                 ),
               ),
             ],
-          ),
-          if (!hasKey) ...[
-            const SizedBox(height: 8),
-            ChampOutlineButton(
-              onPressed: _isScanning
-                  ? null
-                  : () {
-                      Navigator.of(context).pop();
-                      widget.onOpenAiSettings();
-                    },
-              minHeight: 38,
-              child: Text(
-                'Настроить API-ключ Gemini Vision',
-                style: ChampTypography.mono(
-                  fontSize: 11,
-                  color: c.textSecondary,
-                ),
-              ),
-            ),
           ],
         ],
       ),
@@ -862,23 +1297,28 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
   }
 
   /// Монохромная карточка «ОБНАРУЖЕН ОСТАТОК ПО СЧЁТУ» с селектором кошелька и кнопкой обновления.
-  Widget _buildBalanceSnapshotCard(ChampColors c, ChampAppState appState) {
-    final snapshot = _balanceSnapshot!;
+  Widget _buildBalanceSnapshotCard(
+    ChampColors c,
+    ChampAppState appState,
+    _BalanceDraftEntry entry, {
+    required bool isPrimarySingle,
+  }) {
+    final snapshot = entry.snapshot;
     final validBalanceAccountId =
-        appState.accounts.any((a) => a.id == _balanceAccountId)
-            ? _balanceAccountId
-            : (appState.accounts.isNotEmpty
-                ? appState.accounts.first.id
-                : _balanceAccountId);
+        _resolveValidAccountId(entry.selectedAccountId, appState.accounts);
 
     return Container(
-      key: const ValueKey<String>('vision_balance_snapshot_card'),
+      key: isPrimarySingle
+          ? const ValueKey<String>('vision_balance_snapshot_card')
+          : ValueKey<String>(
+              'vision_balance_snapshot_card_${entry.selectedAccountId}',
+            ),
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
         color: c.bgSecondary,
         borderRadius: BorderRadius.circular(8),
         border: Border.all(
-          color: _balanceApplied ? c.border : c.textPrimary,
+          color: entry.applied ? c.border : c.textPrimary,
           width: 1,
         ),
       ),
@@ -901,10 +1341,10 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
               ),
               const SizedBox(width: 6),
               ChampBadge(
-                label: _balanceApplied
+                label: entry.applied
                     ? 'ОБНОВЛЕНО ✓'
                     : snapshot.balanceCurrency.code,
-                inverted: _balanceApplied,
+                inverted: entry.applied,
               ),
             ],
           ),
@@ -914,7 +1354,11 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
               snapshot.detectedBalance,
               snapshot.balanceCurrency,
             ),
-            key: const ValueKey<String>('vision_detected_balance_amount'),
+            key: isPrimarySingle
+                ? const ValueKey<String>('vision_detected_balance_amount')
+                : ValueKey<String>(
+                    'vision_detected_balance_amount_${entry.selectedAccountId}',
+                  ),
             style: ChampTypography.mono(
               fontSize: 22,
               fontWeight: FontWeight.w800,
@@ -928,7 +1372,11 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
           ),
           const SizedBox(height: 6),
           DropdownButtonFormField<String>(
-            key: const ValueKey<String>('vision_balance_account_dropdown'),
+            key: isPrimarySingle
+                ? const ValueKey<String>('vision_balance_account_dropdown')
+                : ValueKey<String>(
+                    'vision_balance_account_dropdown_${entry.selectedAccountId}',
+                  ),
             value: validBalanceAccountId,
             isExpanded: true,
             dropdownColor: c.bgPrimary,
@@ -948,14 +1396,16 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
                   ),
                 )
                 .toList(),
-            onChanged: _balanceApplied
+            onChanged: entry.applied
                 ? null
                 : (v) {
-                    if (v != null) setState(() => _balanceAccountId = v);
+                    if (v != null) {
+                      setState(() => entry.selectedAccountId = v);
+                    }
                   },
           ),
           const SizedBox(height: 10),
-          if (_balanceApplied)
+          if (entry.applied)
             Row(
               children: <Widget>[
                 Icon(Icons.check_circle_outline, size: 15, color: c.textPrimary),
@@ -973,8 +1423,12 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
             )
           else
             ChampPrimaryButton(
-              key: const ValueKey<String>('vision_apply_balance_button'),
-              onPressed: _applyDetectedBalanceOnly,
+              key: isPrimarySingle
+                  ? const ValueKey<String>('vision_apply_balance_button')
+                  : ValueKey<String>(
+                      'vision_apply_balance_button_${entry.selectedAccountId}',
+                    ),
+              onPressed: () => _applySingleBalanceEntry(entry),
               minHeight: 42,
               child: Text(
                 'Обновить баланс счёта',
@@ -982,6 +1436,55 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
                   fontSize: 11.5,
                   fontWeight: FontWeight.w700,
                   color: c.accentText,
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  /// Монохромная плашка предупреждений по проблемным файлам пачки.
+  Widget _buildWarningsBox(ChampColors c) {
+    if (_batchWarnings.isEmpty) return const SizedBox.shrink();
+    return Container(
+      key: const ValueKey<String>('vision_batch_warnings_box'),
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: c.bgSecondary,
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: c.borderStrong),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Icon(Icons.info_outline_rounded, size: 14, color: c.textPrimary),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  'ПРЕДУПРЕЖДЕНИЯ ПО ПАЧКЕ (${_batchWarnings.length})',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ChampTypography.mono(
+                    fontSize: 10,
+                    fontWeight: FontWeight.w700,
+                    color: c.textPrimary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          for (final w in _batchWarnings)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 3),
+              child: Text(
+                '• $w',
+                style: ChampTypography.mono(
+                  fontSize: 10.5,
+                  color: c.textSecondary,
                 ),
               ),
             ),
@@ -998,7 +1501,7 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
         return 'БАЛАНС';
       case ReceiptDocumentKind.receipt:
       case ReceiptDocumentKind.unknown:
-        return _balanceSnapshot != null && _draftRows.isEmpty
+        return _balanceEntries.isNotEmpty && _draftRows.isEmpty
             ? 'БАЛАНС'
             : 'ЧЕК';
     }
@@ -1020,8 +1523,14 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
 
     final validCount = _draftRows.where((r) => r.parsedAmount > 0).length;
     final hasTransactions = _draftRows.isNotEmpty;
-    final hasBalance = _balanceSnapshot != null;
-    final canApplyBoth = hasBalance && !_balanceApplied && validCount > 0;
+    final pendingBalancesCount =
+        _balanceEntries.where((e) => !e.applied).length;
+    final anyBalanceApplied = _balanceEntries.any((e) => e.applied);
+    final canApplyBoth = pendingBalancesCount > 0 && validCount > 0;
+    final multiAccountRows =
+        !_userChangedBatchAccount &&
+        widget.initialAccountId == null &&
+        _draftRows.map((r) => r.accountId).toSet().length > 1;
 
     return Column(
       mainAxisSize: MainAxisSize.min,
@@ -1037,7 +1546,9 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
                   Text(
                     hasTransactions
                         ? 'ПРЕДПРОСМОТР РАСХОДОВ (${_draftRows.length})'
-                        : 'БАЛАНС ПО СКРИНШОТУ',
+                        : (_balanceEntries.length > 1
+                            ? 'БАЛАНСЫ ПО СКРИНШОТАМ (${_balanceEntries.length})'
+                            : 'БАЛАНС ПО СКРИНШОТУ'),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: ChampTypography.mono(
@@ -1066,7 +1577,7 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
                             ),
                           ),
                         )
-                      else if (hasBalance)
+                      else if (_balanceEntries.isNotEmpty)
                         Expanded(
                           child: Text(
                             'Без ложных списаний',
@@ -1084,8 +1595,8 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
               ),
             ),
             IconButton(
-              onPressed: _balanceApplied
-                  ? _closeWithAppliedBalanceOnly
+              onPressed: anyBalanceApplied
+                  ? _closeWithAppliedBalancesOnly
                   : () => Navigator.of(context).pop(),
               icon: Icon(
                 Icons.close_rounded,
@@ -1097,23 +1608,70 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
             ),
           ],
         ),
-        const SizedBox(height: 12),
+        const SizedBox(height: 10),
 
-        // Прокручиваемое содержимое предпросмотра (блок баланса + список операций)
+        // Кнопка «+ Добавить ещё фото» к текущей пачке
+        ChampOutlineButton(
+          key: const ValueKey<String>('vision_add_more_photos_button'),
+          onPressed: () => _pickAndScanImages(appendToCurrent: true),
+          minHeight: 36,
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: <Widget>[
+              Icon(Icons.add_photo_alternate_outlined,
+                  size: 15, color: c.textPrimary),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  '+ Добавить ещё фото',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: ChampTypography.mono(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: c.textPrimary,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 10),
+
+        // Прокручиваемое содержимое предпросмотра (миниатюры + предупреждения + балансы + операции)
         Flexible(
           child: SingleChildScrollView(
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
-                if (hasBalance) ...[
-                  _buildBalanceSnapshotCard(c, appState),
+                if (_pickedFiles.isNotEmpty) ...[
+                  _buildThumbnailsStrip(c),
+                  const SizedBox(height: 12),
+                ],
+                if (_batchWarnings.isNotEmpty) ...[
+                  _buildWarningsBox(c),
+                  const SizedBox(height: 12),
+                ],
+                if (_balanceEntries.isNotEmpty) ...[
+                  for (var i = 0; i < _balanceEntries.length; i++) ...[
+                    if (i > 0) const SizedBox(height: 10),
+                    _buildBalanceSnapshotCard(
+                      c,
+                      appState,
+                      _balanceEntries[i],
+                      isPrimarySingle: i == 0,
+                    ),
+                  ],
                   if (hasTransactions) const SizedBox(height: 14),
                 ],
                 if (hasTransactions) ...[
-                  // Выбор счёта списания для всех распознанных позиций
+                  // Выбор счёта списания
                   Text(
-                    'СЧЁТ СПИСАНИЯ',
+                    multiAccountRows
+                        ? 'СЧЕТА СПИСАНИЯ (ОПРЕДЕЛЕНЫ АВТО ПО КАЖДОЙ КАРТЕ)'
+                        : 'СЧЁТ СПИСАНИЯ',
                     style: ChampTypography.mono(
                       fontSize: 10,
                       color: c.textSecondary,
@@ -1121,7 +1679,10 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
                   ),
                   const SizedBox(height: 6),
                   DropdownButtonFormField<String>(
-                    value: _selectedAccountId,
+                    value: _resolveValidAccountId(
+                      _selectedAccountId,
+                      appState.accounts,
+                    ),
                     isExpanded: true,
                     dropdownColor: c.bgPrimary,
                     style: ChampTypography.mono(
@@ -1147,7 +1708,12 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
                         )
                         .toList(),
                     onChanged: (v) {
-                      if (v != null) setState(() => _selectedAccountId = v);
+                      if (v != null) {
+                        setState(() {
+                          _selectedAccountId = v;
+                          _userChangedBatchAccount = true;
+                        });
+                      }
                     },
                   ),
                   const SizedBox(height: 12),
@@ -1166,10 +1732,31 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
         if (canApplyBoth) ...[
           ChampPrimaryButton(
             key: const ValueKey<String>('vision_apply_both_button'),
-            onPressed: () => _confirmAddAll(alsoApplyBalance: true),
+            onPressed: () => _confirmAddAll(alsoApplyBalances: true),
             minHeight: 42,
             child: Text(
-              'Обновить баланс + добавить ($validCount)',
+              pendingBalancesCount == 1
+                  ? 'Обновить баланс + добавить ($validCount)'
+                  : 'Обновить балансы ($pendingBalancesCount) + добавить ($validCount)',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: ChampTypography.mono(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w700,
+                color: c.accentText,
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
+        ] else if (!hasTransactions && pendingBalancesCount > 1) ...[
+          ChampPrimaryButton(
+            key: const ValueKey<String>('vision_apply_all_balances_button'),
+            onPressed: _applyAllBalancesOnly,
+            minHeight: 42,
+            child: Text(
+              'Обновить все балансы ($pendingBalancesCount)',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
               style: ChampTypography.mono(
                 fontSize: 11.5,
                 fontWeight: FontWeight.w700,
@@ -1182,13 +1769,13 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
         Row(
           children: <Widget>[
             ChampOutlineButton(
-              onPressed: _balanceApplied
-                  ? _closeWithAppliedBalanceOnly
+              onPressed: anyBalanceApplied
+                  ? _closeWithAppliedBalancesOnly
                   : _resetToPicker,
               minHeight: 42,
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
               child: Text(
-                _balanceApplied ? 'Готово' : 'Назад',
+                anyBalanceApplied ? 'Готово' : 'Назад',
                 style: ChampTypography.mono(
                   fontSize: 11.5,
                   color: c.textPrimary,
@@ -1204,6 +1791,8 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
                         minHeight: 42,
                         child: Text(
                           'Только операции ($validCount)',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                           style: ChampTypography.mono(
                             fontSize: 11.5,
                             fontWeight: FontWeight.w700,
@@ -1216,6 +1805,8 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
                         minHeight: 42,
                         child: Text(
                           'Добавить все ($validCount)',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                           style: ChampTypography.mono(
                             fontSize: 12,
                             fontWeight: FontWeight.w700,
@@ -1393,8 +1984,9 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
                 separatorBuilder: (_, __) => const SizedBox(width: 5),
                 itemBuilder: (context, idx) {
                   final sub = subSuggestions[idx];
-                  final isSelected = row.subCategoryCtrl.text.trim().toLowerCase() ==
-                      sub.toLowerCase();
+                  final isSelected =
+                      row.subCategoryCtrl.text.trim().toLowerCase() ==
+                          sub.toLowerCase();
                   return InkWell(
                     onTap: () {
                       setState(() {

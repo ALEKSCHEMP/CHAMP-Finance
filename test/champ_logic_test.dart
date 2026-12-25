@@ -2506,5 +2506,205 @@ void main() {
       expect(textRes.transactions.first.amount, 350.0);
       expect(fallbackService.activeModel, 'gemini-3.8-flash');
     });
+
+    test(
+        'mergeBatchResults объединяет 3+ скриншота, мягко дедуплицирует перекрытия между файлами, сохраняет дубли внутри одного чека, группирует балансы по счёту и не прерывает пачку при ошибке одного файла',
+        () {
+      const txSilpo = GeminiParsedTransaction(
+        type: TransactionType.expense,
+        amount: 420.50,
+        currency: ChampCurrency.uah,
+        accountId: 'mono_black',
+        category: 'Продукты',
+        subCategory: 'Мясо и птица',
+        description: 'Сільпо — Київ',
+        date: '2026-12-25',
+      );
+      // Тот же платёж на перекрывающемся 2-м скриншоте с другим регистром и знаками препинания.
+      const txSilpoOverlap = GeminiParsedTransaction(
+        type: TransactionType.expense,
+        amount: 420.50,
+        currency: ChampCurrency.uah,
+        accountId: 'mono_black',
+        category: 'Продукты',
+        subCategory: 'Мясо и птица',
+        description: 'сільпо київ!',
+        date: '2026-12-25',
+      );
+      // Два одинаковых кофе ВНУТРИ одного и того же чека не должны схлопываться.
+      const txCoffeeA = GeminiParsedTransaction(
+        type: TransactionType.expense,
+        amount: 95.00,
+        currency: ChampCurrency.uah,
+        accountId: 'mono_black',
+        category: 'Кафе и рестораны',
+        subCategory: 'Кофе и напитки',
+        description: 'Aroma Kava',
+        date: '2026-12-25',
+      );
+      const txCoffeeB = GeminiParsedTransaction(
+        type: TransactionType.expense,
+        amount: 95.00,
+        currency: ChampCurrency.uah,
+        accountId: 'mono_black',
+        category: 'Кафе и рестораны',
+        subCategory: 'Кофе и напитки',
+        description: 'Aroma Kava',
+        date: '2026-12-25',
+      );
+      const txUklon = GeminiParsedTransaction(
+        type: TransactionType.expense,
+        amount: 215.00,
+        currency: ChampCurrency.uah,
+        accountId: 'mono_black',
+        category: 'Транспорт и такси',
+        subCategory: 'Такси',
+        description: 'Uklon',
+        date: '2026-12-25',
+      );
+      const txPrivatAtb = GeminiParsedTransaction(
+        type: TransactionType.expense,
+        amount: 310.00,
+        currency: ChampCurrency.uah,
+        accountId: 'privat_payout',
+        category: 'Продукты',
+        subCategory: 'Молочные продукты',
+        description: 'АТБ Маркет',
+        date: '2026-12-25',
+      );
+
+      expect(
+        GeminiAiService.buildTransactionDedupKey(txSilpo),
+        GeminiAiService.buildTransactionDedupKey(txSilpoOverlap),
+      );
+
+      final outcomes = <VisionBatchFileOutcome>[
+        const VisionBatchFileOutcome(
+          fileName: 'mono_1.jpg',
+          result: AiParseResult(
+            transactions: <GeminiParsedTransaction>[
+              txSilpo,
+              txCoffeeA,
+              txCoffeeB,
+            ],
+            usedGemini: true,
+            documentKind: ReceiptDocumentKind.bankStatement,
+            balanceSnapshot: DetectedBalanceSnapshot(
+              detectedBalance: 27347.55,
+              balanceCurrency: ChampCurrency.uah,
+              balanceAccountId: 'mono_black',
+            ),
+          ),
+        ),
+        const VisionBatchFileOutcome(
+          fileName: 'mono_2.jpg',
+          result: AiParseResult(
+            transactions: <GeminiParsedTransaction>[
+              txSilpoOverlap, // Перекрытие с mono_1.jpg -> должен быть отфильтрован
+              txUklon,
+            ],
+            usedGemini: true,
+            documentKind: ReceiptDocumentKind.bankStatement,
+            // Более свежий остаток по той же карте mono_black -> перезаписывает предыдущий
+            balanceSnapshot: DetectedBalanceSnapshot(
+              detectedBalance: 26927.05,
+              balanceCurrency: ChampCurrency.uah,
+              balanceAccountId: 'mono_black',
+            ),
+          ),
+        ),
+        const VisionBatchFileOutcome(
+          fileName: 'corrupted_photo.heic',
+          result: AiParseResult(
+            transactions: <GeminiParsedTransaction>[],
+            usedGemini: false,
+            fallbackReason: 'Gemini Vision (HTTP 400): Unable to decode image',
+          ),
+        ),
+        const VisionBatchFileOutcome(
+          fileName: 'privat_3.jpg',
+          result: AiParseResult(
+            transactions: <GeminiParsedTransaction>[txPrivatAtb],
+            usedGemini: true,
+            documentKind: ReceiptDocumentKind.bankStatement,
+            balanceSnapshot: DetectedBalanceSnapshot(
+              detectedBalance: 14850.00,
+              balanceCurrency: ChampCurrency.uah,
+              balanceAccountId: 'privat_payout',
+            ),
+          ),
+        ),
+      ];
+
+      final merged = GeminiAiService.mergeBatchResults(outcomes);
+
+      // 3 + 2 + 0 + 1 = 6 всего, минус 1 кросс-файловый дубль Сільпо = 5 (оба кофе внутри mono_1 сохранены).
+      expect(merged.transactions.length, 5);
+      expect(merged.duplicatesRemoved, 1);
+      expect(merged.hasAnyResult, isTrue);
+      expect(merged.usedGemini, isTrue);
+
+      // Снимки баланса сгруппированы по balanceAccountId с сохранением последнего значения для mono_black.
+      expect(merged.balanceSnapshotsByAccount.length, 2);
+      expect(
+        merged.balanceSnapshotsByAccount['mono_black']!.detectedBalance,
+        26927.05,
+      );
+      expect(
+        merged.balanceSnapshotsByAccount['privat_payout']!.detectedBalance,
+        14850.00,
+      );
+
+      // Сбойный файл зафиксирован в warnings, но не прервал обработку успешных скриншотов.
+      expect(merged.warnings.length, 1);
+      expect(merged.warnings.first, contains('corrupted_photo.heic'));
+      expect(merged.warnings.first, contains('Unable to decode image'));
+
+      // Проверяем докидывание ещё одного фото к уже собранной пачке (+ Добавить ещё фото):
+      // дубль txUklon отсекается, а новый платёж и новый баланс privat_payout обновляются.
+      final appended = GeminiAiService.mergeBatchResults(
+        const <VisionBatchFileOutcome>[
+          VisionBatchFileOutcome(
+            fileName: 'privat_4.jpg',
+            result: AiParseResult(
+              transactions: <GeminiParsedTransaction>[
+                txUklon,
+                GeminiParsedTransaction(
+                  type: TransactionType.expense,
+                  amount: 180.0,
+                  currency: ChampCurrency.uah,
+                  accountId: 'privat_payout',
+                  category: 'Аптека и здоровье',
+                  subCategory: 'Аптека',
+                  description: 'Аптека 911',
+                  date: '2026-12-25',
+                ),
+              ],
+              usedGemini: true,
+              documentKind: ReceiptDocumentKind.bankStatement,
+              balanceSnapshot: DetectedBalanceSnapshot(
+                detectedBalance: 14670.00,
+                balanceCurrency: ChampCurrency.uah,
+                balanceAccountId: 'privat_payout',
+              ),
+            ),
+          ),
+        ],
+        existingTransactions: merged.transactions,
+        existingBalances: merged.balanceSnapshotsByAccount,
+      );
+
+      expect(appended.transactions.length, 6);
+      expect(appended.duplicatesRemoved, 1);
+      expect(
+        appended.balanceSnapshotsByAccount['mono_black']!.detectedBalance,
+        26927.05,
+      );
+      expect(
+        appended.balanceSnapshotsByAccount['privat_payout']!.detectedBalance,
+        14670.00,
+      );
+    });
   });
 }
+

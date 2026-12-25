@@ -146,6 +146,47 @@ class AiParseResult {
   bool get hasAnyResult => transactions.isNotEmpty || balanceSnapshot != null;
 }
 
+/// Результат анализа одного файла в пакетной загрузке CHAMP Vision.
+class VisionBatchFileOutcome {
+  const VisionBatchFileOutcome({
+    required this.fileName,
+    required this.result,
+  });
+
+  final String fileName;
+  final AiParseResult result;
+}
+
+/// Объединённый результат пакетного анализа нескольких фото чеков и скриншотов выписок.
+class VisionBatchMergeResult {
+  const VisionBatchMergeResult({
+    required this.transactions,
+    required this.balanceSnapshotsByAccount,
+    required this.warnings,
+    required this.duplicatesRemoved,
+    required this.usedGemini,
+    required this.documentKind,
+  });
+
+  /// Все распознанные операции из пачки после мягкой кросс-файловой дедупликации.
+  final List<GeminiParsedTransaction> transactions;
+
+  /// Снимки балансов, сгруппированные по `balanceAccountId` (по каждой карте хранится последний/самый свежий).
+  final Map<String, DetectedBalanceSnapshot> balanceSnapshotsByAccount;
+
+  /// Предупреждения по файлам пачки, которые не удалось распознать (без обрыва остальных).
+  final List<String> warnings;
+
+  /// Количество перекрывающихся операций, схлопнутых между разными скриншотами.
+  final int duplicatesRemoved;
+
+  final bool usedGemini;
+  final ReceiptDocumentKind documentKind;
+
+  bool get hasAnyResult =>
+      transactions.isNotEmpty || balanceSnapshotsByAccount.isNotEmpty;
+}
+
 /// Результат проверки подключения к Gemini API.
 class AiConnectionCheckResult {
   const AiConnectionCheckResult({
@@ -157,7 +198,7 @@ class AiConnectionCheckResult {
   final String message;
 }
 
-/// Сервис интеграции с Google Gemini API (`gemini-2.5-flash`) через REST и Structured JSON Output.
+/// Сервис интеграции с Google Gemini API (`gemini-3.8-flash`) через REST и Structured JSON Output.
 ///
 /// Поддерживает:
 /// 1. Разбор одной или нескольких транзакций из естественного языка (`parseNaturalLanguageTransactions`).
@@ -2059,6 +2100,123 @@ $_accountSynonymsPromptRules
         'responseMimeType': 'application/json',
       },
     };
+  }
+
+  /// Формирует нормализованный ключ операции для мягкой дедупликации
+  /// перекрывающихся скриншотов выписок (дата + сумма + валюта + нормализованный мерчант).
+  static String buildTransactionDedupKey(GeminiParsedTransaction tx) {
+    final normDate = (tx.date ?? '').trim();
+    final normAmount = tx.amount.toStringAsFixed(2);
+    final normCurrency = tx.currency.code;
+    final normMerchant = tx.description
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^\p{L}\p{N}\s]+', unicode: true), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    return '$normDate|$normAmount|$normCurrency|$normMerchant';
+  }
+
+  /// Объединяет результаты пакетного анализа нескольких файлов CHAMP Vision:
+  /// - собирает все транзакции в единый список с мягкой кросс-файловой дедупликацией
+  ///   (две одинаковые операции внутри одного чека сохраняются, а перекрытия между
+  ///   двумя скриншотами ленты выписки схлопываются);
+  /// - группирует `balanceSnapshot` по `balanceAccountId`, сохраняя самый свежий/последний
+  ///   остаток по каждой карте;
+  /// - собирает предупреждения по проблемным файлам, не обрывая успешные результаты пачки.
+  static VisionBatchMergeResult mergeBatchResults(
+    List<VisionBatchFileOutcome> outcomes, {
+    List<GeminiParsedTransaction> existingTransactions =
+        const <GeminiParsedTransaction>[],
+    Map<String, DetectedBalanceSnapshot> existingBalances =
+        const <String, DetectedBalanceSnapshot>{},
+  }) {
+    final mergedTransactions = <GeminiParsedTransaction>[...existingTransactions];
+    final balanceMap = <String, DetectedBalanceSnapshot>{...existingBalances};
+    final warnings = <String>[];
+    var duplicatesRemoved = 0;
+    var usedGemini = false;
+    var hasStatement = false;
+    var hasReceipt = false;
+    var hasBalanceScreen = false;
+
+    // Считаем сколько раз каждый ключ уже встречался в предыдущих файлах пачки.
+    final committedKeyCounts = <String, int>{};
+    for (final tx in existingTransactions) {
+      final key = buildTransactionDedupKey(tx);
+      committedKeyCounts[key] = (committedKeyCounts[key] ?? 0) + 1;
+    }
+
+    for (final outcome in outcomes) {
+      final res = outcome.result;
+      if (res.usedGemini) usedGemini = true;
+
+      if (!res.hasAnyResult) {
+        final reason = (res.fallbackReason ?? '').trim();
+        warnings.add(
+          reason.isNotEmpty
+              ? '«${outcome.fileName}»: $reason'
+              : '«${outcome.fileName}»: не удалось распознать операции или баланс',
+        );
+        continue;
+      }
+
+      if (res.documentKind == ReceiptDocumentKind.bankStatement) {
+        hasStatement = true;
+      } else if (res.documentKind == ReceiptDocumentKind.receipt) {
+        hasReceipt = true;
+      } else if (res.documentKind == ReceiptDocumentKind.balanceScreen) {
+        hasBalanceScreen = true;
+      }
+
+      // Кросс-файловая мягкая дедупликация с сохранением легитимных повторов внутри одного файла.
+      final seenInThisFile = <String, int>{};
+      for (final tx in res.transactions) {
+        final key = buildTransactionDedupKey(tx);
+        final inFileOrdinal = (seenInThisFile[key] ?? 0) + 1;
+        seenInThisFile[key] = inFileOrdinal;
+
+        final alreadyCommitted = committedKeyCounts[key] ?? 0;
+        if (inFileOrdinal <= alreadyCommitted) {
+          duplicatesRemoved++;
+          continue;
+        }
+        mergedTransactions.add(tx);
+      }
+
+      // Обновляем максимальную кратность каждого ключа после текущего файла.
+      for (final entry in seenInThisFile.entries) {
+        final prev = committedKeyCounts[entry.key] ?? 0;
+        if (entry.value > prev) {
+          committedKeyCounts[entry.key] = entry.value;
+        }
+      }
+
+      // Группируем balanceSnapshot по счетам: последний скрин карты перезаписывает более ранний.
+      final snap = res.balanceSnapshot;
+      if (snap != null) {
+        balanceMap[snap.balanceAccountId] = snap;
+      }
+    }
+
+    final ReceiptDocumentKind kind;
+    if (hasStatement) {
+      kind = ReceiptDocumentKind.bankStatement;
+    } else if (hasReceipt) {
+      kind = ReceiptDocumentKind.receipt;
+    } else if (hasBalanceScreen || balanceMap.isNotEmpty) {
+      kind = ReceiptDocumentKind.balanceScreen;
+    } else {
+      kind = ReceiptDocumentKind.unknown;
+    }
+
+    return VisionBatchMergeResult(
+      transactions: mergedTransactions,
+      balanceSnapshotsByAccount: balanceMap,
+      warnings: warnings,
+      duplicatesRemoved: duplicatesRemoved,
+      usedGemini: usedGemini,
+      documentKind: kind,
+    );
   }
 
   void dispose() {

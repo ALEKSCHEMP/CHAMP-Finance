@@ -307,27 +307,30 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard>
       );
     }
 
-    // Если применён снимок баланса («Залишок» после операции или чистый экран баланса),
-    // фиксируем точный итоговый остаток кошелька после записи операций.
-    final balanceSnap = scanResult.appliedBalanceSnapshot;
-    if (balanceSnap != null) {
+    // Применяем все сгруппированные снимки балансов («Залишок» / «Баланс» по каждой карте)
+    // после записи операций, чтобы итоговые остатки кошельков точно совпадали со скринами.
+    final balanceSnaps = scanResult.effectiveBalanceSnapshots;
+    for (final snap in balanceSnaps) {
       notifier.setAccountBalance(
-        accountId: balanceSnap.balanceAccountId,
-        balance: balanceSnap.detectedBalance,
+        accountId: snap.balanceAccountId,
+        balance: snap.detectedBalance,
       );
     }
 
     final prefix =
         scanResult.usedGeminiVision ? 'Gemini Vision' : 'Скан документа';
-    if (added > 0 && balanceSnap != null) {
+    if (added > 0 && balanceSnaps.isNotEmpty) {
+      final balanceText = balanceSnaps.length == 1
+          ? 'обновлён баланс счёта'
+          : 'обновлено балансов (${balanceSnaps.length})';
       widget.onNotify(
-        '$prefix: добавлено расходов ($added) и обновлён баланс счёта',
+        '$prefix: добавлено операций ($added) и $balanceText',
       );
-    } else if (balanceSnap != null) {
+    } else if (balanceSnaps.isNotEmpty) {
       widget.onNotify('$prefix: ${scanResult.statusMessage}');
     } else if (added > 0) {
       widget.onNotify(
-        '$prefix: добавлено расходов ($added) • ${scanResult.documentKind.label}',
+        '$prefix: добавлено операций ($added) • ${scanResult.documentKind.label}',
       );
     }
   }
