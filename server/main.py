@@ -16,14 +16,17 @@ import re
 import secrets
 import tempfile
 import threading
+import time
 import uuid
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Deque, Dict, List, Optional
 
 import bcrypt
+import httpx
 import jwt
-from fastapi import Depends, FastAPI, Header, HTTPException, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -36,12 +39,27 @@ DATA_DIR = Path(os.getenv("CHAMP_DATA_DIR", str(BASE_DIR / "data"))).resolve()
 USERS_DIR = DATA_DIR / "users"
 USERS_INDEX_FILE = DATA_DIR / "users_index.json"
 JWT_SECRET_FILE = DATA_DIR / ".jwt_secret"
+GEMINI_KEY_FILE = DATA_DIR / ".gemini_api_key"
 
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRE_DAYS = int(os.getenv("CHAMP_JWT_EXPIRE_DAYS", "30"))
 MAX_VAULT_BYTES = int(os.getenv("CHAMP_MAX_VAULT_BYTES", str(10 * 1024 * 1024)))
+AI_RATE_LIMIT_PER_MIN = max(1, int(os.getenv("CHAMP_AI_RATE_LIMIT_PER_MIN", "30")))
+AI_RATE_LIMIT_WINDOW_SEC = 60.0
+GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
 
 USERNAME_REGEX = re.compile(r"^[a-zA-Z0-9._@-]{3,64}$")
+MODEL_NAME_REGEX = re.compile(r"^[a-zA-Z0-9._-]{3,80}$")
+DISALLOWED_MODEL_TOKENS = (
+    "tts",
+    "audio",
+    "native-audio",
+    "embedding",
+    "imagen",
+    "veo",
+    "bisociative",
+    "aqa",
+)
 UUID_REGEX = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
 )
@@ -194,6 +212,7 @@ JWT_SECRET = _load_or_create_jwt_secret()
 class AuthRequest(BaseModel):
     username: str = Field(..., min_length=3, max_length=64)
     password: str = Field(..., min_length=6, max_length=128)
+    invite_code: Optional[str] = Field(default=None, max_length=128)
 
 
 class AuthResponse(BaseModel):
@@ -223,14 +242,19 @@ class AuthenticatedUser(BaseModel):
     username: str
 
 
+class AiGenerateRequest(BaseModel):
+    model: str = Field(default="gemini-3.8-flash", min_length=3, max_length=80)
+    payload: Dict[str, Any]
+
+
 # =============================================================================
 # FastAPI-приложение и CORS
 # =============================================================================
 
 app = FastAPI(
     title="CHAMP Finance Vault API",
-    version="1.0.0",
-    description="Изолированная облачная синхронизация CHAMP Finance на DigitalOcean",
+    version="1.1.0",
+    description="Изолированная облачная синхронизация и безопасный AI-прокси CHAMP Finance",
 )
 
 app.add_middleware(
@@ -241,6 +265,21 @@ app.add_middleware(
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type"],
 )
+
+
+def _load_gemini_api_key() -> str:
+    """Читает серверный ключ Gemini из переменной окружения или защищённого файла data/.gemini_api_key."""
+    env_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if env_key:
+        return env_key
+    if GEMINI_KEY_FILE.exists():
+        try:
+            stored = GEMINI_KEY_FILE.read_text(encoding="utf-8").strip()
+            if stored:
+                return stored
+        except OSError:
+            return ""
+    return ""
 
 
 def get_current_user(
@@ -291,6 +330,8 @@ def health_check() -> Dict[str, Any]:
     return {
         "status": "ok",
         "service": "champ-finance-vault",
+        "ai_proxy_configured": bool(_load_gemini_api_key()),
+        "invite_required": bool(os.getenv("INVITE_CODE", "").strip()),
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -301,6 +342,17 @@ def health_check() -> Dict[str, Any]:
     status_code=status.HTTP_201_CREATED,
 )
 def register(req: AuthRequest) -> AuthResponse:
+    expected_invite = os.getenv("INVITE_CODE", "").strip()
+    if expected_invite:
+        provided_invite = (req.invite_code or "").strip()
+        if not provided_invite or not secrets.compare_digest(
+            provided_invite, expected_invite
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Неверный или отсутствующий инвайт-код для регистрации",
+            )
+
     username = req.username.strip()
     normalized = username.lower()
     if not USERNAME_REGEX.match(username):
@@ -556,4 +608,139 @@ def verify_passkey(
         ),
         credential_id=req.credential_id.strip(),
     )
+
+
+# =============================================================================
+# Безопасный серверный AI-прокси (Gemini API без утечки ключа в фронтенд)
+# =============================================================================
+
+_AI_RATE_LOCK = threading.Lock()
+_AI_USER_TIMESTAMPS: Dict[str, Deque[float]] = {}
+
+
+def _enforce_ai_rate_limit(user_id: str) -> None:
+    """Ограничивает число AI-запросов на пользователя (по умолчанию 30 запросов/минуту)."""
+    now = time.monotonic()
+    cutoff = now - AI_RATE_LIMIT_WINDOW_SEC
+    with _AI_RATE_LOCK:
+        bucket = _AI_USER_TIMESTAMPS.get(user_id)
+        if bucket is None:
+            bucket = deque()
+            _AI_USER_TIMESTAMPS[user_id] = bucket
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+        if len(bucket) >= AI_RATE_LIMIT_PER_MIN:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=(
+                    f"Превышен лимит запросов AI ({AI_RATE_LIMIT_PER_MIN} в минуту). "
+                    "Повторите попытку через минуту."
+                ),
+            )
+        bucket.append(now)
+
+
+def _validate_ai_model(raw_model: str) -> str:
+    """Валидирует имя модели Gemini и блокирует специализированные не-мультимодальные модели."""
+    cleaned = raw_model.strip()
+    if cleaned.startswith("models/"):
+        cleaned = cleaned[len("models/") :]
+    if not MODEL_NAME_REGEX.match(cleaned):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Недопустимое имя модели AI",
+        )
+    lower = cleaned.lower()
+    if any(token in lower for token in DISALLOWED_MODEL_TOKENS):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Модель «{cleaned}» запрещена политикой прокси",
+        )
+    return cleaned
+
+
+def _require_server_gemini_key() -> str:
+    api_key = _load_gemini_api_key()
+    if not api_key:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                "На сервере не настроен GEMINI_API_KEY. "
+                "Укажите его в .env или в data/.gemini_api_key."
+            ),
+        )
+    return api_key
+
+
+@app.post("/api/v1/ai/generate")
+async def proxy_ai_generate(
+    req: AiGenerateRequest,
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> Response:
+    """Проксирует generateContent в Google Gemini API от имени авторизованного пользователя."""
+    _enforce_ai_rate_limit(current_user.user_id)
+    api_key = _require_server_gemini_key()
+    model = _validate_ai_model(req.model)
+
+    upstream_url = f"{GEMINI_API_BASE}/models/{model}:generateContent"
+    try:
+        async with httpx.AsyncClient(timeout=90.0) as client:
+            upstream = await client.post(
+                upstream_url,
+                params={"key": api_key},
+                json=req.payload,
+                headers={"Content-Type": "application/json"},
+            )
+    except httpx.TimeoutException as exc:
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail="Превышено время ожидания ответа от Gemini API",
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Не удалось связаться с Gemini API со стороны сервера",
+        ) from exc
+
+    media_type = upstream.headers.get("content-type", "application/json").split(";")[0]
+    return Response(
+        content=upstream.content,
+        status_code=upstream.status_code,
+        media_type=media_type or "application/json",
+    )
+
+
+@app.get("/api/v1/ai/models")
+async def proxy_ai_models(
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> Response:
+    """Возвращает список доступных моделей Gemini через серверный ключ."""
+    _enforce_ai_rate_limit(current_user.user_id)
+    api_key = _require_server_gemini_key()
+
+    upstream_url = f"{GEMINI_API_BASE}/models"
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            upstream = await client.get(
+                upstream_url,
+                params={"key": api_key},
+            )
+    except httpx.TimeoutException as exc:
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail="Превышено время ожидания списка моделей Gemini API",
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Не удалось получить список моделей Gemini API",
+        ) from exc
+
+    media_type = upstream.headers.get("content-type", "application/json").split(";")[0]
+    return Response(
+        content=upstream.content,
+        status_code=upstream.status_code,
+        media_type=media_type or "application/json",
+    )
+
 

@@ -79,26 +79,51 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
       onNotify: (m) => _notify(context, m),
     );
 
+    final accounts = ref.watch(champStateProvider).accounts;
+
+    void openAddAccount() {
+      showAddAccountModal(
+        context,
+        onNotify: (m) => _notify(context, m),
+      );
+    }
+
+    void requireWalletOr(VoidCallback action) {
+      if (accounts.isEmpty) {
+        _notify(context, 'Сначала добавьте хотя бы один кошелёк');
+        openAddAccount();
+        return;
+      }
+      action();
+    }
+
     final netWorthCard = NetWorthCard(
-      onAddExpense: () => showAddTransactionModal(
-        context,
-        type: TransactionType.expense,
-        onNotify: (m) => _notify(context, m),
+      onAddExpense: () => requireWalletOr(
+        () => showAddTransactionModal(
+          context,
+          type: TransactionType.expense,
+          onNotify: (m) => _notify(context, m),
+        ),
       ),
-      onAddIncome: () => showAddTransactionModal(
-        context,
-        type: TransactionType.income,
-        onNotify: (m) => _notify(context, m),
+      onAddIncome: () => requireWalletOr(
+        () => showAddTransactionModal(
+          context,
+          type: TransactionType.income,
+          onNotify: (m) => _notify(context, m),
+        ),
       ),
-      onTransfer: () => showTransferModal(
-        context,
-        onNotify: (m) => _notify(context, m),
+      onTransfer: () => requireWalletOr(
+        () => showTransferModal(
+          context,
+          onNotify: (m) => _notify(context, m),
+        ),
       ),
       onRefreshRates: () => _handleRefreshRates(context),
     );
 
     final smartInputCard = SmartInputCard(
       onNotify: (m) => _notify(context, m),
+      onAddAccount: openAddAccount,
       onOpenAiSettings: () => showAiSettingsModal(
         context,
         onNotify: (m) => _notify(context, m),
@@ -107,6 +132,11 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
 
     final accountsSection = AccountsSection(
       defaultVerticalOnMobile: isMobileNav,
+      onAddAccount: openAddAccount,
+      onLoadUaTemplate: () {
+        ref.read(champStateProvider.notifier).loadUaDefaultTemplate();
+        _notify(context, 'Загружен стандартный шаблон (UA): 8 кошельков');
+      },
       onSelectAccount: (acc) => showAccountStatementSheet(
         context,
         accountId: acc.id,

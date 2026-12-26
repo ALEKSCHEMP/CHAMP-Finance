@@ -254,6 +254,57 @@ class _AddTransactionFormState extends ConsumerState<_AddTransactionForm> {
     final subSuggestions =
         isExpense ? state.subCategoriesFor(_category) : const <String>[];
 
+    if (accounts.isEmpty) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          _ModalHeader(
+            title: isExpense ? 'Добавить расход' : 'Добавить доход',
+          ),
+          const SizedBox(height: 14),
+          Text(
+            'Сначала добавьте хотя бы один кошелёк, чтобы записывать операции.',
+            style: TextStyle(fontSize: 12.5, height: 1.45, color: c.textSecondary),
+          ),
+          const SizedBox(height: 18),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.end,
+            children: <Widget>[
+              ChampOutlineButton(
+                onPressed: () => Navigator.of(context).pop(),
+                minHeight: 40,
+                child: Text(
+                  'Закрыть',
+                  style: ChampTypography.mono(fontSize: 12, color: c.textPrimary),
+                ),
+              ),
+              const SizedBox(width: 8),
+              ChampPrimaryButton(
+                onPressed: () {
+                  Navigator.of(context).pop();
+                  showAddAccountModal(context, onNotify: widget.onNotify);
+                },
+                minHeight: 40,
+                child: Text(
+                  '+ Добавить кошелёк',
+                  style: ChampTypography.mono(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: c.accentText,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+      );
+    }
+
+    if (!accounts.any((a) => a.id == _accountId)) {
+      _accountId = accounts.first.id;
+    }
+
     return Form(
       key: _formKey,
       child: Column(
@@ -578,6 +629,60 @@ class _TransferFormState extends ConsumerState<_TransferForm> {
   Widget build(BuildContext context) {
     final c = context.champColors;
     final state = ref.watch(champStateProvider);
+    if (state.accounts.length < 2) {
+      final hasOne = state.accounts.length == 1;
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          const _ModalHeader(title: 'Перевод / Обмен валют'),
+          const SizedBox(height: 14),
+          Text(
+            hasOne
+                ? 'Для перевода между счетами добавьте хотя бы второй кошелёк.'
+                : 'Сначала добавьте хотя бы один кошелёк, чтобы управлять переводами.',
+            style: TextStyle(fontSize: 12.5, height: 1.45, color: c.textSecondary),
+          ),
+          const SizedBox(height: 18),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.end,
+            children: <Widget>[
+              ChampOutlineButton(
+                onPressed: () => Navigator.of(context).pop(),
+                minHeight: 40,
+                child: Text(
+                  'Закрыть',
+                  style: ChampTypography.mono(fontSize: 12, color: c.textPrimary),
+                ),
+              ),
+              const SizedBox(width: 8),
+              ChampPrimaryButton(
+                onPressed: () {
+                  Navigator.of(context).pop();
+                  showAddAccountModal(context, onNotify: widget.onNotify);
+                },
+                minHeight: 40,
+                child: Text(
+                  '+ Добавить кошелёк',
+                  style: ChampTypography.mono(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: c.accentText,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+      );
+    }
+
+    if (!state.accounts.any((a) => a.id == _fromId)) {
+      _fromId = state.accounts.first.id;
+    }
+    if (!state.accounts.any((a) => a.id == _toId)) {
+      _toId = state.accounts.last.id;
+    }
     final fromAcc = state.accountById(_fromId) ?? state.accounts.first;
     final toAcc = state.accountById(_toId) ?? state.accounts.last;
     final amount =
@@ -755,7 +860,18 @@ class _TransferFormState extends ConsumerState<_TransferForm> {
   }
 }
 
-/// 3. Modal for Editing an Account's name, balance, credit limit, or savings goal.
+/// 3a. Модальное окно создания нового кастомного кошелька / карты / криптосчёта.
+Future<Account?> showAddAccountModal(
+  BuildContext context, {
+  required ValueChanged<String> onNotify,
+}) {
+  return _showChampModal<Account>(
+    context,
+    _AccountEditorForm(account: null, onNotify: onNotify),
+  );
+}
+
+/// 3b. Модальное окно редактирования существующего счёта (название, банк, тип, валюта, баланс, лимит, цель, удаление).
 Future<void> showEditAccountModal(
   BuildContext context, {
   required Account account,
@@ -763,47 +879,74 @@ Future<void> showEditAccountModal(
 }) {
   return _showChampModal<void>(
     context,
-    _EditAccountForm(account: account, onNotify: onNotify),
+    _AccountEditorForm(account: account, onNotify: onNotify),
   );
 }
 
-class _EditAccountForm extends ConsumerStatefulWidget {
-  const _EditAccountForm({required this.account, required this.onNotify});
+class _AccountEditorForm extends ConsumerStatefulWidget {
+  const _AccountEditorForm({
+    required this.account,
+    required this.onNotify,
+  });
 
-  final Account account;
+  final Account? account;
   final ValueChanged<String> onNotify;
 
   @override
-  ConsumerState<_EditAccountForm> createState() => _EditAccountFormState();
+  ConsumerState<_AccountEditorForm> createState() => _AccountEditorFormState();
 }
 
-class _EditAccountFormState extends ConsumerState<_EditAccountForm> {
+class _AccountEditorFormState extends ConsumerState<_AccountEditorForm> {
+  static const List<String> _quickBanks = <String>[
+    'Monobank',
+    'ПриватБанк',
+    'Wise',
+    'Revolut',
+    'WhiteBIT',
+    'Binance',
+    'Наличные',
+  ];
+
   late final TextEditingController _nameCtrl;
+  late final TextEditingController _bankCtrl;
   late final TextEditingController _balanceCtrl;
   late final TextEditingController _limitCtrl;
   late final TextEditingController _goalCtrl;
+  late final TextEditingController _subtitleCtrl;
+
+  late AccountType _type;
+  late ChampCurrency _currency;
+
+  bool get _isEditing => widget.account != null;
 
   @override
   void initState() {
     super.initState();
-    _nameCtrl = TextEditingController(text: widget.account.name);
+    final acc = widget.account;
+    _nameCtrl = TextEditingController(text: acc?.name ?? '');
+    _bankCtrl = TextEditingController(text: acc?.bank ?? '');
     _balanceCtrl = TextEditingController(
-      text: widget.account.balance.toStringAsFixed(2),
+      text: acc != null ? acc.balance.toStringAsFixed(2) : '0',
     );
     _limitCtrl = TextEditingController(
-      text: (widget.account.creditLimit ?? 0).toStringAsFixed(0),
+      text: (acc?.creditLimit ?? 0).toStringAsFixed(0),
     );
     _goalCtrl = TextEditingController(
-      text: (widget.account.goal ?? 50000).toStringAsFixed(0),
+      text: (acc?.goal ?? 50000).toStringAsFixed(0),
     );
+    _subtitleCtrl = TextEditingController(text: acc?.subtitle ?? '');
+    _type = acc?.type ?? AccountType.card;
+    _currency = acc?.currency ?? ChampCurrency.uah;
   }
 
   @override
   void dispose() {
     _nameCtrl.dispose();
+    _bankCtrl.dispose();
     _balanceCtrl.dispose();
     _limitCtrl.dispose();
     _goalCtrl.dispose();
+    _subtitleCtrl.dispose();
     super.dispose();
   }
 
@@ -812,17 +955,176 @@ class _EditAccountFormState extends ConsumerState<_EditAccountForm> {
     return double.tryParse(cleaned) ?? fallback;
   }
 
+  String _accountTypeLabel(AccountType type) {
+    switch (type) {
+      case AccountType.card:
+        return 'Дебетовая карта';
+      case AccountType.credit:
+        return 'Кредитная карта';
+      case AccountType.envelope:
+        return 'Конверт / Накопления';
+      case AccountType.cash:
+        return 'Наличные';
+      case AccountType.crypto:
+        return 'Криптокошелёк';
+    }
+  }
+
+  void _applyBankPreset(String bank) {
+    setState(() {
+      _bankCtrl.text = bank;
+      if (!_isEditing) {
+        if (bank == 'Наличные') {
+          _type = AccountType.cash;
+        } else if (bank == 'WhiteBIT' || bank == 'Binance') {
+          _type = AccountType.crypto;
+          _currency = ChampCurrency.usdt;
+        } else if (bank == 'Revolut' || bank == 'Wise') {
+          _type = AccountType.card;
+          if (_currency == ChampCurrency.uah) {
+            _currency = ChampCurrency.eur;
+          }
+        }
+      }
+    });
+  }
+
+  Future<void> _confirmDelete() async {
+    final acc = widget.account;
+    if (acc == null) return;
+    final confirmed = await _showChampModal<bool>(
+      context,
+      Builder(
+        builder: (dialogContext) {
+          final c = dialogContext.champColors;
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              const _ModalHeader(title: 'Удалить кошелёк'),
+              const SizedBox(height: 10),
+              Text(
+                'Удалить кошелёк «${acc.name}»? Это действие уберёт счёт из вашего списка кошельков. История транзакций сохранится.',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  height: 1.45,
+                  color: c.textSecondary,
+                ),
+              ),
+              const SizedBox(height: 20),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: <Widget>[
+                  ChampOutlineButton(
+                    onPressed: () => Navigator.of(dialogContext).pop(false),
+                    minHeight: 40,
+                    child: Text(
+                      'Отмена',
+                      style: ChampTypography.mono(
+                        fontSize: 12,
+                        color: c.textPrimary,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  ChampPrimaryButton(
+                    onPressed: () => Navigator.of(dialogContext).pop(true),
+                    minHeight: 40,
+                    child: Text(
+                      'Удалить',
+                      style: ChampTypography.mono(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                        color: c.accentText,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          );
+        },
+      ),
+    );
+
+    if (confirmed == true && mounted) {
+      ref.read(champStateProvider.notifier).deleteAccount(acc.id);
+      Navigator.of(context).pop();
+      widget.onNotify('Кошелёк «${acc.name}» удалён');
+    }
+  }
+
+  void _submit() {
+    final name = _nameCtrl.text.trim();
+    if (name.isEmpty) {
+      widget.onNotify('Введите название кошелька');
+      return;
+    }
+    final bank = _bankCtrl.text.trim().isEmpty
+        ? (_type == AccountType.cash ? 'Наличные' : 'Личный')
+        : _bankCtrl.text.trim();
+    final subtitle = _subtitleCtrl.text.trim();
+    final isCredit = _type == AccountType.credit;
+    final acc = widget.account;
+
+    final balance = _parseNum(_balanceCtrl, acc?.balance ?? 0.0);
+    final limit = isCredit
+        ? _parseNum(_limitCtrl, acc?.creditLimit ?? 0.0)
+            .clamp(0.0, 1e12)
+            .toDouble()
+        : null;
+    final goal = _type == AccountType.envelope
+        ? _parseNum(_goalCtrl, acc?.goal ?? 50000.0)
+            .clamp(100.0, 1e12)
+            .toDouble()
+        : null;
+
+    final notifier = ref.read(champStateProvider.notifier);
+    if (acc == null) {
+      final created = notifier.addAccount(
+        name: name,
+        bank: bank,
+        type: _type,
+        currency: _currency,
+        balance: balance,
+        creditLimit: limit,
+        goal: goal,
+        subtitle: subtitle.isEmpty ? null : subtitle,
+      );
+      Navigator.of(context).pop(created);
+      widget.onNotify('Кошелёк «$name» добавлен');
+    } else {
+      notifier.updateAccount(
+        accountId: acc.id,
+        name: name,
+        bank: bank,
+        type: _type,
+        currency: _currency,
+        balance: balance,
+        creditLimit: limit,
+        goal: goal,
+        subtitle: subtitle,
+      );
+      Navigator.of(context).pop();
+      widget.onNotify('Счет «$name» обновлен');
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = context.champColors;
     final acc = widget.account;
+    final isCredit = _type == AccountType.credit;
 
-    // Живой предварительный расчет параметров кредитной карты.
-    final previewLimit = acc.isCredit
-        ? _parseNum(_limitCtrl, acc.creditLimit ?? 0).clamp(0.0, 1e12).toDouble()
+    // Живой предварительный расчёт параметров кредитной карты.
+    final previewLimit = isCredit
+        ? _parseNum(_limitCtrl, acc?.creditLimit ?? 0)
+            .clamp(0.0, 1e12)
+            .toDouble()
         : 0.0;
-    final previewAvailable =
-        acc.isCredit ? _parseNum(_balanceCtrl, acc.balance) : acc.balance;
+    final previewAvailable = isCredit
+        ? _parseNum(_balanceCtrl, acc?.balance ?? 0)
+        : (acc?.balance ?? 0);
     final previewUsed =
         previewLimit > previewAvailable ? (previewLimit - previewAvailable) : 0.0;
     final previewOwn =
@@ -830,27 +1132,134 @@ class _EditAccountFormState extends ConsumerState<_EditAccountForm> {
     final previewPct = previewLimit > 0
         ? ((previewUsed / previewLimit) * 100).round().clamp(0, 100)
         : 0;
-    final initialLimit = acc.creditLimit ?? 0.0;
+    final initialLimit = acc?.creditLimit ?? 0.0;
     final limitDelta = previewLimit - initialLimit;
+
+    final modalTitle = !_isEditing
+        ? 'Новый кошелёк'
+        : isCredit
+            ? 'Настройка кредитной карты'
+            : 'Редактирование счета';
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: <Widget>[
-        _ModalHeader(
-          title: acc.isCredit
-              ? 'Настройка кредитной карты'
-              : 'Редактирование счета',
-        ),
-        const SizedBox(height: 16),
-        const _FieldLabel('Название счета'),
+        _ModalHeader(title: modalTitle),
+        const SizedBox(height: 14),
+        const _FieldLabel('Название кошелька'),
         TextField(
+          key: const ValueKey<String>('account_name_field'),
           controller: _nameCtrl,
           style: TextStyle(fontSize: 14, color: c.textPrimary),
+          decoration: const InputDecoration(
+            hintText: 'Например: Revolut EUR, Monobank Black, Binance USDT',
+          ),
         ),
-        if (acc.isCredit) ...[
+        const SizedBox(height: 12),
+        const _FieldLabel('Банк / Платформа'),
+        TextField(
+          key: const ValueKey<String>('account_bank_field'),
+          controller: _bankCtrl,
+          onChanged: (_) => setState(() {}),
+          style: TextStyle(fontSize: 13.5, color: c.textPrimary),
+          decoration: const InputDecoration(
+            hintText: 'Monobank, ПриватБанк, Wise, Revolut, Binance...',
+          ),
+        ),
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          children: _quickBanks.map((bank) {
+            final active =
+                _bankCtrl.text.trim().toLowerCase() == bank.toLowerCase();
+            return GestureDetector(
+              onTap: () => _applyBankPreset(bank),
+              child: ChampBadge(label: bank, inverted: active),
+            );
+          }).toList(),
+        ),
+        const SizedBox(height: 12),
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Expanded(
+              flex: 5,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  const _FieldLabel('Тип счёта'),
+                  DropdownButtonFormField<AccountType>(
+                    key: const ValueKey<String>('account_type_dropdown'),
+                    value: _type,
+                    isExpanded: true,
+                    dropdownColor: c.bgPrimary,
+                    style: ChampTypography.mono(
+                      fontSize: 12,
+                      color: c.textPrimary,
+                    ),
+                    items: AccountType.values
+                        .map(
+                          (t) => DropdownMenuItem<AccountType>(
+                            value: t,
+                            child: Text(
+                              _accountTypeLabel(t),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        )
+                        .toList(),
+                    onChanged: (v) {
+                      if (v != null) setState(() => _type = v);
+                    },
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              flex: 4,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  const _FieldLabel('Валюта'),
+                  DropdownButtonFormField<ChampCurrency>(
+                    key: const ValueKey<String>('account_currency_dropdown'),
+                    value: _currency,
+                    isExpanded: true,
+                    dropdownColor: c.bgPrimary,
+                    style: ChampTypography.mono(
+                      fontSize: 12,
+                      color: c.textPrimary,
+                    ),
+                    items: ChampCurrency.values
+                        .map(
+                          (curr) => DropdownMenuItem<ChampCurrency>(
+                            value: curr,
+                            child: Text(
+                              '${curr.code} (${curr.symbol})',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        )
+                        .toList(),
+                    onChanged: (v) {
+                      if (v != null) setState(() => _currency = v);
+                    },
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+        if (isCredit) ...[
           const SizedBox(height: 14),
-          _FieldLabel('Кредитный лимит (тело кредита, ${acc.currency.symbol})'),
+          _FieldLabel(
+            'Кредитный лимит (тело кредита, ${_currency.symbol})',
+          ),
           TextField(
             controller: _limitCtrl,
             onChanged: (_) => setState(() {}),
@@ -860,7 +1269,7 @@ class _EditAccountFormState extends ConsumerState<_EditAccountForm> {
               hintText: 'Например: 70000 или 150000',
             ),
           ),
-          if (limitDelta != 0 && initialLimit > 0) ...[
+          if (acc != null && limitDelta != 0 && initialLimit > 0) ...[
             const SizedBox(height: 6),
             Align(
               alignment: Alignment.centerLeft,
@@ -875,7 +1284,7 @@ class _EditAccountFormState extends ConsumerState<_EditAccountForm> {
                 child: Padding(
                   padding: const EdgeInsets.symmetric(vertical: 2),
                   child: Text(
-                    '↻ Сдвинуть доступный остаток на ${limitDelta > 0 ? '+' : ''}${MoneyFormatter.format(limitDelta, acc.currency)} (сохранить долг)',
+                    '↻ Сдвинуть доступный остаток на ${limitDelta > 0 ? '+' : ''}${MoneyFormatter.format(limitDelta, _currency)} (сохранить долг)',
                     style: ChampTypography.mono(
                       fontSize: 10.5,
                       color: c.textSecondary,
@@ -886,8 +1295,9 @@ class _EditAccountFormState extends ConsumerState<_EditAccountForm> {
             ),
           ],
           const SizedBox(height: 14),
-          _FieldLabel('Доступный остаток на карте (${acc.currency.symbol})'),
+          _FieldLabel('Доступный остаток на карте (${_currency.symbol})'),
           TextField(
+            key: const ValueKey<String>('account_balance_field'),
             controller: _balanceCtrl,
             onChanged: (_) => setState(() {}),
             keyboardType: const TextInputType.numberWithOptions(
@@ -926,7 +1336,7 @@ class _EditAccountFormState extends ConsumerState<_EditAccountForm> {
                     const SizedBox(width: 8),
                     Flexible(
                       child: Text(
-                        '${MoneyFormatter.format(previewUsed, acc.currency)} ($previewPct%)',
+                        '${MoneyFormatter.format(previewUsed, _currency)} ($previewPct%)',
                         overflow: TextOverflow.ellipsis,
                         textAlign: TextAlign.right,
                         style: ChampTypography.mono(
@@ -956,8 +1366,8 @@ class _EditAccountFormState extends ConsumerState<_EditAccountForm> {
                     Flexible(
                       child: Text(
                         previewOwn > 0
-                            ? '+${MoneyFormatter.format(previewOwn, acc.currency)}'
-                            : MoneyFormatter.format(0, acc.currency),
+                            ? '+${MoneyFormatter.format(previewOwn, _currency)}'
+                            : MoneyFormatter.format(0, _currency),
                         overflow: TextOverflow.ellipsis,
                         textAlign: TextAlign.right,
                         style: ChampTypography.mono(
@@ -988,64 +1398,59 @@ class _EditAccountFormState extends ConsumerState<_EditAccountForm> {
           ),
         ] else ...[
           const SizedBox(height: 14),
-          _FieldLabel('Текущий баланс (${acc.currency.code})'),
+          _FieldLabel('Текущий баланс (${_currency.code})'),
           TextField(
+            key: const ValueKey<String>('account_balance_field'),
             controller: _balanceCtrl,
             keyboardType: const TextInputType.numberWithOptions(
               decimal: true,
               signed: true,
             ),
             style: ChampTypography.mono(fontSize: 14, color: c.textPrimary),
+            decoration: const InputDecoration(hintText: '0.00'),
           ),
         ],
-        if (acc.type == AccountType.envelope) ...[
+        if (_type == AccountType.envelope) ...[
           const SizedBox(height: 14),
-          const _FieldLabel('Цель накопления (UAH)'),
+          _FieldLabel('Цель накопления (${_currency.code})'),
           TextField(
             controller: _goalCtrl,
             keyboardType: const TextInputType.numberWithOptions(decimal: true),
             style: ChampTypography.mono(fontSize: 14, color: c.textPrimary),
           ),
         ],
-        const SizedBox(height: 20),
-        Row(
-          mainAxisAlignment: MainAxisAlignment.end,
+        const SizedBox(height: 12),
+        const _FieldLabel('Заметка / тег (опционально)'),
+        TextField(
+          key: const ValueKey<String>('account_subtitle_field'),
+          controller: _subtitleCtrl,
+          style: TextStyle(fontSize: 13, color: c.textPrimary),
+          decoration: const InputDecoration(
+            hintText: 'Например: Основная карта, Зарплата, Стейблкоин',
+          ),
+        ),
+        const SizedBox(height: 18),
+        Wrap(
+          alignment: WrapAlignment.end,
+          spacing: 8,
+          runSpacing: 8,
           children: <Widget>[
             ChampOutlineButton(
               onPressed: () => Navigator.of(context).pop(),
               minHeight: 40,
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
               child: Text(
                 'Отмена',
                 style: ChampTypography.mono(fontSize: 12, color: c.textPrimary),
               ),
             ),
-            const SizedBox(width: 8),
             ChampPrimaryButton(
-              onPressed: () {
-                final balance = _parseNum(_balanceCtrl, acc.balance);
-                final limit = acc.isCredit
-                    ? _parseNum(_limitCtrl, acc.creditLimit ?? 0)
-                        .clamp(0.0, 1e12)
-                        .toDouble()
-                    : null;
-                final goal = acc.type == AccountType.envelope
-                    ? _parseNum(_goalCtrl, acc.goal ?? 50000)
-                        .clamp(100.0, 1e12)
-                        .toDouble()
-                    : null;
-                ref.read(champStateProvider.notifier).updateAccount(
-                      accountId: acc.id,
-                      name: _nameCtrl.text,
-                      balance: balance,
-                      creditLimit: limit,
-                      goal: goal,
-                    );
-                Navigator.of(context).pop();
-                widget.onNotify('Счет «${_nameCtrl.text.trim()}» обновлен');
-              },
+              key: const ValueKey<String>('account_save_button'),
+              onPressed: _submit,
               minHeight: 40,
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
               child: Text(
-                'Обновить',
+                _isEditing ? 'Обновить' : 'Создать кошелёк',
                 style: ChampTypography.mono(
                   fontSize: 12,
                   fontWeight: FontWeight.w700,
@@ -1055,6 +1460,38 @@ class _EditAccountFormState extends ConsumerState<_EditAccountForm> {
             ),
           ],
         ),
+        if (_isEditing) ...[
+          const SizedBox(height: 14),
+          Container(
+            padding: const EdgeInsets.only(top: 12),
+            decoration: BoxDecoration(
+              border: Border(top: BorderSide(color: c.border)),
+            ),
+            child: ChampOutlineButton(
+              key: const ValueKey<String>('account_delete_button'),
+              onPressed: _confirmDelete,
+              minHeight: 40,
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: <Widget>[
+                  Icon(
+                    Icons.delete_outline_rounded,
+                    size: 15,
+                    color: c.textSecondary,
+                  ),
+                  const SizedBox(width: 6),
+                  Text(
+                    'Удалить кошелёк',
+                    style: ChampTypography.mono(
+                      fontSize: 11.5,
+                      color: c.textSecondary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
       ],
     );
   }
@@ -1323,7 +1760,7 @@ Future<bool> showCleanSlateConfirmModal(
             const _ModalHeader(title: 'Начать с чистого листа'),
             const SizedBox(height: 10),
             Text(
-              'Все счета останутся в портфеле, но их балансы и кредитный долг станут 0, история транзакций будет очищена, а в целях останется базовый «Резервный фонд» с 0. Это действие сохранится локально.',
+              'Все текущие кошельки, транзакции и цели будут удалены, профиль откроется с чистого листа, а текущая облачная сессия будет отвязана (вы сможете войти в новый аккаунт или создать свои кошельки).',
               style: TextStyle(
                 fontSize: 12.5,
                 height: 1.45,
@@ -1356,7 +1793,7 @@ Future<bool> showCleanSlateConfirmModal(
                   },
                   minHeight: 40,
                   child: Text(
-                    'Обнулить всё',
+                    'Очистить всё',
                     style: ChampTypography.mono(
                       fontSize: 12,
                       fontWeight: FontWeight.w700,
@@ -1373,7 +1810,7 @@ Future<bool> showCleanSlateConfirmModal(
   );
 
   if (confirmed == true) {
-    onNotify('Счета и история обнулены. Можно начинать с чистого листа');
+    onNotify('Профиль очищен. Можно добавлять свои кошельки с чистого листа');
     return true;
   }
   return false;
@@ -1664,6 +2101,14 @@ class _AiSettingsFormState extends ConsumerState<_AiSettingsForm> {
   Widget build(BuildContext context) {
     final c = context.champColors;
     final hasSavedKey = ref.watch(geminiApiKeyProvider).isNotEmpty;
+    final isCloudConnected = ref.watch(vaultSyncStateProvider).isConnected;
+    final hasServerProxy = !hasSavedKey && isCloudConnected;
+
+    final badgeLabel = hasSavedKey
+        ? 'ЛИЧНЫЙ КЛЮЧ GEMINI'
+        : hasServerProxy
+            ? 'CLOUD AI (СЕРВЕР)'
+            : 'ЛОКАЛЬНЫЙ РЕЖИМ';
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1674,14 +2119,35 @@ class _AiSettingsFormState extends ConsumerState<_AiSettingsForm> {
         Row(
           children: <Widget>[
             ChampBadge(
-              label: hasSavedKey ? 'GEMINI 2.5 FLASH' : 'ЛОКАЛЬНЫЙ РЕЖИМ',
-              inverted: hasSavedKey,
+              label: badgeLabel,
+              inverted: hasSavedKey || hasServerProxy,
             ),
           ],
         ),
         const SizedBox(height: 10),
+        if (hasServerProxy) ...[
+          Container(
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: c.bgSecondary,
+              borderRadius: BorderRadius.circular(8),
+              border: Border.all(color: c.borderStrong),
+            ),
+            child: Text(
+              'Встроенный серверный AI активен (личный ключ не требуется)',
+              style: ChampTypography.mono(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w700,
+                color: c.textPrimary,
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+        ],
         Text(
-          'Укажите API-ключ из Google AI Studio для распознавания сложных мульти-фраз и фото чеков через Gemini Vision. Без ключа автоматически работает локальный парсер.',
+          hasServerProxy
+              ? 'Все запросы (текст, голос и сканер чеков) автоматически идут через ваш облачный сервер. При желании вы можете указать личный ключ Google AI Studio ниже.'
+              : 'Войдите в облачный аккаунт для встроенного AI или укажите свой API-ключ из Google AI Studio для распознавания сложных фраз, голоса и фото чеков.',
           style: TextStyle(
             fontSize: 12,
             height: 1.45,
@@ -1689,7 +2155,7 @@ class _AiSettingsFormState extends ConsumerState<_AiSettingsForm> {
           ),
         ),
         const SizedBox(height: 14),
-        const _FieldLabel('Gemini API Key (Google AI Studio)'),
+        const _FieldLabel('Личный Gemini API Key (опционально)'),
         TextField(
           controller: _keyCtrl,
           obscureText: _obscureKey,
@@ -1755,7 +2221,9 @@ class _AiSettingsFormState extends ConsumerState<_AiSettingsForm> {
                         if (!context.mounted) return;
                         Navigator.of(context).pop();
                         widget.onNotify(
-                          'Ключ Gemini удален, активен локальный парсер',
+                          isCloudConnected
+                              ? 'Личный ключ удалён, активен встроенный серверный AI'
+                              : 'Ключ Gemini удален, активен локальный парсер',
                         );
                       },
                 minHeight: 36,
@@ -1792,8 +2260,10 @@ class _AiSettingsFormState extends ConsumerState<_AiSettingsForm> {
                 Navigator.of(context).pop();
                 widget.onNotify(
                   key.isNotEmpty
-                      ? 'API-ключ Gemini сохранен (модель 3.8 Flash)'
-                      : 'Ключ очищен, активен локальный парсер',
+                      ? 'Личный API-ключ Gemini сохранен'
+                      : isCloudConnected
+                          ? 'Личный ключ очищен, активен встроенный серверный AI'
+                          : 'Ключ очищен, активен локальный парсер',
                 );
               },
               minHeight: 40,
@@ -2030,26 +2500,45 @@ class _GoalFormState extends ConsumerState<_GoalForm> {
           ],
           const SizedBox(height: 14),
           const _FieldLabel('Счёт хранения'),
-          DropdownButtonFormField<String>(
-            value: _linkedAccountId,
-            isExpanded: true,
-            dropdownColor: c.bgPrimary,
-            style: ChampTypography.mono(fontSize: 12.5, color: c.textPrimary),
-            items: accounts
-                .map(
-                  (a) => DropdownMenuItem<String>(
-                    value: a.id,
-                    child: Text(
-                      '${a.name} (${a.currency.code})',
-                      overflow: TextOverflow.ellipsis,
+          if (accounts.isEmpty)
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: c.bgSecondary,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: c.border),
+              ),
+              child: Text(
+                'Кошельки ещё не добавлены — счёт можно привязать позже.',
+                style: ChampTypography.mono(
+                  fontSize: 11,
+                  color: c.textSecondary,
+                ),
+              ),
+            )
+          else
+            DropdownButtonFormField<String>(
+              value: accounts.any((a) => a.id == _linkedAccountId)
+                  ? _linkedAccountId
+                  : accounts.first.id,
+              isExpanded: true,
+              dropdownColor: c.bgPrimary,
+              style: ChampTypography.mono(fontSize: 12.5, color: c.textPrimary),
+              items: accounts
+                  .map(
+                    (a) => DropdownMenuItem<String>(
+                      value: a.id,
+                      child: Text(
+                        '${a.name} (${a.currency.code})',
+                        overflow: TextOverflow.ellipsis,
+                      ),
                     ),
-                  ),
-                )
-                .toList(),
-            onChanged: (v) {
-              if (v != null) setState(() => _linkedAccountId = v);
-            },
-          ),
+                  )
+                  .toList(),
+              onChanged: (v) {
+                if (v != null) setState(() => _linkedAccountId = v);
+              },
+            ),
           const SizedBox(height: 14),
           const _FieldLabel('Процент от дохода (0% — только ручное накопление)'),
           TextFormField(
@@ -2151,7 +2640,11 @@ class _ContributeGoalFormState extends ConsumerState<_ContributeGoalForm> {
   void initState() {
     super.initState();
     final accounts = ref.read(champStateProvider).accounts;
-    // По умолчанию предлагаем счет, отличный от счета хранения цели (например Monobank Black).
+    if (accounts.isEmpty) {
+      _fromAccountId = '';
+      return;
+    }
+    // По умолчанию предлагаем счет, отличный от счета хранения цели.
     final preferred = accounts.firstWhere(
       (a) => a.id != widget.goal.linkedAccountId,
       orElse: () => accounts.first,
@@ -2170,6 +2663,54 @@ class _ContributeGoalFormState extends ConsumerState<_ContributeGoalForm> {
     final c = context.champColors;
     final state = ref.watch(champStateProvider);
     final goal = widget.goal;
+    if (state.accounts.isEmpty) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          _ModalHeader(title: 'Пополнить цель «${goal.title}»'),
+          const SizedBox(height: 14),
+          Text(
+            'Сначала добавьте хотя бы один кошелёк, чтобы пополнять цель.',
+            style: TextStyle(fontSize: 12.5, height: 1.45, color: c.textSecondary),
+          ),
+          const SizedBox(height: 18),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.end,
+            children: <Widget>[
+              ChampOutlineButton(
+                onPressed: () => Navigator.of(context).pop(),
+                minHeight: 40,
+                child: Text(
+                  'Закрыть',
+                  style: ChampTypography.mono(fontSize: 12, color: c.textPrimary),
+                ),
+              ),
+              const SizedBox(width: 8),
+              ChampPrimaryButton(
+                onPressed: () {
+                  Navigator.of(context).pop();
+                  showAddAccountModal(context, onNotify: widget.onNotify);
+                },
+                minHeight: 40,
+                child: Text(
+                  '+ Добавить кошелёк',
+                  style: ChampTypography.mono(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: c.accentText,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+      );
+    }
+
+    if (!state.accounts.any((a) => a.id == _fromAccountId)) {
+      _fromAccountId = state.accounts.first.id;
+    }
     final fromAcc = state.accountById(_fromAccountId) ?? state.accounts.first;
     final linkedAcc = state.accountById(goal.linkedAccountId);
     final amount = double.tryParse(

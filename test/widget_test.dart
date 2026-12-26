@@ -8,6 +8,7 @@ import 'package:champ_finance/core/utils/money_formatter.dart';
 import 'package:champ_finance/features/security/biometric_lock_screen.dart';
 import 'package:champ_finance/features/security/champ_launch_splash.dart';
 import 'package:champ_finance/features/security/glass_brand_widgets.dart';
+import 'package:champ_finance/features/security/sync_security_modal.dart';
 import 'package:champ_finance/features/smart_input/receipt_scanner_dialog.dart';
 import 'package:champ_finance/models/models.dart';
 import 'package:champ_finance/services/biometric_auth_service.dart';
@@ -81,6 +82,8 @@ void main() {
       (WidgetTester tester) async {
     SharedPreferences.setMockInitialValues(<String, Object>{});
     final prefs = await SharedPreferences.getInstance();
+    final storage = StorageService(prefs);
+    await storage.saveState(StorageService.createDefaultState());
 
     tester.view.physicalSize = const Size(1280, 960);
     tester.view.devicePixelRatio = 1.0;
@@ -92,7 +95,7 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
-          storageServiceProvider.overrideWithValue(StorageService(prefs)),
+          storageServiceProvider.overrideWithValue(storage),
         ],
         child: const ChampFinanceApp(
           autoSyncRatesOnStart: false,
@@ -225,6 +228,8 @@ void main() {
       (WidgetTester tester) async {
     SharedPreferences.setMockInitialValues(<String, Object>{});
     final prefs = await SharedPreferences.getInstance();
+    final storage = StorageService(prefs);
+    await storage.saveState(StorageService.createDefaultState());
 
     tester.view.physicalSize = const Size(375, 812);
     tester.view.devicePixelRatio = 1.0;
@@ -236,7 +241,7 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
-          storageServiceProvider.overrideWithValue(StorageService(prefs)),
+          storageServiceProvider.overrideWithValue(storage),
         ],
         child: const ChampFinanceApp(
           autoSyncRatesOnStart: false,
@@ -325,7 +330,9 @@ void main() {
     expect(find.text('НАСТРОЙКА КРЕДИТНОЙ КАРТЫ'), findsOneWidget);
     expect(find.textContaining('Кредитный лимит'), findsOneWidget);
     expect(find.textContaining('Доступный остаток на карте'), findsOneWidget);
-    await tester.tap(find.text('Отмена'));
+    final cancelCreditBtn = find.text('Отмена');
+    await tester.ensureVisible(cancelCreditBtn);
+    await tester.tap(cancelCreditBtn);
     await tester.pumpAndSettle();
     await tester.tap(
       find.byKey(const ValueKey<String>('statement_close_button')),
@@ -355,6 +362,8 @@ void main() {
       (WidgetTester tester) async {
     SharedPreferences.setMockInitialValues(<String, Object>{});
     final prefs = await SharedPreferences.getInstance();
+    final storage = StorageService(prefs);
+    await storage.saveState(StorageService.createDefaultState());
 
     tester.view.physicalSize = const Size(430, 932);
     tester.view.devicePixelRatio = 1.0;
@@ -370,7 +379,7 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
-          storageServiceProvider.overrideWithValue(StorageService(prefs)),
+          storageServiceProvider.overrideWithValue(storage),
         ],
         child: const ChampFinanceApp(
           autoSyncRatesOnStart: false,
@@ -682,6 +691,7 @@ void main() {
     SharedPreferences.setMockInitialValues(<String, Object>{});
     final prefs = await SharedPreferences.getInstance();
     final storage = StorageService(prefs);
+    await storage.saveState(StorageService.createDefaultState());
     await storage.saveGeminiApiKey('AIza-widget-voice-key');
 
     final mockClient = MockClient((http.Request request) async {
@@ -849,6 +859,7 @@ void main() {
     SharedPreferences.setMockInitialValues(<String, Object>{});
     final prefs = await SharedPreferences.getInstance();
     final storage = StorageService(prefs);
+    await storage.saveState(StorageService.createDefaultState());
 
     tester.view.physicalSize = const Size(375, 812);
     tester.view.devicePixelRatio = 1.0;
@@ -1120,6 +1131,7 @@ void main() {
     SharedPreferences.setMockInitialValues(<String, Object>{});
     final prefs = await SharedPreferences.getInstance();
     final storage = StorageService(prefs);
+    await storage.saveState(StorageService.createDefaultState());
     await storage.saveGeminiApiKey('AIza-test-batch-vision');
 
     var prewarmCalls = 0;
@@ -1570,6 +1582,7 @@ void main() {
     SharedPreferences.setMockInitialValues(<String, Object>{});
     final prefs = await SharedPreferences.getInstance();
     final storage = StorageService(prefs);
+    await storage.saveState(StorageService.createDefaultState());
 
     final fakeVoice = _FakeVoiceRecorderBridge(
       nextStart: const VoiceStartResult(
@@ -1673,6 +1686,198 @@ void main() {
     expect(
       storage.loadState().accountById('privat_payout')!.balance,
       closeTo(beforePrivat - 190.0, 0.01),
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'Чистый лист: при первом запуске на 375x812 нет кошельков, виден баннер AI и стартовый блок с загрузкой UA-шаблона без overflow',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    final prefs = await SharedPreferences.getInstance();
+    final storage = StorageService(prefs);
+
+    tester.view.physicalSize = const Size(375, 812);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          storageServiceProvider.overrideWithValue(storage),
+        ],
+        child: const ChampFinanceApp(
+          autoSyncRatesOnStart: false,
+          autoSyncRemoteVaultOnStart: false,
+          playLaunchAnimation: false,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // На вкладке «Обзор» показан баннер, что кошельков пока нет.
+    expect(
+      find.byKey(const ValueKey<String>('smart_input_no_accounts_banner')),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const ValueKey<String>('smart_input_quick_add_account_button')),
+      findsOneWidget,
+    );
+
+    // Переходим на вкладку «Кошельки» — видим пустое состояние без чужих карт.
+    await tester.tap(find.text('Кошельки'));
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey<String>('accounts_empty_state')),
+      findsOneWidget,
+    );
+    expect(find.text('КОШЕЛЬКИ НЕ ДОБАВЛЕНЫ'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey<String>('accounts_add_first_button')),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const ValueKey<String>('accounts_load_ua_template_button')),
+      findsOneWidget,
+    );
+    expect(tester.takeException(), isNull);
+
+    // Нажатие «Загрузить стандартный шаблон (UA)» добавляет 8 кошельков в 1 тап.
+    await tester.tap(
+      find.byKey(const ValueKey<String>('accounts_load_ua_template_button')),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('СЧЕТА И КОШЕЛЬКИ (8)'), findsOneWidget);
+    expect(find.text('Monobank Black'), findsOneWidget);
+    expect(storage.loadState().accounts.length, 8);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'Чистый лист: создание кастомного кошелька Revolut EUR через форму на 375x812 без overflow',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    final prefs = await SharedPreferences.getInstance();
+    final storage = StorageService(prefs);
+
+    tester.view.physicalSize = const Size(375, 812);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          storageServiceProvider.overrideWithValue(storage),
+        ],
+        child: const ChampFinanceApp(
+          autoSyncRatesOnStart: false,
+          autoSyncRemoteVaultOnStart: false,
+          playLaunchAnimation: false,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('Кошельки'));
+    await tester.pumpAndSettle();
+
+    await tester.tap(
+      find.byKey(const ValueKey<String>('accounts_add_first_button')),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.enterText(
+      find.byKey(const ValueKey<String>('account_name_field')),
+      'Revolut EUR',
+    );
+    final revolutChip = find.text('Revolut');
+    await tester.ensureVisible(revolutChip);
+    await tester.tap(revolutChip);
+    await tester.pumpAndSettle();
+
+    await tester.enterText(
+      find.byKey(const ValueKey<String>('account_balance_field')),
+      '1250',
+    );
+    final saveBtn = find.byKey(const ValueKey<String>('account_save_button'));
+    await tester.ensureVisible(saveBtn);
+    await tester.tap(saveBtn);
+    await tester.pumpAndSettle();
+
+    expect(find.text('СЧЕТА И КОШЕЛЬКИ (1)'), findsOneWidget);
+    expect(find.text('Revolut EUR'), findsOneWidget);
+    final savedState = storage.loadState();
+    expect(savedState.accounts.length, 1);
+    expect(savedState.accounts.first.name, 'Revolut EUR');
+    expect(savedState.accounts.first.bank, 'Revolut');
+    expect(savedState.accounts.first.currency, ChampCurrency.eur);
+    expect(savedState.accounts.first.balance, closeTo(1250.0, 0.01));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'SyncSecurityModal: экран регистрации на 375x812 показывает опциональное поле инвайт-кода без overflow',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues(<String, Object>{});
+    final prefs = await SharedPreferences.getInstance();
+    final storage = StorageService(prefs);
+
+    tester.view.physicalSize = const Size(375, 812);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          storageServiceProvider.overrideWithValue(storage),
+        ],
+        child: MaterialApp(
+          theme: ChampTheme.oledDark,
+          home: Scaffold(
+            body: Builder(
+              builder: (context) => ElevatedButton(
+                key: const ValueKey<String>('open_sync_modal_btn'),
+                onPressed: () {
+                  showSyncAndSecurityModal(
+                    context,
+                    onNotify: (_) {},
+                  );
+                },
+                child: const Text('Облако'),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const ValueKey<String>('open_sync_modal_btn')));
+    await tester.pumpAndSettle();
+
+    // В режиме «Вход» поля инвайт-кода нет.
+    expect(
+      find.byKey(const ValueKey<String>('register_invite_code_field')),
+      findsNothing,
+    );
+
+    // Переключаемся в режим «Регистрация» -> появляется поле инвайт-кода без overflow.
+    await tester.tap(find.text('Регистрация'));
+    await tester.pumpAndSettle();
+
+    expect(
+      find.byKey(const ValueKey<String>('register_invite_code_field')),
+      findsOneWidget,
     );
     expect(tester.takeException(), isNull);
   });

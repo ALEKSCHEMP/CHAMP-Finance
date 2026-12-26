@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 import '../core/utils/money_formatter.dart';
 import '../features/smart_input/smart_input_parser.dart';
 import '../models/models.dart';
+import 'remote_vault_service.dart';
 import 'storage_service.dart';
 
 /// Изображение из пакетного чанка CHAMP Vision (имя файла, байты и MIME-тип).
@@ -227,19 +228,42 @@ class AiConnectionCheckResult {
   final String message;
 }
 
+/// Внутренняя конфигурация маршрута AI-запроса:
+/// - либо прямой вызов Google Gemini API с личным ключом пользователя;
+/// - либо безопасный вызов через серверный FastAPI-прокси (`POST /api/v1/ai/generate`, `GET /api/v1/ai/models`).
+class _AiEndpoint {
+  const _AiEndpoint.direct(this.apiKey)
+      : serverUrl = '',
+        jwtToken = '',
+        isProxy = false;
+
+  const _AiEndpoint.proxy({
+    required this.serverUrl,
+    required this.jwtToken,
+  })  : apiKey = '',
+        isProxy = true;
+
+  final String apiKey;
+  final String serverUrl;
+  final String jwtToken;
+  final bool isProxy;
+
+  String get cacheIdentity =>
+      isProxy ? 'proxy:$serverUrl' : 'direct:$apiKey';
+}
+
 /// Сервис интеграции с Google Gemini API (`gemini-3.8-flash`) через REST и Structured JSON Output.
 ///
-/// Поддерживает:
-/// 1. Разбор одной или нескольких транзакций из естественного языка (`parseNaturalLanguageTransactions`).
-/// 2. Мультимодальный анализ фото чеков и скриншотов мобильного банкинга (`parseReceiptImage`)
-///    с автоматическим фолбэком модели через `GET /v1beta/models` при HTTP 404/400.
-/// 3. Прямой AI-разбор голосовых записей (`parseVoiceAudio`) с возвратом расшифровки и транзакций.
-/// 4. Бесшовный автоматический откат на локальный `SmartInputParser` при отсутствии ключа или сети.
+/// Маршрутизация запросов (3 уровня приоритета):
+/// 1. Личный API-ключ пользователя (прямой запрос в `generativelanguage.googleapis.com`).
+/// 2. Авторизованная облачная сессия DigitalOcean (`POST /api/v1/ai/generate` и `GET /api/v1/ai/models` с Bearer JWT).
+/// 3. Локальный `SmartInputParser` (для текста) либо понятная подсказка о входе в облако / настройке ключа.
 class GeminiAiService {
   GeminiAiService({
     http.Client? httpClient,
     StorageService? storageService,
     this.apiKeyProvider,
+    this.remoteVaultConfigProvider,
     String? initialModel,
     this.retryDelays = defaultRetryDelays,
   })  : _client = httpClient ?? http.Client(),
@@ -255,9 +279,14 @@ class GeminiAiService {
     }
   }
 
+  /// Единое сообщение при отсутствии личного ключа и облачной сессии.
+  static const String noAiAccessMessage =
+      'Войдите в облачный аккаунт для встроенного AI или укажите свой Gemini API-ключ в настройках';
+
   final http.Client _client;
   final StorageService? _storage;
   final String Function()? apiKeyProvider;
+  final RemoteVaultConfig Function()? remoteVaultConfigProvider;
 
   /// Задержки между автоматическими повторами при сетевых обрывах и `HTTP 503` / `HTTP 429`.
   final List<Duration> retryDelays;
@@ -307,9 +336,9 @@ class GeminiAiService {
   /// Время последнего тихого прогрева соединения (`prewarmConnection`).
   DateTime? _lastPrewarmAt;
 
-  /// Кэш доступных мультимодальных моделей текущей сессии (заполняется из `/v1beta/models`).
+  /// Кэш доступных мультимодальных моделей текущей сессии (заполняется из `/v1beta/models` или `/api/v1/ai/models`).
   List<String> _cachedAvailableModels = const <String>[];
-  String? _cachedModelsApiKey;
+  String? _cachedModelsIdentity;
 
   /// Текущая активная модель Gemini (может автоматически обновиться при фолбэке).
   String get activeModel => _activeModel;
@@ -318,7 +347,8 @@ class GeminiAiService {
   List<String> get cachedAvailableModels =>
       List<String>.unmodifiable(_cachedAvailableModels);
 
-  /// Тихий фоновый «прогрев» DNS/TLS-соединения к Gemini API и кэша доступных моделей.
+  /// Тихий фоновый «прогрев» DNS/TLS-соединения к Gemini API (или серверному AI-прокси)
+  /// и кэша доступных моделей.
   ///
   /// Выполняется не чаще 1 раза в 45 секунд с коротким таймаутом `5 сек`.
   /// Полностью подавляет любые сетевые/HTTP-ошибки и никогда не нарушает работу UI.
@@ -326,28 +356,29 @@ class GeminiAiService {
     String? apiKey,
     Duration timeout = const Duration(seconds: 5),
   }) async {
-    final resolvedKey = _resolveApiKey(apiKey);
-    if (resolvedKey.isEmpty) return;
+    final endpoint = _resolveEndpoint(overrideKey: apiKey);
+    if (endpoint == null) return;
 
     final now = DateTime.now();
     if (_lastPrewarmAt != null &&
-        _cachedModelsApiKey == resolvedKey &&
+        _cachedModelsIdentity == endpoint.cacheIdentity &&
         now.difference(_lastPrewarmAt!) < prewarmCooldown) {
       return;
     }
     _lastPrewarmAt = now;
 
     try {
-      final res = await _client
-          .get(buildListModelsUri(resolvedKey))
-          .timeout(timeout);
+      final res = await _sendListModelsRequest(
+        endpoint: endpoint,
+        timeout: timeout,
+      );
       if (res.statusCode != 200) return;
 
       final bodyText = utf8.decode(res.bodyBytes, allowMalformed: true);
       final ranked = selectRankedAvailableModels(bodyText);
       if (ranked.isNotEmpty) {
         _cachedAvailableModels = ranked;
-        _cachedModelsApiKey = resolvedKey;
+        _cachedModelsIdentity = endpoint.cacheIdentity;
         if (isSpecializedOrDisallowedModel(_activeModel)) {
           final best = selectBestAvailableModel(bodyText);
           if (best != null && best.isNotEmpty) {
@@ -457,16 +488,113 @@ class GeminiAiService {
     );
   }
 
+  /// Формирует эндпоинт серверного AI-прокси `POST {serverUrl}/api/v1/ai/generate`.
+  static Uri buildServerAiGenerateUri(String serverUrl) {
+    final normalized = RemoteVaultService.normalizeServerUrl(serverUrl);
+    return Uri.parse('$normalized/api/v1/ai/generate');
+  }
+
+  /// Формирует эндпоинт серверного списка моделей `GET {serverUrl}/api/v1/ai/models`.
+  static Uri buildServerAiModelsUri(String serverUrl) {
+    final normalized = RemoteVaultService.normalizeServerUrl(serverUrl);
+    return Uri.parse('$normalized/api/v1/ai/models');
+  }
+
   String _resolveApiKey([String? overrideKey]) {
     if (overrideKey != null) return overrideKey.trim();
     if (apiKeyProvider != null) return apiKeyProvider!().trim();
     return (_storage?.loadGeminiApiKey() ?? '').trim();
   }
 
+  RemoteVaultConfig? _resolveRemoteConfig() {
+    final cfg = remoteVaultConfigProvider?.call() ?? _storage?.loadRemoteVaultConfig();
+    if (cfg == null || !cfg.isConnected) return null;
+    final normalizedUrl = RemoteVaultService.normalizeServerUrl(cfg.serverUrl);
+    if (normalizedUrl.isEmpty || cfg.jwtToken.trim().isEmpty) return null;
+    return cfg.copyWith(serverUrl: normalizedUrl);
+  }
+
+  /// Определяет маршрут запроса по приоритету:
+  /// 1) Личный API-ключ (`direct`);
+  /// 2) Авторизованный сервер DigitalOcean (`proxy`);
+  /// 3) `null`, если нет ни ключа, ни облачной сессии.
+  _AiEndpoint? _resolveEndpoint({String? overrideKey}) {
+    final localKey = _resolveApiKey(overrideKey);
+    if (localKey.isNotEmpty) {
+      return _AiEndpoint.direct(localKey);
+    }
+    final remote = _resolveRemoteConfig();
+    if (remote != null) {
+      return _AiEndpoint.proxy(
+        serverUrl: remote.serverUrl,
+        jwtToken: remote.jwtToken.trim(),
+      );
+    }
+    return null;
+  }
+
   /// Проверяет, задан ли пользовательский API-ключ Gemini.
   bool get hasApiKey => _resolveApiKey().isNotEmpty;
 
-  /// Извлекает точное сообщение об ошибке (`error.message`) из JSON-ответа Google Gemini API.
+  /// Проверяет, доступен ли встроенный серверный AI-прокси через облачный аккаунт.
+  bool get hasServerAiProxy => _resolveRemoteConfig() != null;
+
+  /// Проверяет, есть ли любой способ обратиться к Gemini AI (личный ключ ИЛИ серверный прокси).
+  bool get hasAiAccess => hasApiKey || hasServerAiProxy;
+
+  Future<http.Response> _sendGenerateContentRequest({
+    required String model,
+    required Map<String, dynamic> payload,
+    required _AiEndpoint endpoint,
+    required Duration timeout,
+  }) {
+    if (endpoint.isProxy) {
+      return _client
+          .post(
+            buildServerAiGenerateUri(endpoint.serverUrl),
+            headers: <String, String>{
+              'Content-Type': 'application/json',
+              'Authorization': 'Bearer ${endpoint.jwtToken}',
+            },
+            body: jsonEncode(<String, dynamic>{
+              'model': model.replaceFirst(RegExp(r'^models/'), '').trim(),
+              'payload': payload,
+            }),
+          )
+          .timeout(timeout);
+    }
+
+    return _client
+        .post(
+          buildGenerateContentUri(model, apiKey: endpoint.apiKey),
+          headers: const <String, String>{
+            'Content-Type': 'application/json',
+          },
+          body: jsonEncode(payload),
+        )
+        .timeout(timeout);
+  }
+
+  Future<http.Response> _sendListModelsRequest({
+    required _AiEndpoint endpoint,
+    required Duration timeout,
+  }) {
+    if (endpoint.isProxy) {
+      return _client
+          .get(
+            buildServerAiModelsUri(endpoint.serverUrl),
+            headers: <String, String>{
+              'Authorization': 'Bearer ${endpoint.jwtToken}',
+            },
+          )
+          .timeout(timeout);
+    }
+    return _client
+        .get(buildListModelsUri(endpoint.apiKey))
+        .timeout(timeout);
+  }
+
+  /// Извлекает точное сообщение об ошибке (`error.message` или FastAPI `detail`) из JSON-ответа.
   static String? extractApiErrorMessage(http.Response response) {
     try {
       final raw = utf8.decode(response.bodyBytes, allowMalformed: true).trim();
@@ -485,6 +613,10 @@ class GeminiAiService {
           }
         } else if (err is String && err.trim().isNotEmpty) {
           return _compactErrorMessage(err);
+        }
+        final detail = decoded['detail'];
+        if (detail is String && detail.trim().isNotEmpty) {
+          return _compactErrorMessage(detail);
         }
         final topMsg = (decoded['message'] as String?)?.trim();
         if (topMsg != null && topMsg.isNotEmpty) {
@@ -544,18 +676,14 @@ class GeminiAiService {
         msg.contains('network');
   }
 
-  /// Выполняет POST к `generateContent` для указанной модели с авто-ретраем при сетевых сбоях
-  /// (`ClientException` / `Failed to fetch` / `TimeoutException`) и временной перегрузке
-  /// (`HTTP 503` / `HTTP 429`) — до 2 повторов с задержками `1200 мс` и `2400 мс`.
+  /// Выполняет POST к `generateContent` (напрямую или через серверный прокси) с авто-ретраем
+  /// при сетевых сбоях и временной перегрузке (`HTTP 503` / `HTTP 429`).
   Future<http.Response> _postWithTransientRetries({
     required String model,
-    required String encodedBody,
-    required Map<String, String> headers,
-    required String apiKey,
+    required Map<String, dynamic> body,
+    required _AiEndpoint endpoint,
     required Duration timeout,
   }) async {
-    final uri = buildGenerateContentUri(model, apiKey: apiKey);
-
     for (var attempt = 0; attempt <= retryDelays.length; attempt++) {
       if (attempt > 0) {
         final delay = retryDelays[attempt - 1];
@@ -564,13 +692,12 @@ class GeminiAiService {
         }
       }
       try {
-        final response = await _client
-            .post(
-              uri,
-              headers: headers,
-              body: encodedBody,
-            )
-            .timeout(timeout);
+        final response = await _sendGenerateContentRequest(
+          model: model,
+          payload: body,
+          endpoint: endpoint,
+          timeout: timeout,
+        );
 
         if (!_isTransientOverloadStatus(response.statusCode) ||
             attempt == retryDelays.length) {
@@ -597,14 +724,9 @@ class GeminiAiService {
   /// 3. `HTTP 404`: извлечение рекомендованной сервером модели (`use models/<name>`) или подбор через `/v1beta/models`.
   Future<({http.Response response, String model})> _postWithModelFallback({
     required Map<String, dynamic> body,
-    required String apiKey,
+    required _AiEndpoint endpoint,
     required Duration timeout,
   }) async {
-    final encodedBody = jsonEncode(body);
-    const headers = <String, String>{
-      'Content-Type': 'application/json',
-    };
-
     var currentModel = isSpecializedOrDisallowedModel(_activeModel)
         ? modelName
         : _activeModel;
@@ -612,9 +734,8 @@ class GeminiAiService {
 
     var response = await _postWithTransientRetries(
       model: currentModel,
-      encodedBody: encodedBody,
-      headers: headers,
-      apiKey: apiKey,
+      body: body,
+      endpoint: endpoint,
       timeout: timeout,
     );
 
@@ -623,10 +744,10 @@ class GeminiAiService {
     }
 
     // При сохраняющейся перегрузке (HTTP 503 / HTTP 429) временно пробуем следующие доступные
-    // мультимодальные модели из /v1beta/models, НЕ перезаписывая дефолтную модель пользователя.
+    // мультимодальные модели из списка моделей, НЕ перезаписывая дефолтную модель пользователя.
     if (_isTransientOverloadStatus(response.statusCode)) {
       final fallbackCandidates = await _discoverFallbackModels(
-        apiKey: apiKey,
+        endpoint: endpoint,
         excludeModels: <String>{currentModel},
         timeout: timeout,
       );
@@ -635,13 +756,12 @@ class GeminiAiService {
         if (attempts >= 3) break;
         attempts++;
         try {
-          final fallbackResponse = await _client
-              .post(
-                buildGenerateContentUri(candidate, apiKey: apiKey),
-                headers: headers,
-                body: encodedBody,
-              )
-              .timeout(timeout);
+          final fallbackResponse = await _sendGenerateContentRequest(
+            model: candidate,
+            payload: body,
+            endpoint: endpoint,
+            timeout: timeout,
+          );
           if (fallbackResponse.statusCode == 200) {
             return (response: fallbackResponse, model: candidate);
           }
@@ -664,13 +784,12 @@ class GeminiAiService {
         ...body,
         'generationConfig': relaxedGenConfig,
       };
-      response = await _client
-          .post(
-            buildGenerateContentUri(currentModel, apiKey: apiKey),
-            headers: headers,
-            body: jsonEncode(relaxedBody),
-          )
-          .timeout(timeout);
+      response = await _sendGenerateContentRequest(
+        model: currentModel,
+        payload: relaxedBody,
+        endpoint: endpoint,
+        timeout: timeout,
+      );
       if (response.statusCode == 200) {
         return (response: response, model: currentModel);
       }
@@ -686,24 +805,23 @@ class GeminiAiService {
         currentModel = suggested;
         _activeModel = suggested;
         _storage?.saveGeminiModel(suggested);
-        response = await _client
-            .post(
-              buildGenerateContentUri(currentModel, apiKey: apiKey),
-              headers: headers,
-              body: encodedBody,
-            )
-            .timeout(timeout);
+        response = await _sendGenerateContentRequest(
+          model: currentModel,
+          payload: body,
+          endpoint: endpoint,
+          timeout: timeout,
+        );
         if (response.statusCode == 200) {
           return (response: response, model: currentModel);
         }
       }
     }
 
-    // При HTTP 404 или 400, связанном с самой моделью/модальностью, ищем безопасную модель через /v1beta/models.
+    // При HTTP 404 или 400, связанном с самой моделью/модальностью, ищем безопасную модель через список моделей.
     if (response.statusCode == 404 ||
         (response.statusCode == 400 && _isModelRelatedBadRequest(response))) {
       final discovered = await _discoverFallbackModel(
-        apiKey: apiKey,
+        endpoint: endpoint,
         failedModel: currentModel,
         timeout: timeout,
       );
@@ -715,13 +833,12 @@ class GeminiAiService {
         if (discovered.startsWith('gemini-3.')) {
           _storage?.saveGeminiModel(discovered);
         }
-        response = await _client
-            .post(
-              buildGenerateContentUri(currentModel, apiKey: apiKey),
-              headers: headers,
-              body: encodedBody,
-            )
-            .timeout(timeout);
+        response = await _sendGenerateContentRequest(
+          model: currentModel,
+          payload: body,
+          endpoint: endpoint,
+          timeout: timeout,
+        );
         if (response.statusCode == 200) {
           return (response: response, model: currentModel);
         }
@@ -732,9 +849,9 @@ class GeminiAiService {
   }
 
   /// Возвращает отранжированный список доступных мультимодальных моделей
-  /// (из прогретого кэша сессии или через `GET /v1beta/models?key=...`).
+  /// (из прогретого кэша сессии или через `/v1beta/models` / `/api/v1/ai/models`).
   Future<List<String>> _discoverFallbackModels({
-    required String apiKey,
+    required _AiEndpoint endpoint,
     required Set<String> excludeModels,
     required Duration timeout,
   }) async {
@@ -743,22 +860,24 @@ class GeminiAiService {
         .where((m) => m.isNotEmpty)
         .toSet();
 
-    if (_cachedAvailableModels.isNotEmpty && _cachedModelsApiKey == apiKey) {
+    if (_cachedAvailableModels.isNotEmpty &&
+        _cachedModelsIdentity == endpoint.cacheIdentity) {
       return _cachedAvailableModels
           .where((m) => !normalizedExcludes.contains(m))
           .toList();
     }
 
     try {
-      final res = await _client
-          .get(buildListModelsUri(apiKey))
-          .timeout(timeout);
+      final res = await _sendListModelsRequest(
+        endpoint: endpoint,
+        timeout: timeout,
+      );
       if (res.statusCode != 200) return const <String>[];
       final bodyText = utf8.decode(res.bodyBytes, allowMalformed: true);
       final allRanked = selectRankedAvailableModels(bodyText);
       if (allRanked.isNotEmpty) {
         _cachedAvailableModels = allRanked;
-        _cachedModelsApiKey = apiKey;
+        _cachedModelsIdentity = endpoint.cacheIdentity;
       }
       return allRanked
           .where((m) => !normalizedExcludes.contains(m))
@@ -768,17 +887,16 @@ class GeminiAiService {
     }
   }
 
-  /// Выбирает лучшую доступную мультимодальную модель с поддержкой `generateContent`
-  /// (из прогретого кэша сессии или через `GET /v1beta/models?key=...`).
+  /// Выбирает лучшую доступную мультимодальную модель с поддержкой `generateContent`.
   Future<String?> _discoverFallbackModel({
-    required String apiKey,
+    required _AiEndpoint endpoint,
     required String failedModel,
     required Duration timeout,
   }) async {
     final normalizedFailed =
         failedModel.replaceFirst(RegExp(r'^models/'), '').trim();
     final candidates = await _discoverFallbackModels(
-      apiKey: apiKey,
+      endpoint: endpoint,
       excludeModels: normalizedFailed.isEmpty
           ? const <String>{}
           : <String>{normalizedFailed},
@@ -787,7 +905,8 @@ class GeminiAiService {
     if (candidates.isNotEmpty) {
       return candidates.first;
     }
-    if (_cachedAvailableModels.isNotEmpty && _cachedModelsApiKey == apiKey) {
+    if (_cachedAvailableModels.isNotEmpty &&
+        _cachedModelsIdentity == endpoint.cacheIdentity) {
       return _cachedAvailableModels.first;
     }
     return null;
@@ -917,7 +1036,7 @@ class GeminiAiService {
   }
 
   /// Извлекает одну или несколько транзакций из текстовой фразы пользователя.
-  /// При отсутствии API-ключа или сбое сети автоматически откатывается на `SmartInputParser`.
+  /// При отсутствии API-ключа и облачной сессии или сбое сети автоматически откатывается на `SmartInputParser`.
   Future<AiParseResult> parseNaturalLanguageTransactions(
     String text,
     List<Account> accounts, {
@@ -932,12 +1051,12 @@ class GeminiAiService {
       );
     }
 
-    final apiKey = _resolveApiKey();
-    if (apiKey.isEmpty) {
+    final endpoint = _resolveEndpoint();
+    if (endpoint == null) {
       return _fallbackLocalParse(
         trimmed,
         accounts,
-        reason: 'API-ключ Gemini не задан',
+        reason: noAiAccessMessage,
       );
     }
 
@@ -949,7 +1068,7 @@ class GeminiAiService {
       );
       final call = await _postWithModelFallback(
         body: body,
-        apiKey: apiKey,
+        endpoint: endpoint,
         timeout: timeout,
       );
 
@@ -968,7 +1087,10 @@ class GeminiAiService {
         accounts,
         categoryTree: categoryTree,
         defaultAccountExplicitlySpecified:
-            SmartInputParser.hasExplicitAccountMention(trimmed),
+            SmartInputParser.hasExplicitAccountMention(
+          trimmed,
+          accounts: accounts,
+        ),
       );
       if (parsed.isEmpty) {
         return _fallbackLocalParse(
@@ -992,7 +1114,7 @@ class GeminiAiService {
     }
   }
 
-  /// Прямой AI-разбор голосовой записи (аудио base64) через `gemini-2.5-flash`:
+  /// Прямой AI-разбор голосовой записи (аудио base64) через `gemini-3.8-flash` (напрямую или через серверный прокси):
   /// распознаёт русскую/украинскую речь, возвращает расшифровку (`transcript`)
   /// и структурированный массив транзакций с маппингом на счета пользователя.
   Future<AiParseResult> parseVoiceAudio(
@@ -1010,13 +1132,12 @@ class GeminiAiService {
       );
     }
 
-    final apiKey = _resolveApiKey();
-    if (apiKey.isEmpty) {
+    final endpoint = _resolveEndpoint();
+    if (endpoint == null) {
       return const AiParseResult(
         transactions: <GeminiParsedTransaction>[],
         usedGemini: false,
-        fallbackReason:
-            'Для прямого AI-разбора голоса укажите API-ключ Gemini в настройках AI',
+        fallbackReason: noAiAccessMessage,
       );
     }
 
@@ -1029,7 +1150,7 @@ class GeminiAiService {
       );
       final call = await _postWithModelFallback(
         body: body,
-        apiKey: apiKey,
+        endpoint: endpoint,
         timeout: timeout,
       );
 
@@ -1112,8 +1233,7 @@ class GeminiAiService {
   }
 
   /// Мультимодально анализирует фото товарного чека, скриншот мобильного банкинга
-  /// или экран баланса счёта (Monobank, Приват24, WhiteBIT) через `gemini-2.5-flash`
-  /// с авто-фолбэком модели при HTTP 404/400.
+  /// или экран баланса счёта через `gemini-3.8-flash` (напрямую или через серверный прокси).
   Future<AiParseResult> parseReceiptImage(
     Uint8List imageBytes,
     String mimeType,
@@ -1129,13 +1249,12 @@ class GeminiAiService {
       );
     }
 
-    final apiKey = _resolveApiKey();
-    if (apiKey.isEmpty) {
+    final endpoint = _resolveEndpoint();
+    if (endpoint == null) {
       return const AiParseResult(
         transactions: <GeminiParsedTransaction>[],
         usedGemini: false,
-        fallbackReason:
-            'Для анализа реальных чеков, выписок и баланса укажите API-ключ Gemini в настройках AI',
+        fallbackReason: noAiAccessMessage,
       );
     }
 
@@ -1148,7 +1267,7 @@ class GeminiAiService {
       );
       final call = await _postWithModelFallback(
         body: body,
-        apiKey: apiKey,
+        endpoint: endpoint,
         timeout: timeout,
       );
 
@@ -1196,8 +1315,8 @@ class GeminiAiService {
   }
 
   /// Мультимодально анализирует пакет до **4 изображений** (`VisionChunkImage`) в одном HTTP-запросе
-  /// к Gemini Vision с явной нумерацией файлов (`[Файл #1: ...]`, `[Файл #2: ...]`, ...),
-  /// авто-ретраем сетевых обрывов (`ClientException` / `Failed to fetch` / таймаут) и `HTTP 503`/`429`.
+  /// к Gemini Vision (напрямую или через серверный прокси) с явной нумерацией файлов
+  /// и авто-ретраем сетевых обрывов и `HTTP 503`/`429`.
   Future<AiParseResult> analyzeReceiptImagesChunk(
     List<VisionChunkImage> images,
     List<Account> accounts, {
@@ -1217,13 +1336,12 @@ class GeminiAiService {
       );
     }
 
-    final resolvedKey = _resolveApiKey(apiKey);
-    if (resolvedKey.isEmpty) {
+    final endpoint = _resolveEndpoint(overrideKey: apiKey);
+    if (endpoint == null) {
       return const AiParseResult(
         transactions: <GeminiParsedTransaction>[],
         usedGemini: false,
-        fallbackReason:
-            'Для анализа реальных чеков, выписок и баланса укажите API-ключ Gemini в настройках AI',
+        fallbackReason: noAiAccessMessage,
       );
     }
 
@@ -1235,7 +1353,7 @@ class GeminiAiService {
       );
       final call = await _postWithModelFallback(
         body: body,
-        apiKey: resolvedKey,
+        endpoint: endpoint,
         timeout: timeout,
       );
 
@@ -1282,16 +1400,19 @@ class GeminiAiService {
     }
   }
 
-  /// Проверяет работоспособность указанного API-ключа Gemini (с поддержкой авто-фолбэка модели).
+  /// Проверяет работоспособность личного API-ключа Gemini или встроенного серверного AI-прокси.
   Future<AiConnectionCheckResult> testConnection(
     String apiKey, {
     Duration timeout = const Duration(seconds: 10),
   }) async {
     final trimmed = apiKey.trim();
-    if (trimmed.isEmpty) {
+    final endpoint = trimmed.isNotEmpty
+        ? _AiEndpoint.direct(trimmed)
+        : _resolveEndpoint(overrideKey: '');
+    if (endpoint == null) {
       return const AiConnectionCheckResult(
         ok: false,
-        message: 'Введите API-ключ из Google AI Studio',
+        message: noAiAccessMessage,
       );
     }
 
@@ -1310,14 +1431,15 @@ class GeminiAiService {
             'temperature': 0.0,
           },
         },
-        apiKey: trimmed,
+        endpoint: endpoint,
         timeout: timeout,
       );
 
       if (call.response.statusCode == 200) {
+        final modeSuffix = endpoint.isProxy ? ' через серверный AI-прокси' : '';
         return AiConnectionCheckResult(
           ok: true,
-          message: 'Подключение к ${call.model} успешно установлено',
+          message: 'Подключение к ${call.model}$modeSuffix успешно установлено',
         );
       }
       if (call.response.statusCode == 400 ||
@@ -1325,14 +1447,17 @@ class GeminiAiService {
           call.response.statusCode == 403) {
         return AiConnectionCheckResult(
           ok: false,
-          message:
-              'Ключ отклонен API Gemini (HTTP ${call.response.statusCode})',
+          message: endpoint.isProxy
+              ? _formatHttpError('Серверный AI', call.response)
+              : 'Ключ отклонен API Gemini (HTTP ${call.response.statusCode})',
         );
       }
       return AiConnectionCheckResult(
         ok: false,
-        message:
-            'Сервер Gemini ответил ошибкой HTTP ${call.response.statusCode}',
+        message: _formatHttpError(
+          endpoint.isProxy ? 'Серверный AI' : 'Сервер Gemini',
+          call.response,
+        ),
       );
     } catch (_) {
       return const AiConnectionCheckResult(
@@ -1967,14 +2092,15 @@ class GeminiAiService {
   /// Правила синонимов ПриватБанка и остальных карт для системных промптов Gemini.
   static const String _accountSynonymsPromptRules = '''
 Правила сопоставления счетов (строго соблюдай):
-- «приват выплат», «карта для выплат», «для выплат», «дебетовая приват», «зарплатная приват» -> accountId="privat_payout" («ПриватБанк • Для выплат»).
-- «приват кредитка», «универсальная», «с кредитной приват», «кредитка приват» -> accountId="privat_credit" («ПриватБанк Универсальная»).
-- Если сказано просто «приват» / «приватбанк» без упоминания кредита или конверта -> по умолчанию используй дебетовую accountId="privat_payout" («ПриватБанк • Для выплат»).
-- «конверт» / «копилка» -> accountId="privat_envelope" («ПриватБанк Конверт»).
-- «моно черная» / «моно блэк» / просто «моно» -> accountId="mono_black" («Monobank Black»).
-- «моно белая» / «белая карта» -> accountId="mono_white" («Monobank White»).
-- «наличные» / «нал» / «кеш» -> accountId="cash_uah" (для UAH) или accountId="cash_eur" (для EUR).
-- «whitebit» / «вайтбит» / «usdt» / «крипта» -> accountId="whitebit_usdt" («WhiteBIT USDT»).
+- ВСЕГДА выбирай `accountId` строго из переданного выше списка «Доступные счета пользователя» (сопоставляй название, банк, платформу и валюту — например: Revolut, Wise, Binance, Monobank, ПриватБанк, WhiteBIT, Наличные и любые пользовательские названия).
+- «приват выплат», «карта для выплат», «для выплат», «дебетовая приват», «зарплатная приват» -> дебетовая карта ПриватБанка (если есть в списке).
+- «приват кредитка», «универсальная», «с кредитной приват», «кредитка приват» -> кредитная карта ПриватБанка (если есть в списке).
+- Если сказано просто «приват» / «приватбанк» без упоминания кредита или конверта -> дебетовая карта ПриватБанка (если есть в списке).
+- «конверт» / «копилка» -> накопительный конверт (если есть в списке).
+- «моно черная» / «моно блэк» / просто «моно» -> Monobank Black (если есть в списке).
+- «моно белая» / «белая карта» -> Monobank White (если есть в списке).
+- «наличные» / «нал» / «кеш» -> наличный счёт соответствующей валюты (если есть в списке).
+- «whitebit» / «вайтбит» / «binance» / «бинанс» / «usdt» / «крипта» -> соответствующий криптокошелёк пользователя.
 ''';
 
   static Account? _findAccountById(List<Account> accounts, String id) {
@@ -2010,7 +2136,17 @@ class GeminiAiService {
         }
       }
 
-      // 2. Точные синонимы ПриватБанка: разделяем «Для выплат» (дебетовая) и «Универсальная» (кредитка).
+      // 2. Динамическое сопоставление по названию, банку, заметке и транслитерациям (Revolut, Binance, Wise и др.).
+      final dynamicMatch = SmartInputParser.matchExplicitAccount(
+        normalized,
+        accounts,
+        detectedCurrency: currency,
+      );
+      if (dynamicMatch != null) {
+        return dynamicMatch;
+      }
+
+      // 3. Точные синонимы ПриватБанка (для стандартного UA-шаблона).
       final mentionsPrivat = RegExp(r'(приват|privat)').hasMatch(normalized);
       if (RegExp(r'(выплат|виплат|зарплат|дебетов)').hasMatch(normalized) &&
           (mentionsPrivat ||
@@ -2027,31 +2163,30 @@ class GeminiAiService {
         if (envelope != null) return envelope;
       }
       if (mentionsPrivat) {
-        // Просто «приват» без уточнения -> дебетовая «ПриватБанк • Для выплат» (если есть в списке).
         final payout = _findAccountById(accounts, 'privat_payout');
         if (payout != null) return payout;
         final credit = _findAccountById(accounts, 'privat_credit');
         if (credit != null) return credit;
       }
 
-      // 3. Частичное совпадение по названию счета или банка.
+      // 4. Частичное совпадение по названию счета или банка.
       for (final acc in accounts) {
         final nameLower = acc.name.toLowerCase();
         final bankLower = acc.bank.toLowerCase();
         if (nameLower.contains(normalized) ||
             normalized.contains(nameLower) ||
-            (normalized.length >= 4 && bankLower.contains(normalized))) {
+            (normalized.length >= 3 && bankLower.contains(normalized))) {
           return acc;
         }
       }
     }
 
-    // 4. Подбор по валюте (например EUR -> Наличные EUR, USDT -> WhiteBIT USDT).
+    // 5. Подбор по валюте (например EUR -> Revolut EUR / Наличные EUR, USDT -> Binance / WhiteBIT USDT).
     for (final acc in accounts) {
       if (acc.currency == currency) return acc;
     }
 
-    // 5. Счет по умолчанию.
+    // 6. Счет по умолчанию.
     return accounts.firstWhere(
       (a) => a.id == 'mono_black',
       orElse: () => accounts.first,
@@ -2064,6 +2199,14 @@ class GeminiAiService {
     List<Account> accounts, {
     required String reason,
   }) {
+    if (accounts.isEmpty) {
+      return const AiParseResult(
+        transactions: <GeminiParsedTransaction>[],
+        usedGemini: false,
+        fallbackReason: 'Сначала добавьте хотя бы один кошелёк',
+      );
+    }
+
     final segments = text
         .split(RegExp(r'[;\n]+'))
         .map((s) => s.trim())
@@ -2072,7 +2215,7 @@ class GeminiAiService {
 
     final items = <GeminiParsedTransaction>[];
     for (final segment in segments) {
-      final parsed = SmartInputParser.parse(segment);
+      final parsed = SmartInputParser.parse(segment, accounts: accounts);
       if (parsed == null) continue;
       final acc = _resolveAccount(
         hint: parsed.accountId,

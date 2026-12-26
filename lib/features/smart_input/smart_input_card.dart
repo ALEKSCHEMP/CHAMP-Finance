@@ -36,10 +36,12 @@ class SmartInputCard extends ConsumerStatefulWidget {
     super.key,
     required this.onNotify,
     required this.onOpenAiSettings,
+    this.onAddAccount,
   });
 
   final ValueChanged<String> onNotify;
   final VoidCallback onOpenAiSettings;
+  final VoidCallback? onAddAccount;
 
   @override
   ConsumerState<SmartInputCard> createState() => _SmartInputCardState();
@@ -127,6 +129,11 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard>
 
   Future<void> _startVoiceRecording() async {
     if (_isParsing || _isRecording) return;
+    if (ref.read(champStateProvider).accounts.isEmpty) {
+      widget.onNotify('Сначала добавьте хотя бы один кошелёк');
+      widget.onAddAccount?.call();
+      return;
+    }
 
     final recorder = ref.read(voiceRecorderBridgeProvider);
 
@@ -324,6 +331,11 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard>
   Future<void> _submitText(String raw, {bool fromVoice = false}) async {
     final text = raw.trim();
     if (text.isEmpty || _isParsing) return;
+    if (ref.read(champStateProvider).accounts.isEmpty) {
+      widget.onNotify('Сначала добавьте хотя бы один кошелёк');
+      widget.onAddAccount?.call();
+      return;
+    }
 
     setState(() => _isParsing = true);
     try {
@@ -372,6 +384,11 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard>
   }
 
   Future<void> _handleScanReceipt() async {
+    if (ref.read(champStateProvider).accounts.isEmpty) {
+      widget.onNotify('Сначала добавьте хотя бы один кошелёк');
+      widget.onAddAccount?.call();
+      return;
+    }
     final scanResult = await ReceiptScannerDialog.show(
       context,
       onOpenAiSettings: widget.onOpenAiSettings,
@@ -867,8 +884,22 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard>
     final c = context.champColors;
     final state = ref.watch(champStateProvider);
     final hasGeminiKey = ref.watch(geminiApiKeyProvider).isNotEmpty;
+    final isCloudConnected = ref.watch(vaultSyncStateProvider).isConnected;
+    final hasServerAi = !hasGeminiKey && isCloudConnected;
+    final hasNoAccounts = state.accounts.isEmpty;
     final advisorText =
         ref.read(champStateProvider.notifier).buildAiAdvisorInsight();
+
+    final badgeLabel = hasGeminiKey
+        ? 'GEMINI'
+        : hasServerAi
+            ? 'CLOUD AI'
+            : 'LOCAL';
+    final badgeTooltip = hasGeminiKey
+        ? 'Личный ключ Gemini активен (настройки)'
+        : hasServerAi
+            ? 'Встроенный серверный AI активен (настройки)'
+            : 'Войти в облако или указать ключ Gemini AI';
 
     return ChampCard(
       padding: const EdgeInsets.all(20),
@@ -879,7 +910,7 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard>
           Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
-              // Заголовок + бейдж режима Gemini / настройки + кнопка сканера чека
+              // Заголовок + бейдж режима Gemini / Cloud AI / настройки + кнопка сканера чека
               Row(
                 crossAxisAlignment: CrossAxisAlignment.center,
                 children: <Widget>[
@@ -907,9 +938,7 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard>
                   ),
                   const SizedBox(width: 6),
                   Tooltip(
-                    message: hasGeminiKey
-                        ? 'Gemini 3.8 Flash активен (настройки)'
-                        : 'Настроить ключ Gemini AI',
+                    message: badgeTooltip,
                     child: InkWell(
                       onTap: widget.onOpenAiSettings,
                       borderRadius: BorderRadius.circular(5),
@@ -917,8 +946,8 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard>
                         mainAxisSize: MainAxisSize.min,
                         children: <Widget>[
                           ChampBadge(
-                            label: hasGeminiKey ? 'GEMINI' : 'LOCAL',
-                            inverted: hasGeminiKey,
+                            label: badgeLabel,
+                            inverted: hasGeminiKey || hasServerAi,
                           ),
                           const SizedBox(width: 4),
                           Icon(
@@ -957,6 +986,66 @@ class _SmartInputCardState extends ConsumerState<SmartInputCard>
                 ],
               ),
               const SizedBox(height: 14),
+
+              if (hasNoAccounts) ...[
+                Container(
+                  key: const ValueKey<String>('smart_input_no_accounts_banner'),
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: c.bgSecondary,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: c.borderStrong),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
+                      Text(
+                        'Сначала добавьте хотя бы один кошелёк',
+                        style: ChampTypography.mono(
+                          fontSize: 11.5,
+                          fontWeight: FontWeight.w700,
+                          color: c.textPrimary,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        'После добавления вашей карты или счёта умный ввод, голос и сканер чеков будут автоматически привязывать операции к вашим кошелькам.',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          height: 1.4,
+                          color: c.textSecondary,
+                        ),
+                      ),
+                      if (widget.onAddAccount != null) ...[
+                        const SizedBox(height: 10),
+                        Align(
+                          alignment: Alignment.centerLeft,
+                          child: ChampPrimaryButton(
+                            key: const ValueKey<String>(
+                              'smart_input_quick_add_account_button',
+                            ),
+                            onPressed: widget.onAddAccount,
+                            minHeight: 38,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 7,
+                            ),
+                            child: Text(
+                              '+ Добавить кошелёк',
+                              style: ChampTypography.mono(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w700,
+                                color: c.accentText,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 12),
+              ],
 
               // Панель активной голосовой записи либо поле ввода + микрофон + кнопка «Распознать»
               if (_isRecording)

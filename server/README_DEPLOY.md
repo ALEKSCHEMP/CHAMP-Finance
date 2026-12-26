@@ -36,14 +36,22 @@ ufw --force enable
 git clone https://github.com/ALEKSCHEMP/CHAMP-Finance.git /opt/champ-finance
 cd /opt/champ-finance/server
 
-# Создайте .env с уникальным JWT-секретом и вашим доменом (A-запись DNS должна указывать на IP Droplet)
+# Создайте .env с уникальным JWT-секретом, вашим доменом, ключом Gemini AI и опциональным инвайт-кодом
 cat <<EOF > .env
 CHAMP_JWT_SECRET=$(openssl rand -hex 32)
 CHAMP_DOMAIN=api.yourdomain.com
+# Серверный ключ Google AI Studio для встроенного CHAMP AI (пользователям не нужно вводить ключ на телефонах):
+GEMINI_API_KEY=your_gemini_api_key_here
+# Опционально: ограничить регистрацию только для тех, кто знает код (оставьте пустым для открытой регистрации):
+INVITE_CODE=
+CHAMP_AI_RATE_LIMIT_PER_MIN=30
 EOF
 
 chmod 600 .env
 ```
+
+> **Альтернатива для `GEMINI_API_KEY`:** ключ можно сохранить в файл `/opt/champ-finance/server/data/.gemini_api_key` (`chmod 600`) — сервер подхватит его автоматически без перезаписи `.env`.
+> Ключ никогда не передаётся на фронтенд: клиенты вызывают защищённые JWT-эндпоинты `POST /api/v1/ai/generate` и `GET /api/v1/ai/models` с лимитом 30 запросов/мин на пользователя.
 
 ---
 

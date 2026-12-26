@@ -29,7 +29,13 @@ void main() {
         () async {
       final prefs = await SharedPreferences.getInstance();
       final storage = StorageService(prefs);
-      final state = storage.loadState();
+      // Чистый первый запуск нового пользователя всегда пустой.
+      final fresh = storage.loadState();
+      expect(fresh.accounts, isEmpty);
+      expect(fresh.isCleanSlateMode, isTrue);
+
+      // Стандартный UA-шаблон сохраняет 8 счетов и точный Net Worth.
+      final state = StorageService.createDefaultState();
 
       expect(state.accounts.length, 8);
       expect(
@@ -359,9 +365,11 @@ void main() {
     test('списывает расход строго со счёта траты без скрытого округления и переводов',
         () async {
       final prefs = await SharedPreferences.getInstance();
+      final storage = StorageService(prefs);
+      await storage.saveState(StorageService.createDefaultState());
       final container = ProviderContainer(
         overrides: [
-          storageServiceProvider.overrideWithValue(StorageService(prefs)),
+          storageServiceProvider.overrideWithValue(storage),
         ],
       );
       addTearDown(container.dispose);
@@ -400,9 +408,11 @@ void main() {
         'доход не списывается автоматически, а формирует предложение отложить по целям с подтверждением в 1 клик',
         () async {
       final prefs = await SharedPreferences.getInstance();
+      final storage = StorageService(prefs);
+      await storage.saveState(StorageService.createDefaultState());
       final container = ProviderContainer(
         overrides: [
-          storageServiceProvider.overrideWithValue(StorageService(prefs)),
+          storageServiceProvider.overrideWithValue(storage),
         ],
       );
       addTearDown(container.dispose);
@@ -481,9 +491,11 @@ void main() {
     test('поддерживает создание, редактирование, ручное пополнение и удаление целей',
         () async {
       final prefs = await SharedPreferences.getInstance();
+      final storage = StorageService(prefs);
+      await storage.saveState(StorageService.createDefaultState());
       final container = ProviderContainer(
         overrides: [
-          storageServiceProvider.overrideWithValue(StorageService(prefs)),
+          storageServiceProvider.overrideWithValue(storage),
         ],
       );
       addTearDown(container.dispose);
@@ -582,10 +594,19 @@ void main() {
     });
 
     test(
-        'resetToCleanSlate обнуляет балансы 8 счетов, кредитный долг, историю и оставляет базовую цель «Резервный фонд» с 0.0',
+        'resetToCleanSlate очищает профиль до пустого листа, отвязывает облачную сессию и не подмешивает чужие карты после перезапуска',
         () async {
       final prefs = await SharedPreferences.getInstance();
       final storage = StorageService(prefs);
+      await storage.saveState(StorageService.createDefaultState());
+      await storage.saveRemoteVaultConfig(
+        const RemoteVaultConfig(
+          serverUrl: 'https://api.example.com',
+          username: 'owner',
+          userId: 'user-1',
+          jwtToken: 'jwt-secret-token',
+        ),
+      );
       final container = ProviderContainer(
         overrides: [
           storageServiceProvider.overrideWithValue(storage),
@@ -593,31 +614,31 @@ void main() {
       );
       addTearDown(container.dispose);
 
-      // Убеждаемся, что изначально загружены демо-данные.
+      // Изначально загружен старый профиль с 8 счетами и активным облаком.
       final before = container.read(champStateProvider);
       expect(before.accounts.length, 8);
       expect(before.transactions, isNotEmpty);
-      expect(before.goals.first.currentAmount, greaterThan(0));
-      expect(before.totalDebtInBase, greaterThan(0));
+      expect(container.read(vaultSyncStateProvider).isConnected, isTrue);
 
       // Выполняем очистку к чистому листу.
       await container.read(champStateProvider.notifier).resetToCleanSlate();
 
       final clean = container.read(champStateProvider);
-      expect(clean.accounts.length, 8);
-      for (final acc in clean.accounts) {
-        expect(acc.balance, 0.0, reason: 'Баланс счета ${acc.name} должен быть 0');
-        expect(acc.usedCredit, 0.0, reason: 'Кредитный долг ${acc.name} должен быть 0');
-      }
+      expect(clean.isCleanSlateMode, isTrue);
+      expect(clean.accounts, isEmpty);
       expect(clean.transactions, isEmpty);
-      expect(clean.goals.length, 1);
-      expect(clean.goals.first.title, 'Резервный фонд');
-      expect(clean.goals.first.currentAmount, 0.0);
+      expect(clean.goals, isEmpty);
       expect(clean.netWorthInBase, 0.0);
       expect(clean.totalAssetsInBase, 0.0);
       expect(clean.totalDebtInBase, 0.0);
+      // Облачная сессия отвязана, но URL сервера сохранён.
+      expect(container.read(vaultSyncStateProvider).isConnected, isFalse);
+      expect(
+        container.read(vaultSyncStateProvider).config.serverUrl,
+        'https://api.example.com',
+      );
 
-      // Имитируем перезапуск приложения: создаем новый ProviderContainer поверх того же SharedPreferences.
+      // Имитируем перезапуск приложения: после рестарта не должно появиться privat_payout или чужих счетов.
       final restartedContainer = ProviderContainer(
         overrides: [
           storageServiceProvider.overrideWithValue(StorageService(prefs)),
@@ -626,15 +647,10 @@ void main() {
       addTearDown(restartedContainer.dispose);
 
       final reloaded = restartedContainer.read(champStateProvider);
-      expect(reloaded.accounts.length, 8);
-      for (final acc in reloaded.accounts) {
-        expect(acc.balance, 0.0);
-        expect(acc.usedCredit, 0.0);
-      }
+      expect(reloaded.isCleanSlateMode, isTrue);
+      expect(reloaded.accounts, isEmpty);
       expect(reloaded.transactions, isEmpty);
-      expect(reloaded.goals.length, 1);
-      expect(reloaded.goals.first.title, 'Резервный фонд');
-      expect(reloaded.goals.first.currentAmount, 0.0);
+      expect(reloaded.goals, isEmpty);
       expect(reloaded.netWorthInBase, 0.0);
     });
 
@@ -880,7 +896,7 @@ void main() {
         () async {
       final prefs = await SharedPreferences.getInstance();
       final storage = StorageService(prefs);
-      final defaults = storage.loadState();
+      final defaults = StorageService.createDefaultState();
 
       final monoBlack = defaults.accountById('mono_black')!;
       final privat = defaults.accountById('privat_credit')!;
@@ -921,9 +937,9 @@ void main() {
       );
       addTearDown(container.dispose);
 
-      // Начинаем с чистого листа (все балансы и лимиты 0).
+      // Загружаем стандартный нулевой UA-шаблон (все балансы и лимиты 0).
       final notifier = container.read(champStateProvider.notifier);
-      await notifier.resetToCleanSlate();
+      notifier.loadUaDefaultTemplate();
       expect(container.read(champStateProvider).netWorthInBase, 0.0);
 
       // 1. Первичный ввод Monobank Black: лимит 70 000, доступно 58 500 -> долг 11 500, личных 0.
@@ -1171,6 +1187,7 @@ void main() {
 
       final notifier = container.read(champStateProvider.notifier);
       await notifier.resetToCleanSlate();
+      notifier.loadUaDefaultTemplate();
       notifier.updateAccount(
         accountId: 'mono_black',
         name: 'Monobank Black',
@@ -1925,6 +1942,7 @@ void main() {
 
       // 3. Обновление баланса кошелька в 1 клик через ChampStateNotifier сохраняется в StorageService
       //    и не затрагивает кредитный лимит карты.
+      await storage.saveState(StorageService.createDefaultState());
       final container = ProviderContainer(
         overrides: [
           storageServiceProvider.overrideWithValue(storage),
@@ -3177,6 +3195,7 @@ void main() {
 
       // 4. ChampStateNotifier.reassignTransactionAccount переносит расход с mono_black на privat_payout
       //    с точным откатом старого счёта и списанием с нового.
+      await storage.saveState(StorageService.createDefaultState());
       final container = ProviderContainer(
         overrides: [storageServiceProvider.overrideWithValue(storage)],
       );
@@ -3229,6 +3248,271 @@ void main() {
         afterState.transactions.firstWhere((t) => t.id == txId).accountId,
         'privat_payout',
       );
+    });
+  });
+
+  group('Режим «Чистый лист», кастомные кошельки и серверный AI-прокси', () {
+    test(
+        'создание, редактирование и удаление кастомных кошельков (Revolut EUR, Binance USDT) без подмешивания чужих карт',
+        () async {
+      final prefs = await SharedPreferences.getInstance();
+      final storage = StorageService(prefs);
+      final container = ProviderContainer(
+        overrides: [storageServiceProvider.overrideWithValue(storage)],
+      );
+      addTearDown(container.dispose);
+
+      // Новый пользователь стартует полностью с пустого листа.
+      expect(container.read(champStateProvider).accounts, isEmpty);
+      expect(container.read(champStateProvider).transactions, isEmpty);
+      expect(container.read(champStateProvider).goals, isEmpty);
+
+      final notifier = container.read(champStateProvider.notifier);
+      final revolut = notifier.addAccount(
+        name: 'Revolut EUR',
+        bank: 'Revolut',
+        type: AccountType.card,
+        currency: ChampCurrency.eur,
+        balance: 500.0,
+        subtitle: 'Европа',
+      )!;
+      final binance = notifier.addAccount(
+        name: 'Binance USDT',
+        bank: 'Binance',
+        type: AccountType.crypto,
+        currency: ChampCurrency.usdt,
+        balance: 1200.0,
+      )!;
+
+      expect(container.read(champStateProvider).accounts.length, 2);
+
+      // Перезагрузка из SharedPreferences не должна подмешивать privat_payout или Monobank.
+      final reloaded = storage.loadState();
+      expect(reloaded.accounts.length, 2);
+      expect(reloaded.accounts.any((a) => a.id == 'privat_payout'), isFalse);
+      expect(reloaded.accountById(revolut.id)!.name, 'Revolut EUR');
+      expect(reloaded.accountById(binance.id)!.bank, 'Binance');
+
+      // Динамический парсер сопоставляет фразы именно с кастомными кошельками пользователя.
+      final accounts = container.read(champStateProvider).accounts;
+      final expRevolut = SmartInputParser.parse(
+        'Кофе 15 евро с Revolut',
+        accounts: accounts,
+      );
+      expect(expRevolut, isNotNull);
+      expect(expRevolut!.accountId, revolut.id);
+      expect(expRevolut.isAccountExplicitlySpecified, isTrue);
+
+      final incBinance = SmartInputParser.parse(
+        'Пополнил Binance на 200 USDT',
+        accounts: accounts,
+      );
+      expect(incBinance, isNotNull);
+      expect(incBinance!.type, TransactionType.income);
+      expect(incBinance.accountId, binance.id);
+      expect(incBinance.amount, 200.0);
+      expect(incBinance.isAccountExplicitlySpecified, isTrue);
+
+      // Редактирование и удаление кастомного кошелька.
+      notifier.updateAccount(
+        accountId: revolut.id,
+        name: 'Revolut Travel EUR',
+        bank: 'Revolut',
+        balance: 750.0,
+      );
+      expect(
+        container.read(champStateProvider).accountById(revolut.id)!.name,
+        'Revolut Travel EUR',
+      );
+      expect(notifier.deleteAccount(binance.id), isTrue);
+      expect(container.read(champStateProvider).accounts.length, 1);
+    });
+
+    test(
+        'GeminiAiService маршрутизирует запросы через серверный AI-прокси (/api/v1/ai/generate, /api/v1/ai/models) с Bearer JWT, а локальный ключ имеет приоритет',
+        () async {
+      final prefs = await SharedPreferences.getInstance();
+      final storage = StorageService(prefs);
+
+      const cloudConfig = RemoteVaultConfig(
+        serverUrl: 'https://vault.example.com/',
+        username: 'friend_user',
+        userId: '11111111-1111-1111-1111-111111111111',
+        jwtToken: 'jwt-friend-token',
+      );
+
+      const accounts = <Account>[
+        Account(
+          id: 'acc_revolut',
+          name: 'Revolut EUR',
+          bank: 'Revolut',
+          type: AccountType.card,
+          currency: ChampCurrency.eur,
+          balance: 300.0,
+        ),
+      ];
+
+      final recordedRequests = <http.Request>[];
+      final mockClient = MockClient((http.Request request) async {
+        recordedRequests.add(request);
+        if (request.url.path.endsWith('/api/v1/ai/models')) {
+          return http.Response(
+            jsonEncode(<String, dynamic>{
+              'models': <Map<String, dynamic>>[
+                <String, dynamic>{
+                  'name': 'models/gemini-3.8-flash',
+                  'supportedGenerationMethods': <String>['generateContent'],
+                },
+              ],
+            }),
+            200,
+          );
+        }
+        final geminiText = jsonEncode(<String, dynamic>{
+          'transactions': <Map<String, dynamic>>[
+            <String, dynamic>{
+              'amount': 25,
+              'currency': 'EUR',
+              'type': 'expense',
+              'category': 'Кафе и рестораны',
+              'accountId': 'acc_revolut',
+              'description': 'Обед в кафе',
+              'isAccountExplicitlySpecified': true,
+            },
+          ],
+        });
+        return http.Response.bytes(
+          utf8.encode(
+            jsonEncode(<String, dynamic>{
+              'candidates': <Map<String, dynamic>>[
+                <String, dynamic>{
+                  'content': <String, dynamic>{
+                    'parts': <Map<String, dynamic>>[
+                      <String, dynamic>{'text': geminiText},
+                    ],
+                  },
+                },
+              ],
+            }),
+          ),
+          200,
+          headers: const <String, String>{
+            'content-type': 'application/json; charset=utf-8',
+          },
+        );
+      });
+
+      var localKey = '';
+      RemoteVaultConfig activeVault = cloudConfig;
+
+      final service = GeminiAiService(
+        httpClient: mockClient,
+        storageService: storage,
+        apiKeyProvider: () => localKey,
+        remoteVaultConfigProvider: () => activeVault,
+      );
+      addTearDown(service.dispose);
+
+      // 1. Локальный ключ пуст + облако подключено -> prewarmConnection и parseNaturalInput идут на серверный прокси с Bearer JWT.
+      expect(service.hasApiKey, isFalse);
+      expect(service.hasServerAiProxy, isTrue);
+      expect(service.hasAiAccess, isTrue);
+
+      await service.prewarmConnection();
+      expect(recordedRequests.length, 1);
+      expect(
+        recordedRequests.first.url.toString(),
+        'https://vault.example.com/api/v1/ai/models',
+      );
+      expect(
+        recordedRequests.first.headers['Authorization'],
+        'Bearer jwt-friend-token',
+      );
+
+      final proxyRes = await service.parseNaturalInput(
+        'Обед 25 евро с Revolut',
+        accounts,
+      );
+      expect(proxyRes.usedGemini, isTrue);
+      expect(proxyRes.transactions.single.accountId, 'acc_revolut');
+      final proxyReq = recordedRequests.last;
+      expect(
+        proxyReq.url.toString(),
+        'https://vault.example.com/api/v1/ai/generate',
+      );
+      expect(proxyReq.headers['Authorization'], 'Bearer jwt-friend-token');
+      final proxyBody = jsonDecode(proxyReq.body) as Map<String, dynamic>;
+      expect(proxyBody['model'], 'gemini-3.8-flash');
+      expect(proxyBody['payload'], isA<Map<String, dynamic>>());
+
+      // testConnection с пустым ключом проверяет серверный AI-прокси.
+      final proxyCheck = await service.testConnection('');
+      expect(proxyCheck.ok, isTrue);
+      expect(proxyCheck.message, contains('серверный AI-прокси'));
+
+      // 2. Если пользователь указал личный ключ -> приоритет за прямым Google Gemini API.
+      localKey = 'AIza-personal-override-key';
+      final directRes = await service.parseNaturalInput(
+        'Обед 25 евро с Revolut',
+        accounts,
+      );
+      expect(directRes.usedGemini, isTrue);
+      expect(
+        recordedRequests.last.url.host,
+        'generativelanguage.googleapis.com',
+      );
+      expect(
+        recordedRequests.last.url.queryParameters['key'],
+        'AIza-personal-override-key',
+      );
+
+      // 3. Ни ключа, ни облачной сессии -> понятное сообщение без сетевых вызовов.
+      localKey = '';
+      activeVault = const RemoteVaultConfig();
+      final countBefore = recordedRequests.length;
+      final noAccessVision = await service.parseReceiptImage(
+        Uint8List.fromList(<int>[1, 2, 3]),
+        'image/jpeg',
+        accounts,
+      );
+      expect(recordedRequests.length, countBefore);
+      expect(noAccessVision.usedGemini, isFalse);
+      expect(noAccessVision.fallbackReason, GeminiAiService.noAiAccessMessage);
+
+      final noAccessCheck = await service.testConnection('');
+      expect(noAccessCheck.ok, isFalse);
+      expect(noAccessCheck.message, GeminiAiService.noAiAccessMessage);
+    });
+
+    test('RemoteVaultService.register отправляет опциональный invite_code на сервер',
+        () async {
+      Map<String, dynamic>? sentBody;
+
+      final mockClient = MockClient((http.Request request) async {
+        sentBody = jsonDecode(request.body) as Map<String, dynamic>;
+        return http.Response(
+          jsonEncode(<String, dynamic>{
+            'access_token': 'jwt-new-user',
+            'user_id': '22222222-2222-2222-2222-222222222222',
+            'username': 'friend',
+          }),
+          201,
+        );
+      });
+
+      final vaultService = RemoteVaultService(httpClient: mockClient);
+      addTearDown(vaultService.dispose);
+
+      final res = await vaultService.register(
+        serverUrl: 'https://vault.example.com',
+        username: 'friend',
+        password: 'password123',
+        inviteCode: 'FAMILY-2026',
+      );
+
+      expect(res.ok, isTrue);
+      expect(sentBody, isNotNull);
+      expect(sentBody!['invite_code'], 'FAMILY-2026');
     });
   });
 }

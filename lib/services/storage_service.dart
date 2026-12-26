@@ -35,7 +35,102 @@ class StorageService {
 
   final SharedPreferences _prefs;
 
-  /// Создает базовое состояние CHAMP Finance с 7 предзаполненными счетами UA-портфеля.
+  /// Создает полностью чистый профиль для первого запуска нового пользователя
+  /// и кнопки «Начать с чистого листа» (0 счетов, 0 транзакций, 0 целей, базовое дерево категорий, UAH).
+  static ChampAppState createEmptyState() {
+    return ChampAppState(
+      themeMode: ThemeMode.system,
+      baseCurrency: ChampCurrency.uah,
+      analyticsTab: AnalyticsTab.categories,
+      rates: RatesService.defaultRates,
+      goals: const <SavingsGoal>[],
+      accounts: const <Account>[],
+      transactions: const <Transaction>[],
+      expenseCategories: defaultExpenseCategoryTree(),
+      isCleanSlateMode: true,
+    );
+  }
+
+  /// Возвращает чистый шаблон из 8 стандартных украинских карт/кошельков с нулевым балансом
+  /// (для опциональной кнопки «Загрузить стандартный шаблон (UA)»).
+  static List<Account> createUaTemplateAccounts() {
+    return const <Account>[
+      Account(
+        id: 'mono_black',
+        name: 'Monobank Black',
+        bank: 'monobank',
+        type: AccountType.credit,
+        currency: ChampCurrency.uah,
+        creditLimit: 0.0,
+        balance: 0.0,
+        subtitle: 'Кредитная карта',
+      ),
+      Account(
+        id: 'mono_white',
+        name: 'Monobank White',
+        bank: 'monobank',
+        type: AccountType.card,
+        currency: ChampCurrency.uah,
+        balance: 0.0,
+        subtitle: 'Дебетовая карта',
+      ),
+      Account(
+        id: 'privat_credit',
+        name: 'ПриватБанк Универсальная',
+        bank: 'PrivatBank',
+        type: AccountType.credit,
+        currency: ChampCurrency.uah,
+        creditLimit: 0.0,
+        balance: 0.0,
+        subtitle: 'Кредитная карта',
+      ),
+      Account(
+        id: 'privat_payout',
+        name: 'ПриватБанк • Для выплат',
+        bank: 'PrivatBank',
+        type: AccountType.card,
+        currency: ChampCurrency.uah,
+        balance: 0.0,
+        subtitle: 'Дебетовая карта',
+      ),
+      Account(
+        id: 'privat_envelope',
+        name: 'ПриватБанк Конверт',
+        bank: 'PrivatBank',
+        type: AccountType.envelope,
+        currency: ChampCurrency.uah,
+        balance: 0.0,
+        goal: 50000.0,
+      ),
+      Account(
+        id: 'cash_uah',
+        name: 'Наличные UAH',
+        bank: 'Наличные',
+        type: AccountType.cash,
+        currency: ChampCurrency.uah,
+        balance: 0.0,
+      ),
+      Account(
+        id: 'cash_eur',
+        name: 'Наличные EUR',
+        bank: 'Наличные',
+        type: AccountType.cash,
+        currency: ChampCurrency.eur,
+        balance: 0.0,
+      ),
+      Account(
+        id: 'whitebit_usdt',
+        name: 'WhiteBIT USDT',
+        bank: 'WhiteBIT',
+        type: AccountType.crypto,
+        currency: ChampCurrency.usdt,
+        balance: 0.0,
+      ),
+    ];
+  }
+
+  /// Создает демонстрационный шаблон CHAMP Finance с 8 предзаполненными счетами UA-портфеля
+  /// (для обратной совместимости тестов и демо-режима).
   static ChampAppState createDefaultState({DateTime? now}) {
     final current = now ?? DateTime.now();
     final today = MoneyFormatter.formatIsoDate(current);
@@ -205,10 +300,11 @@ class StorageService {
         ),
       ],
       expenseCategories: defaultExpenseCategoryTree(),
+      isCleanSlateMode: false,
     );
   }
 
-  /// Шаблон дебетовой карты «ПриватБанк • Для выплат» для мягкой миграции существующих кошельков.
+  /// Шаблон дебетовой карты «ПриватБанк • Для выплат» для мягкой миграции старых UA-снимков.
   static const Account privatPayoutDefaultAccount = Account(
     id: 'privat_payout',
     name: 'ПриватБанк • Для выплат',
@@ -219,11 +315,16 @@ class StorageService {
     subtitle: 'Дебетовая карта',
   );
 
-  /// Мягкая миграция счетов для локальных, импортируемых и облачных данных:
-  /// 1. Гарантирует, что Monobank Black и ПриватБанк Универсальная имеют тип кредитной карты.
-  /// 2. Автоматически добавляет «ПриватБанк • Для выплат» (0.0 UAH) рядом с
-  ///    «ПриватБанк Универсальная», если его ещё нет, без перезаписи балансов остальных карт.
+  /// Мягкая миграция счетов для старых локальных/импортируемых UA-снимков.
+  ///
+  /// Если активен режим чистого листа (`isCleanSlateMode == true`) или у пользователя
+  /// пустой/кастомный список счетов (без `privat_credit` и `mono_black`),
+  /// миграция НЕ подмешивает сторонние карты.
   static ChampAppState migrateAccounts(ChampAppState state) {
+    if (state.isCleanSlateMode || state.accounts.isEmpty) {
+      return state;
+    }
+
     var changed = false;
     final migratedAccounts = state.accounts.map((acc) {
       final isCoreCreditCard =
@@ -239,13 +340,16 @@ class StorageService {
       return acc;
     }).toList();
 
+    final hasLegacyUaPortfolio = migratedAccounts.any(
+      (a) => a.id == 'privat_credit' || a.id == 'mono_black',
+    );
     final hasPrivatPayout = migratedAccounts.any(
       (a) =>
           a.id == 'privat_payout' ||
           a.name.toLowerCase().contains('для выплат') ||
           a.name.toLowerCase().contains('для виплат'),
     );
-    if (!hasPrivatPayout && migratedAccounts.isNotEmpty) {
+    if (hasLegacyUaPortfolio && !hasPrivatPayout) {
       changed = true;
       final privatCreditIdx =
           migratedAccounts.indexWhere((a) => a.id == 'privat_credit');
@@ -278,10 +382,8 @@ class StorageService {
   /// Загружает состояние приложения, подставляя последний успешный кэш курсов,
   /// чтобы расчет Net Worth работал мгновенно даже без интернета.
   ///
-  /// Миграция на `ThemeMode.system`: если в `SharedPreferences` ещё нет ключа
-  /// `themeModeKey` (обновление со старой версии со старым `isDarkMode` или
-  /// `"theme": "dark"` в JSON), настройка автоматически сбрасывается в
-  /// `ThemeMode.system`, чтобы приложение сразу реагировало на тему iOS.
+  /// Для нового пользователя (при первом запуске без сохранённых данных)
+  /// возвращает полностью чистый профиль `createEmptyState()`.
   ChampAppState loadState() {
     final cachedRates = loadCachedRates();
     var savedThemeMode = loadSavedThemeMode();
@@ -303,28 +405,26 @@ class StorageService {
         if (decoded is Map<String, dynamic>) {
           final loaded = migrateAccounts(ChampAppState.fromJson(decoded))
               .copyWith(themeMode: savedThemeMode);
-          if (loaded.accounts.isNotEmpty) {
-            if (cachedRates != null &&
-                _isNewerOrMissing(cachedRates, loaded.rates)) {
-              return loaded.copyWith(
-                rates: cachedRates.copyWith(isOfflineCache: true),
-              );
-            }
-            return loaded;
+          if (cachedRates != null &&
+              _isNewerOrMissing(cachedRates, loaded.rates)) {
+            return loaded.copyWith(
+              rates: cachedRates.copyWith(isOfflineCache: true),
+            );
           }
+          return loaded;
         }
       } catch (_) {
-        // При повреждении сохраненного JSON безопасно откатываемся на базовое состояние.
+        // При повреждении сохраненного JSON безопасно откатываемся на чистый профиль.
       }
     }
 
-    final defaults = createDefaultState().copyWith(themeMode: savedThemeMode);
+    final empty = createEmptyState().copyWith(themeMode: savedThemeMode);
     if (cachedRates != null) {
-      return defaults.copyWith(
+      return empty.copyWith(
         rates: cachedRates.copyWith(isOfflineCache: true),
       );
     }
-    return defaults;
+    return empty;
   }
 
   bool _isNewerOrMissing(

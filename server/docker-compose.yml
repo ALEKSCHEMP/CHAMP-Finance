@@ -10,6 +10,11 @@ services:
       - CHAMP_DATA_DIR=/app/data
       - CHAMP_JWT_EXPIRE_DAYS=30
       - CHAMP_CORS_ORIGINS=https://alekschemp.github.io
+      # Общий серверный ключ Gemini AI (никогда не хранится в коде/фронтенде):
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      # Опциональный инвайт-код для закрытой регистрации друзей/семьи:
+      - INVITE_CODE=${INVITE_CODE:-}
+      - CHAMP_AI_RATE_LIMIT_PER_MIN=${CHAMP_AI_RATE_LIMIT_PER_MIN:-30}
     volumes:
       # Изолированные файлы баз пользователей хранятся на хосте в ./data/users/{user_id}.json
       - ./data:/app/data

@@ -77,6 +77,7 @@ class _SyncSecurityBodyState extends ConsumerState<_SyncSecurityBody> {
   late final TextEditingController _urlCtrl;
   late final TextEditingController _userCtrl;
   final TextEditingController _passCtrl = TextEditingController();
+  final TextEditingController _inviteCtrl = TextEditingController();
   final TextEditingController _pinCtrl = TextEditingController();
 
   @override
@@ -104,6 +105,7 @@ class _SyncSecurityBodyState extends ConsumerState<_SyncSecurityBody> {
     _urlCtrl.dispose();
     _userCtrl.dispose();
     _passCtrl.dispose();
+    _inviteCtrl.dispose();
     _pinCtrl.dispose();
     super.dispose();
   }
@@ -147,6 +149,7 @@ class _SyncSecurityBodyState extends ConsumerState<_SyncSecurityBody> {
             serverUrl: _urlCtrl.text.trim(),
             username: _userCtrl.text.trim(),
             password: _passCtrl.text,
+            inviteCode: _inviteCtrl.text.trim(),
           )
         : await notifier.loginRemoteVault(
             serverUrl: _urlCtrl.text.trim(),
@@ -158,7 +161,10 @@ class _SyncSecurityBodyState extends ConsumerState<_SyncSecurityBody> {
     setState(() {
       _busyAuth = false;
       _inlineFeedback = res.message;
-      if (res.ok) _passCtrl.clear();
+      if (res.ok) {
+        _passCtrl.clear();
+        _inviteCtrl.clear();
+      }
     });
     if (res.ok) {
       widget.onNotify(res.message);
@@ -538,6 +544,26 @@ class _SyncSecurityBodyState extends ConsumerState<_SyncSecurityBody> {
             isDense: true,
           ),
         ),
+        if (_isRegisterMode) ...[
+          const SizedBox(height: 12),
+          Text(
+            'ИНВАЙТ-КОД (ОПЦИОНАЛЬНО)',
+            style: ChampTypography.mono(fontSize: 10.5, color: c.textSecondary),
+          ),
+          const SizedBox(height: 6),
+          TextField(
+            key: const ValueKey<String>('register_invite_code_field'),
+            controller: _inviteCtrl,
+            autocorrect: false,
+            enableSuggestions: false,
+            onSubmitted: (_) => _submitAuth(),
+            style: ChampTypography.mono(fontSize: 13, color: c.textPrimary),
+            decoration: const InputDecoration(
+              hintText: 'Заполните, если на сервере задан INVITE_CODE',
+              isDense: true,
+            ),
+          ),
+        ],
         const SizedBox(height: 16),
 
         ChampPrimaryButton(

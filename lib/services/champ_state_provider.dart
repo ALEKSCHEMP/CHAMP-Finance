@@ -152,12 +152,13 @@ class GeminiApiKeyNotifier extends Notifier<String> {
 final geminiApiKeyProvider =
     NotifierProvider<GeminiApiKeyNotifier, String>(GeminiApiKeyNotifier.new);
 
-/// Провайдер сервиса Gemini AI (текстовый парсинг + Vision OCR с локальным fallback).
+/// Провайдер сервиса Gemini AI (личный ключ -> встроенный серверный AI-прокси -> локальный fallback).
 final geminiAiServiceProvider = Provider<GeminiAiService>((ref) {
   final storage = ref.read(storageServiceProvider);
   final service = GeminiAiService(
     storageService: storage,
     apiKeyProvider: () => ref.read(geminiApiKeyProvider),
+    remoteVaultConfigProvider: () => ref.read(vaultSyncStateProvider).config,
   );
   ref.onDispose(service.dispose);
   return service;
@@ -382,6 +383,7 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
     required String serverUrl,
     required String username,
     required String password,
+    String? inviteCode,
   }) async {
     final syncNotifier = ref.read(vaultSyncStateProvider.notifier);
     final vaultService = ref.read(remoteVaultServiceProvider);
@@ -391,6 +393,7 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
       serverUrl: serverUrl,
       username: username,
       password: password,
+      inviteCode: inviteCode,
     );
     if (!auth.ok || auth.config == null) {
       syncNotifier.setResult(message: auth.message, hasError: true);
@@ -621,25 +624,121 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
     }
   }
 
+  /// Создает новый пользовательский кошелёк / карту / криптосчёт и фиксирует режим кастомного портфеля.
+  Account? addAccount({
+    required String name,
+    required String bank,
+    required AccountType type,
+    required ChampCurrency currency,
+    required double balance,
+    double? creditLimit,
+    double? goal,
+    String? subtitle,
+  }) {
+    final trimmedName = name.trim();
+    if (trimmedName.isEmpty) return null;
+    final trimmedBank = bank.trim().isEmpty ? 'Кошелёк' : bank.trim();
+    final trimmedSub = subtitle?.trim();
+
+    final created = Account(
+      id: _nextId('acc'),
+      name: trimmedName,
+      bank: trimmedBank,
+      type: type,
+      currency: currency,
+      balance: double.parse(balance.toStringAsFixed(2)),
+      creditLimit: type == AccountType.credit
+          ? double.parse((creditLimit ?? 0.0).clamp(0.0, 1e12).toStringAsFixed(2))
+          : null,
+      goal: type == AccountType.envelope
+          ? double.parse((goal ?? 50000.0).clamp(0.0, 1e12).toStringAsFixed(2))
+          : null,
+      subtitle: (trimmedSub != null && trimmedSub.isNotEmpty)
+          ? trimmedSub
+          : switch (type) {
+              AccountType.card => 'Дебетовая карта',
+              AccountType.credit => 'Кредитная карта',
+              AccountType.envelope => 'Накопительный конверт',
+              AccountType.cash => 'Наличные',
+              AccountType.crypto => 'Криптокошелёк',
+            },
+    );
+
+    _commit(
+      state.copyWith(
+        accounts: <Account>[...state.accounts, created],
+        isCleanSlateMode: true,
+      ),
+    );
+    return created;
+  }
+
   void updateAccount({
     required String accountId,
     required String name,
     required double balance,
+    String? bank,
+    AccountType? type,
+    ChampCurrency? currency,
     double? creditLimit,
     double? goal,
+    String? subtitle,
   }) {
     final updatedAccounts = state.accounts.map((acc) {
       if (acc.id != accountId) return acc;
-      return acc.copyWith(
+      final nextType = type ?? acc.type;
+      final trimmedSub = subtitle?.trim();
+      return Account(
+        id: acc.id,
         name: name.trim().isEmpty ? acc.name : name.trim(),
-        balance: balance,
-        creditLimit: acc.type == AccountType.credit
-            ? (creditLimit ?? acc.creditLimit)
-            : acc.creditLimit,
-        goal: acc.type == AccountType.envelope ? (goal ?? acc.goal) : acc.goal,
+        bank: (bank != null && bank.trim().isNotEmpty) ? bank.trim() : acc.bank,
+        type: nextType,
+        currency: currency ?? acc.currency,
+        balance: double.parse(balance.toStringAsFixed(2)),
+        creditLimit: nextType == AccountType.credit
+            ? (creditLimit ?? acc.creditLimit ?? 0.0)
+            : null,
+        goal: nextType == AccountType.envelope
+            ? (goal ?? acc.goal ?? 50000.0)
+            : null,
+        subtitle: subtitle != null
+            ? (trimmedSub != null && trimmedSub.isNotEmpty ? trimmedSub : null)
+            : acc.subtitle,
       );
     }).toList();
     _commit(state.copyWith(accounts: updatedAccounts));
+  }
+
+  /// Удаляет кошелёк из портфеля пользователя и фиксирует режим кастомного списка счетов.
+  bool deleteAccount(String accountId) {
+    final exists = state.accounts.any((a) => a.id == accountId);
+    if (!exists) return false;
+    final nextAccounts =
+        state.accounts.where((a) => a.id != accountId).toList();
+    _commit(
+      state.copyWith(
+        accounts: nextAccounts,
+        isCleanSlateMode: true,
+      ),
+    );
+    return true;
+  }
+
+  /// В 1 тап загружает чистый базовый шаблон из 8 украинских карт/кошельков с нулевым балансом.
+  void loadUaDefaultTemplate() {
+    final template = StorageService.createUaTemplateAccounts();
+    final existingIds = state.accounts.map((a) => a.id).toSet();
+    final merged = <Account>[
+      ...state.accounts,
+      for (final acc in template)
+        if (!existingIds.contains(acc.id)) acc,
+    ];
+    _commit(
+      state.copyWith(
+        accounts: merged,
+        isCleanSlateMode: true,
+      ),
+    );
   }
 
   /// Устанавливает новый текущий баланс кошелька (например, по снимку `CHAMP Vision`)
@@ -1349,33 +1448,24 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
     _commit(StorageService.createDefaultState());
   }
 
-  /// Переводит приложение в режим «с чистого листа»: сохраняет структуру всех счетов,
-  /// обнуляет их балансы (и кредитный долг), очищает историю транзакций,
-  /// оставляет базовую цель «Резервный фонд» с 0.0 и сохраняет в StorageService.
+  /// Переводит приложение в полностью пустой режим «с чистого листа»:
+  /// очищает все кошельки (`accounts: []`), историю транзакций и цели,
+  /// сохраняет чистое состояние в `StorageService` и отвязывает текущую облачную сессию,
+  /// чтобы новый пользователь мог зарегистрировать свой аккаунт с нуля.
   Future<void> resetToCleanSlate() async {
+    _remotePushDebounce?.cancel();
     ref.read(pendingIncomeAllocationProvider.notifier).clear();
 
-    final zeroAccounts = state.accounts.map((acc) {
-      if (acc.type == AccountType.credit) {
-        return acc.copyWith(balance: 0.0, creditLimit: 0.0);
-      }
-      return acc.copyWith(balance: 0.0);
-    }).toList();
+    // Отвязываем текущую облачную сессию (сохраняя URL сервера для быстрой регистрации нового аккаунта).
+    if (ref.read(vaultSyncStateProvider).isConnected) {
+      await ref.read(vaultSyncStateProvider.notifier).clearSession(
+            keepServerUrl: true,
+          );
+    }
 
-    final cleanState = state.copyWith(
-      accounts: zeroAccounts,
-      transactions: const <Transaction>[],
-      goals: const <SavingsGoal>[
-        SavingsGoal(
-          id: 'goal_reserve',
-          title: 'Резервный фонд',
-          targetAmount: 50000.0,
-          currentAmount: 0.0,
-          currency: ChampCurrency.uah,
-          incomePercent: 10.0,
-          linkedAccountId: 'privat_envelope',
-        ),
-      ],
+    final cleanState = StorageService.createEmptyState().copyWith(
+      themeMode: state.themeMode,
+      rates: state.rates,
     );
 
     state = cleanState;
@@ -1383,9 +1473,6 @@ class ChampStateNotifier extends Notifier<ChampAppState> {
     final now = DateTime.now().toUtc();
     await storage.saveState(cleanState);
     await storage.saveLocalUpdatedAt(now);
-    if (ref.read(vaultSyncStateProvider).isConnected) {
-      _scheduleBackgroundPush(cleanState, now);
-    }
   }
 
   String exportBackupJson() {

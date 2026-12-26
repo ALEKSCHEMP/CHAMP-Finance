@@ -1025,6 +1025,7 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
   Widget build(BuildContext context) {
     final c = context.champColors;
     final hasKey = ref.watch(geminiApiKeyProvider).isNotEmpty;
+    final isCloudConnected = ref.watch(vaultSyncStateProvider).isConnected;
     final isPreview =
         !_isScanning && (_draftRows.isNotEmpty || _balanceEntries.isNotEmpty);
 
@@ -1045,7 +1046,7 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
           padding: const EdgeInsets.all(20),
           child: isPreview
               ? _buildPreviewStep(context, c)
-              : _buildUploadStep(context, c, hasKey),
+              : _buildUploadStep(context, c, hasKey, isCloudConnected),
         ),
       ),
     );
@@ -1177,7 +1178,14 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
     BuildContext context,
     ChampColors c,
     bool hasKey,
+    bool isCloudConnected,
   ) {
+    final hasAiAccess = hasKey || isCloudConnected;
+    final badgeLabel = hasKey
+        ? 'GEMINI VISION'
+        : isCloudConnected
+            ? 'CLOUD VISION'
+            : 'DEMO OCR';
     final progressValue = (_isScanning && _batchTotalCount > 0)
         ? (_batchCurrentIndex / _batchTotalCount).clamp(0.05, 1.0)
         : null;
@@ -1203,8 +1211,8 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
               ),
               const SizedBox(width: 6),
               ChampBadge(
-                label: hasKey ? 'GEMINI VISION' : 'DEMO OCR',
-                inverted: hasKey,
+                label: badgeLabel,
+                inverted: hasAiAccess,
               ),
               const SizedBox(width: 4),
               IconButton(
@@ -1435,7 +1443,7 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
                 ),
               ],
             ),
-            if (!hasKey) ...[
+            if (!hasAiAccess) ...[
               const SizedBox(height: 8),
               ChampOutlineButton(
                 onPressed: () {
@@ -1444,7 +1452,7 @@ class _ReceiptScannerDialogState extends ConsumerState<ReceiptScannerDialog>
                 },
                 minHeight: 38,
                 child: Text(
-                  'Настроить API-ключ Gemini Vision',
+                  'Войти в облако или указать ключ Gemini',
                   style: ChampTypography.mono(
                     fontSize: 11,
                     color: c.textSecondary,

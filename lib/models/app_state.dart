@@ -33,6 +33,7 @@ class ChampAppState {
     required this.accounts,
     required this.transactions,
     this.expenseCategories = kDefaultExpenseCategoryTree,
+    this.isCleanSlateMode = false,
   });
 
   /// Режим темы оформления приложения (`system`, `light`, `dark`).
@@ -50,6 +51,10 @@ class ChampAppState {
 
   /// Пользовательское двухуровневое дерево категорий расходов: Раздел -> Подразделы.
   final Map<String, List<String>> expenseCategories;
+
+  /// `true`, если профиль создан с чистого листа или пользователь самостоятельно
+  /// управляет составом кошельков (отключает принудительную миграцию UA-карт).
+  final bool isCleanSlateMode;
 
   /// Упорядоченный список всех разделов расходов (включая пользовательские).
   List<String> get expenseCategoryNames {
@@ -139,6 +144,7 @@ class ChampAppState {
     List<Account>? accounts,
     List<Transaction>? transactions,
     Map<String, List<String>>? expenseCategories,
+    bool? isCleanSlateMode,
   }) {
     final resolvedThemeMode = themeMode ??
         (isDark != null ? (isDark ? ThemeMode.dark : ThemeMode.light) : null) ??
@@ -152,6 +158,7 @@ class ChampAppState {
       accounts: accounts ?? this.accounts,
       transactions: transactions ?? this.transactions,
       expenseCategories: expenseCategories ?? this.expenseCategories,
+      isCleanSlateMode: isCleanSlateMode ?? this.isCleanSlateMode,
     );
   }
 
@@ -167,6 +174,7 @@ class ChampAppState {
           for (final entry in expenseCategories.entries)
             entry.key: List<String>.from(entry.value),
         },
+        'isCleanSlateMode': isCleanSlateMode,
       };
 
   static Map<String, List<String>> _parseExpenseCategories(dynamic raw) {
@@ -210,6 +218,9 @@ class ChampAppState {
         .map(Account.fromJson)
         .toList();
 
+    final isCleanSlate = json['isCleanSlateMode'] == true ||
+        (json.containsKey('accounts') && parsedAccounts.isEmpty);
+
     // Поддержка обратной совместимости со старыми снимками без поля `goals`.
     List<SavingsGoal> parsedGoals;
     if (json.containsKey('goals') && json['goals'] is List<dynamic>) {
@@ -217,6 +228,8 @@ class ChampAppState {
           .whereType<Map<String, dynamic>>()
           .map(SavingsGoal.fromJson)
           .toList();
+    } else if (isCleanSlate) {
+      parsedGoals = const <SavingsGoal>[];
     } else {
       Account? envelope;
       for (final acc in parsedAccounts) {
@@ -254,6 +267,7 @@ class ChampAppState {
           .map(Transaction.fromJson)
           .toList(),
       expenseCategories: _parseExpenseCategories(json['expenseCategories']),
+      isCleanSlateMode: isCleanSlate,
     );
   }
 }

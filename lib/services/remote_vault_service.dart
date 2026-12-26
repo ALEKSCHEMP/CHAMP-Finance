@@ -209,6 +209,7 @@ class RemoteVaultService {
     required String serverUrl,
     required String username,
     required String password,
+    String? inviteCode,
     Duration timeout = const Duration(seconds: 12),
   }) {
     return _authenticate(
@@ -216,6 +217,7 @@ class RemoteVaultService {
       serverUrl: serverUrl,
       username: username,
       password: password,
+      inviteCode: inviteCode,
       timeout: timeout,
       successMessage: 'Аккаунт создан и подключен к серверу',
     );
@@ -243,6 +245,7 @@ class RemoteVaultService {
     required String serverUrl,
     required String username,
     required String password,
+    String? inviteCode,
     required Duration timeout,
     required String successMessage,
   }) async {
@@ -267,6 +270,8 @@ class RemoteVaultService {
       );
     }
 
+    final cleanInvite = (inviteCode ?? '').trim();
+
     try {
       final uri = Uri.parse('$baseUrl$endpoint');
       final response = await _client
@@ -278,6 +283,7 @@ class RemoteVaultService {
             body: jsonEncode(<String, dynamic>{
               'username': cleanUser,
               'password': password,
+              if (cleanInvite.isNotEmpty) 'invite_code': cleanInvite,
             }),
           )
           .timeout(timeout);
